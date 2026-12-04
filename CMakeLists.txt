@@ -16,20 +16,7 @@ file(MAKE_DIRECTORY "${FORGE_LIBRARY_OUTPUT}" "${FORGE_PLUGIN_OUTPUT}" "${FORGE_
 
 # ---------------------------------------------------------------- wasmtime
 
-include(cmake/CPM.cmake)
-
-CPMAddPackage(
-    NAME wasmtime
-    GITHUB_REPOSITORY bytecodealliance/wasmtime
-    GIT_TAG v49.0.2
-    GIT_SHALLOW TRUE
-    DOWNLOAD_ONLY YES
-)
-
-add_subdirectory(
-    "${wasmtime_SOURCE_DIR}/crates/c-api"
-    "${wasmtime_BINARY_DIR}/c-api"
-)
+include(Dependencies.cmake)
 
 # ---------------------------------------------------------------- host + tools
 
@@ -75,7 +62,12 @@ set(FORGE_BINDING_TARGETS "")
 
 # forge_add_library(<name> <sources>...): builds <name>.so/.dll from sources
 # under library/<name>/, then generates its Rust bindings (bindings/<name>.rs).
+# Dependencies go after LINK. With FORGE_LIBRARY_CXX the library is compiled by
+# that compiler directly, so only header-only (INTERFACE) dependencies can be
+# used: their include directories and definitions are passed on the command line.
 function(forge_add_library name)
+    cmake_parse_arguments(PARSE_ARGV 1 arg "" "" "LINK")
+    set(ARGN ${arg_UNPARSED_ARGUMENTS})
     list(TRANSFORM ARGN PREPEND "library/${name}/")
     set(output "${FORGE_LIBRARY_OUTPUT}/${name}${CMAKE_SHARED_LIBRARY_SUFFIX}")
     # PE/COFF (Windows) has no PIC or ELF visibility: exports are __declspec(dllexport).
@@ -89,24 +81,38 @@ function(forge_add_library name)
     if(FORGE_LIBRARY_CXX)
         list(TRANSFORM ARGN PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/" OUTPUT_VARIABLE sources)
         file(GLOB headers CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/library/${name}/*.hpp")
+        set(dep_flags "")
+        foreach(dep IN LISTS arg_LINK)
+            get_target_property(type ${dep} TYPE)
+            if(NOT type STREQUAL "INTERFACE_LIBRARY")
+                message(FATAL_ERROR "forge_add_library(${name}): ${dep} is not header-only; "
+                                    "FORGE_LIBRARY_CXX builds can only use header-only dependencies")
+            endif()
+            list(APPEND dep_flags
+                "$<LIST:TRANSFORM,$<TARGET_PROPERTY:${dep},INTERFACE_INCLUDE_DIRECTORIES>,PREPEND,-I>"
+                "$<LIST:TRANSFORM,$<TARGET_PROPERTY:${dep},INTERFACE_COMPILE_DEFINITIONS>,PREPEND,-D>")
+        endforeach()
         add_custom_command(
             OUTPUT "${output}"
             COMMAND ${FORGE_LIBRARY_CXX} -std=c++26 -freflection -O2 -shared ${pic_flags}
                     -static-libstdc++ -static-libgcc
-                    "-I${CMAKE_CURRENT_SOURCE_DIR}/sdk/cpp" ${sources} -o "${output}"
+                    "-I${CMAKE_CURRENT_SOURCE_DIR}/sdk/cpp" ${dep_flags} ${sources} -o "${output}"
             DEPENDS ${sources} ${headers} ${FORGE_SDK_HEADERS}
             COMMENT "Building library ${name} with ${FORGE_LIBRARY_CXX}"
             VERBATIM
+            COMMAND_EXPAND_LISTS
         )
         add_custom_target(library_${name} ALL DEPENDS "${output}")
 
         # Never built: only gives clangd compile commands for these sources.
         add_library(library_${name}_clangd OBJECT EXCLUDE_FROM_ALL ${ARGN})
         target_include_directories(library_${name}_clangd PRIVATE sdk/cpp)
+        target_link_libraries(library_${name}_clangd PRIVATE ${arg_LINK})
     else()
         add_library(library_${name} SHARED ${ARGN})
         target_include_directories(library_${name} PRIVATE sdk/cpp)
         target_compile_options(library_${name} PRIVATE -freflection)
+        target_link_libraries(library_${name} PRIVATE ${arg_LINK})
         if(MINGW)
             # Self-contained DLL: no libstdc++-6.dll / libgcc_s to ship or find.
             target_link_options(library_${name} PRIVATE -static-libstdc++ -static-libgcc)
@@ -135,7 +141,7 @@ function(forge_add_library name)
 endfunction()
 
 if(FORGE_LIBRARY_CXX OR FORGE_HAS_REFLECTION)
-    forge_add_library(log main.cpp)
+    forge_add_library(log main.cpp LINK spdlog::spdlog_header_only)
     forge_add_library(store library.cpp kv.cpp counter.cpp)
 else()
     message(WARNING "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} lacks C++26 reflection: "
