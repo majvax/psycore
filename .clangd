@@ -1,0 +1,6 @@
+# clangd: compile commands come from the CMake build (CMAKE_EXPORT_COMPILE_COMMANDS).
+# Library sources are listed with the host compiler's flags; clangd has no C++26
+# reflection, so the SDK hides registration from it (see FORGE_TOOLING_ONLY).
+CompileFlags:
+  CompilationDatabase: build
+  Remove: [-freflection]

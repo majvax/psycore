@@ -6,6 +6,9 @@ set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# build/compile_commands.json for clangd (see .clangd).
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 set(FORGE_LIBRARY_OUTPUT "${CMAKE_BINARY_DIR}/library")
 set(FORGE_PLUGIN_OUTPUT "${CMAKE_BINARY_DIR}/plugin")
 set(FORGE_BINDINGS "${CMAKE_BINARY_DIR}/bindings")
@@ -75,27 +78,45 @@ set(FORGE_BINDING_TARGETS "")
 function(forge_add_library name)
     list(TRANSFORM ARGN PREPEND "library/${name}/")
     set(output "${FORGE_LIBRARY_OUTPUT}/${name}${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    # PE/COFF (Windows) has no PIC or ELF visibility: exports are __declspec(dllexport).
+    # Linux: $ORIGIN rpath so dependencies placed next to the library are found
+    # (Windows gets the same from LoadLibraryExW in the host).
+    if(WIN32)
+        set(pic_flags "")
+    else()
+        set(pic_flags -fPIC -fvisibility=hidden "-Wl,-rpath,\$ORIGIN")
+    endif()
     if(FORGE_LIBRARY_CXX)
         list(TRANSFORM ARGN PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/" OUTPUT_VARIABLE sources)
         file(GLOB headers CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/library/${name}/*.hpp")
         add_custom_command(
             OUTPUT "${output}"
-            COMMAND ${FORGE_LIBRARY_CXX} -std=c++26 -freflection -O2 -shared -fPIC
-                    -fvisibility=hidden -static-libstdc++ -static-libgcc
+            COMMAND ${FORGE_LIBRARY_CXX} -std=c++26 -freflection -O2 -shared ${pic_flags}
+                    -static-libstdc++ -static-libgcc
                     "-I${CMAKE_CURRENT_SOURCE_DIR}/sdk/cpp" ${sources} -o "${output}"
             DEPENDS ${sources} ${headers} ${FORGE_SDK_HEADERS}
             COMMENT "Building library ${name} with ${FORGE_LIBRARY_CXX}"
             VERBATIM
         )
         add_custom_target(library_${name} ALL DEPENDS "${output}")
+
+        # Never built: only gives clangd compile commands for these sources.
+        add_library(library_${name}_clangd OBJECT EXCLUDE_FROM_ALL ${ARGN})
+        target_include_directories(library_${name}_clangd PRIVATE sdk/cpp)
     else()
         add_library(library_${name} SHARED ${ARGN})
         target_include_directories(library_${name} PRIVATE sdk/cpp)
         target_compile_options(library_${name} PRIVATE -freflection)
+        if(MINGW)
+            # Self-contained DLL: no libstdc++-6.dll / libgcc_s to ship or find.
+            target_link_options(library_${name} PRIVATE -static-libstdc++ -static-libgcc)
+        endif()
         set_target_properties(library_${name} PROPERTIES
             OUTPUT_NAME "${name}"
             PREFIX ""
             CXX_VISIBILITY_PRESET hidden
+            BUILD_RPATH "\$ORIGIN"
+            INSTALL_RPATH "\$ORIGIN"
             LIBRARY_OUTPUT_DIRECTORY "${FORGE_LIBRARY_OUTPUT}"
             RUNTIME_OUTPUT_DIRECTORY "${FORGE_LIBRARY_OUTPUT}"
         )

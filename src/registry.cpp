@@ -9,15 +9,44 @@
 #include <stdexcept>
 
 #if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
-static void* lib_open(const std::filesystem::path& p) { return LoadLibraryW(p.c_str()); }
+// Dependencies of the library are searched in its own directory, then the
+// application directory and System32 -- never PATH or the current directory
+// (no DLL search-order hijacking). Requires an absolute path.
+static void* lib_open(const std::filesystem::path& p)
+{
+    // Report failures as errors instead of "missing DLL" / "bad image" message boxes.
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    HMODULE h = LoadLibraryExW(std::filesystem::absolute(p).c_str(), nullptr,
+                               LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    DWORD error = GetLastError();
+    SetThreadErrorMode(old_mode, nullptr);
+    SetLastError(error);
+    return h;
+}
 static void* lib_sym(void* h, const char* s) { return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(h), s)); }
 static void lib_close(void* h) { FreeLibrary(static_cast<HMODULE>(h)); }
-static std::string lib_error() { return std::format("error {}", GetLastError()); }
+static std::string lib_error()
+{
+    DWORD code = GetLastError();
+    char* msg = nullptr;
+    DWORD n = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                             nullptr, code, 0, reinterpret_cast<LPSTR>(&msg), 0, nullptr);
+    std::string text = n ? std::string(msg, n) : "unknown error";
+    LocalFree(msg);
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == '.')) text.pop_back();
+    return std::format("{} (error {})", text, code);
+}
 static constexpr std::string_view lib_ext = ".dll";
 #else
 #include <dlfcn.h>
-static void* lib_open(const std::filesystem::path& p) { return dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL); }
+// RTLD_NOW: fail now on missing symbols, not mid-call. RTLD_LOCAL: libraries
+// don't see each other's symbols. Dependencies next to the library are found
+// through its $ORIGIN rpath (set by forge_add_library).
+static void* lib_open(const std::filesystem::path& p) { return dlopen(std::filesystem::absolute(p).c_str(), RTLD_NOW | RTLD_LOCAL); }
 static void* lib_sym(void* h, const char* s) { return dlsym(h, s); }
 static void lib_close(void* h) { dlclose(h); }
 static std::string lib_error() { const char* e = dlerror(); return e ? e : "unknown error"; }

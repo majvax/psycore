@@ -5,7 +5,7 @@
 #include <string>
 #include <string_view>
 
-struct [[=forge::service]] logger_t
+struct FORGE_SERVICE logger_t
 {
     // Variadic: logger::log(("a", 1, 2.5, true)) -> "a12.5true"
     void log(const forge::args& args)

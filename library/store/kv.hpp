@@ -9,7 +9,7 @@
 #include <string_view>
 
 // Key/value store shared by every plugin.
-struct [[=forge::service]] kv_t
+struct FORGE_SERVICE kv_t
 {
     void set(std::string_view key, std::string_view value);
     std::string get(std::string_view key) const; // fails if the key is missing

@@ -2,7 +2,7 @@
 // Requires C++26 static reflection (P2996) and annotations (P3394),
 // e.g. GCC 16 with -std=c++26 -freflection.
 //
-//     struct [[=forge::service]] logger_t {      // service "logger" (trailing _t dropped)
+//     struct FORGE_SERVICE logger_t {            // service "logger" (trailing _t dropped)
 //         void log(const forge::args& args);     // variadic method "log"
 //         int64_t count() const;                 // typed method "count"
 //     };
@@ -13,14 +13,26 @@
 // own name (no overloads). Parameter / return types: int32_t, int64_t, double,
 // bool, std::string_view, std::string (+ void return), or a single
 // `const forge::args&` parameter for variadic methods.
+//
+// FORGE_SERVICE is `[[=forge::service]]`; spelling the annotation directly works
+// too, but the macro keeps tools without reflection (clangd) able to parse the
+// file: for them, registration is compiled out and the rest of the API remains.
 #pragma once
+
+#if defined(__clang__) && !defined(__cpp_impl_reflection)
+#define FORGE_TOOLING_ONLY 1
+#else
+#define FORGE_TOOLING_ONLY 0
+#endif
 
 #include "../forge_abi.h"
 
 #include <cstdint>
 #include <cstring>
 #include <format>
+#if !FORGE_TOOLING_ONLY
 #include <meta>
+#endif
 #include <optional>
 #include <ranges>
 #include <span>
@@ -88,9 +100,22 @@ private:
     std::vector<value> values_;
 };
 
-// Annotation marking a class as a service: `struct [[=forge::service]] logger_t { ... };`
+// Annotation marking a class as a service: `struct FORGE_SERVICE logger_t { ... };`
 struct service_tag {};
 inline constexpr service_tag service{};
+
+} // namespace forge
+
+#if FORGE_TOOLING_ONLY
+
+#define FORGE_SERVICE
+#define FORGE_LIBRARY()
+
+#else
+
+#define FORGE_SERVICE [[=forge::service]]
+
+namespace forge {
 
 namespace detail {
 
@@ -220,7 +245,7 @@ consteval std::vector<meta::info> exported_methods(meta::info type)
          | std::ranges::to<std::vector>();
 }
 
-// Every class in the global namespace annotated with [[=forge::service]].
+// Every class in the global namespace annotated with forge::service.
 consteval std::vector<meta::info> annotated_services()
 {
     return meta::members_of(^^::, meta::access_context::unchecked())
@@ -261,7 +286,7 @@ void register_service(const forge_registrar* r)
 
 } // namespace forge
 
-// Defines the library entry point, registering every [[=forge::service]] class
+// Defines the library entry point, registering every FORGE_SERVICE class
 // declared (in the global namespace) before this line. Put it at the end of the file.
 #define FORGE_LIBRARY()                                                                 \
     extern "C" FORGE_EXPORT int32_t forge_library_init(const forge_registrar* r)        \
@@ -278,3 +303,5 @@ void register_service(const forge_registrar* r)
             return 1;                                                                   \
         }                                                                               \
     }
+
+#endif // FORGE_TOOLING_ONLY
