@@ -1,27 +1,44 @@
-#include "bindgen.hpp"
+#include <forge/bindgen.hpp>
 
 #include <algorithm>
 #include <array>
 #include <format>
+#include <fstream>
 #include <iterator>
+#include <sstream>
+#include <stdexcept>
 #include <string_view>
 
 namespace forge {
 
 namespace {
 
+// A Rust identifier for `name`: keywords become raw identifiers (r#type), and
+// the few that cannot be raw get a trailing underscore.
 std::string ident(std::string_view name)
 {
-    static constexpr std::array<std::string_view, 24> keywords{
-        "as", "async", "await", "box", "const", "crate", "dyn", "else", "enum", "fn", "for", "if",
-        "impl", "in", "let", "loop", "match", "mod", "move", "ref", "return", "struct", "type", "where"};
-    return std::ranges::contains(keywords, name) ? std::format("r#{}", name) : std::string(name);
+    static constexpr std::array<std::string_view, 38> keywords{
+        "abstract", "as",   "async", "await",  "become", "box",    "break", "const", "continue", "do",
+        "dyn",      "else", "enum",  "extern", "false",  "final",  "fn",    "for",   "gen",      "if",
+        "impl",     "in",   "let",   "loop",   "macro",  "match",  "mod",   "move",  "mut",      "override",
+        "priv",     "pub",  "ref",   "return", "static", "struct", "trait", "true"};
+    static constexpr std::array<std::string_view, 9> more_keywords{"try", "type",    "typeof", "unsafe", "unsized",
+                                                                   "use", "virtual", "where",  "while"};
+    static constexpr std::array<std::string_view, 5> not_raw{"self", "Self", "super", "crate", "_"};
+    if (std::ranges::find(not_raw, name) != not_raw.end()) {
+        return std::format("{}_", name);
+    }
+    if (std::ranges::find(keywords, name) != keywords.end()
+        || std::ranges::find(more_keywords, name) != more_keywords.end()) {
+        return std::format("r#{}", name);
+    }
+    return std::string(name);
 }
 
 // How one value crosses the boundary on the Rust side.
 struct Lowering {
-    std::string_view rust;   // public parameter / result type
-    std::string_view raw;    // raw extern type (params) or out type (results)
+    std::string_view rust; // public parameter / result type
+    std::string_view raw; // raw extern type (params) or out type (results)
 };
 
 Lowering lowering(uint8_t type)
@@ -40,70 +57,80 @@ Lowering lowering(uint8_t type)
 void method_bindings(std::string& out, std::string_view service, const Method& method)
 {
     const Signature& sig = method.signature;
-    std::string params, raw_params, prelude, call_args;
+    std::string params;
+    std::string raw_params;
+    std::string prelude;
+    std::string call_args;
+    auto o = [](std::string& s) { return std::back_inserter(s); };
 
     for (size_t i = 0; i < sig.params.size(); ++i) {
-        uint8_t t = sig.params[i];
-        std::string n = ident(sig.names[i]);
-        std::format_to(std::back_inserter(params), "{}{}: {}", i ? ", " : "", n, lowering(t).rust);
-        auto sep = raw_params.empty() ? "" : ", ";
+        const uint8_t t = sig.params[i];
+        // Parameters are prefixed in the raw declaration so that they never
+        // collide with the generated locals (__out).
+        const std::string n = ident(sig.names[i]);
+        const std::string raw = std::format("p{}", i);
+        std::format_to(o(params), "{}{}: {}", i != 0 ? ", " : "", n, lowering(t).rust);
+        const auto* sep = raw_params.empty() ? "" : ", ";
         switch (t) {
         case FORGE_TYPE_STR:
-            std::format_to(std::back_inserter(raw_params), "{}{}_ptr: *const u8, {}_len: usize", sep, n, n);
-            std::format_to(std::back_inserter(call_args), "{}.as_ptr(), {}.len(), ", n, n);
+            std::format_to(o(raw_params), "{}{}_ptr: *const u8, {}_len: usize", sep, raw, raw);
+            std::format_to(o(call_args), "{}.as_ptr(), {}.len(), ", n, n);
             break;
         case FORGE_TYPE_ARGS:
-            std::format_to(std::back_inserter(raw_params), "{}{}_ptr: *const RawValue, {}_len: usize", sep, n, n);
-            std::format_to(std::back_inserter(prelude), "        let {} = {}.to_raw_args();\n", n, n);
-            std::format_to(std::back_inserter(call_args), "{}.as_ptr(), {}.len(), ", n, n);
+            std::format_to(o(raw_params), "{}{}_ptr: *const RawValue, {}_len: usize", sep, raw, raw);
+            std::format_to(o(prelude), "        let __args = {}.to_raw_args();\n", n);
+            call_args += "__args.as_ptr(), __args.len(), ";
             break;
         case FORGE_TYPE_BOOL:
-            std::format_to(std::back_inserter(raw_params), "{}{}: i32", sep, n);
-            std::format_to(std::back_inserter(call_args), "{} as i32, ", n);
+            std::format_to(o(raw_params), "{}{}: i32", sep, raw);
+            std::format_to(o(call_args), "{} as i32, ", n);
             break;
         default:
-            std::format_to(std::back_inserter(raw_params), "{}{}: {}", sep, n, lowering(t).raw);
-            std::format_to(std::back_inserter(call_args), "{}, ", n);
+            std::format_to(o(raw_params), "{}{}: {}", sep, raw, lowering(t).raw);
+            std::format_to(o(call_args), "{}, ", n);
             break;
         }
     }
 
-    std::string name = ident(method.name);
-    std::string raw_name = std::format("raw_{}", method.name);
-    bool has_result = sig.result != FORGE_TYPE_VOID;
-    auto result = lowering(sig.result);
-    std::string rust_result = sig.result == FORGE_TYPE_STR ? "String" : std::string(result.rust);
+    const std::string name = ident(method.name);
+    const std::string raw_name = std::format("raw_{}", method.name);
+    const bool has_result = sig.result != FORGE_TYPE_VOID;
+    const auto result = lowering(sig.result);
+    const std::string rust_result = sig.result == FORGE_TYPE_STR ? "String" : std::string(result.rust);
 
     if (has_result) {
-        std::format_to(std::back_inserter(raw_params), "{}out: *mut {}", raw_params.empty() ? "" : ", ", result.raw);
-        call_args += "&mut out";
+        std::format_to(o(raw_params), "{}out: *mut {}", raw_params.empty() ? "" : ", ", result.raw);
+        call_args += "&mut __out";
     } else if (call_args.ends_with(", ")) {
         call_args.resize(call_args.size() - 2);
     }
 
-    std::format_to(std::back_inserter(out),
-        "    #[link(wasm_import_module = \"{0}\")]\n"
-        "    unsafe extern \"C\" {{\n"
-        "        #[link_name = \"{1}\"]\n"
-        "        fn {2}({3}) -> u64;\n"
-        "    }}\n\n",
-        service, method.import_name(), raw_name, raw_params);
+    std::format_to(o(out),
+                   "    #[link(wasm_import_module = \"{0}\")]\n"
+                   "    unsafe extern \"C\" {{\n"
+                   "        #[link_name = \"{1}\"]\n"
+                   "        fn {2}({3}) -> u64;\n"
+                   "    }}\n\n",
+                   service, method.import_name(), raw_name, raw_params);
 
     std::string body;
     if (!has_result) {
         body = std::format("unsafe {{ check({}({})) }}", raw_name, call_args);
     } else {
-        std::string_view convert = sig.result == FORGE_TYPE_STR ? "unsafe { take_string(out) }"
-                                 : sig.result == FORGE_TYPE_BOOL ? "out != 0"
-                                                                  : "out";
-        body = std::format("let mut out: {} = Default::default();\n"
+        const std::string_view convert = sig.result == FORGE_TYPE_STR    ? "unsafe { take_string(__out) }"
+                                         : sig.result == FORGE_TYPE_BOOL ? "__out != 0"
+                                                                         : "__out";
+        body = std::format("let mut __out: {} = Default::default();\n"
                            "        unsafe {{ check({}({}))? }};\n"
                            "        Ok({})",
                            result.raw, raw_name, call_args, convert);
     }
-    std::format_to(std::back_inserter(out),
-        "    pub fn {}({}) -> Result<{}> {{\n{}        {}\n    }}\n\n",
-        name, params, rust_result, prelude, body);
+    std::string signature_doc = std::format("    /// `{}.{}`", service, method.import_name());
+    if (method.any_thread()) {
+        signature_doc += " (callable from workers)";
+    }
+    std::format_to(o(out), "{}\n    pub fn {}({}) -> Result<{}> {{\n{}        {}\n    }}\n\n", signature_doc, name,
+                   params, rust_result, prelude, body);
 }
 
 } // namespace
@@ -116,11 +143,32 @@ std::string rust_bindings(const Registry& registry)
         for (const Method& method : service.methods) {
             method_bindings(methods, service.name, method);
         }
-        std::format_to(std::back_inserter(out),
-            "pub mod {} {{\n    #![allow(unused_imports)]\n    use crate::__private::*;\n\n{}}}\n\n",
-            ident(service.name), methods);
+        std::format_to(
+            std::back_inserter(out),
+            "/// Service `{}` (library `{}`).\n"
+            "pub mod {} {{\n    #![allow(unused_imports, clippy::all)]\n    use crate::__private::*;\n\n{}}}\n\n",
+            service.name, service.library, ident(service.name), methods);
     }
     return out;
+}
+
+void write_rust_bindings(const Registry& registry, const std::filesystem::path& path)
+{
+    const std::string code = rust_bindings(registry);
+    if (std::ifstream existing(path, std::ios::binary); existing) {
+        std::ostringstream current;
+        current << existing.rdbuf();
+        if (current.str() == code) {
+            return; // unchanged: keep its timestamp
+        }
+    }
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path());
+    }
+    std::ofstream file(path, std::ios::binary);
+    if (!(file << code)) {
+        throw std::runtime_error("cannot write " + path.string());
+    }
 }
 
 } // namespace forge

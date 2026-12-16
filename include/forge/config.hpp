@@ -1,0 +1,67 @@
+// Runtime configuration: sandbox limits, threading, caching and permissions.
+//
+// The defaults are meant for untrusted plugins: bounded memory and stack,
+// no compiled-code cache, every call interruptible. Loosen them for trusted
+// code if you need to.
+#pragma once
+
+#include <forge/log.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <string_view>
+
+namespace forge {
+
+// Per-plugin resource limits, applied to every instance (main and workers).
+struct Limits {
+    // Linear memory a plugin instance may grow to. memory.grow fails beyond it.
+    uint64_t max_memory_bytes = uint64_t{64} << 20;
+    // Elements in its tables (function pointers).
+    uint32_t max_table_elements = uint32_t{16} * 1024;
+    // Native stack its wasm code may use; deeper recursion traps.
+    size_t max_stack_bytes = size_t{512} * 1024;
+    // Deterministic budget per call into a plugin (instructions, roughly). A
+    // call that runs out traps; the plugin keeps working for the next call.
+    // nullopt: no fuel accounting (slightly faster code).
+    std::optional<uint64_t> fuel_per_call;
+    // Wall-clock budget per call into a plugin: a call that runs longer is
+    // interrupted (it traps). Needs one ticker thread. nullopt: no timeout.
+    std::optional<std::chrono::milliseconds> call_timeout = std::chrono::seconds(5);
+    // Largest .wasm file accepted.
+    size_t max_module_bytes = size_t{64} << 20;
+    // Most values a plugin may pass to a variadic method or emit in an event.
+    uint32_t max_variadic_args = 1024;
+    // Longest string a plugin may hand to the host (method argument, error, event name...).
+    uint32_t max_string_bytes = uint32_t{16} << 20;
+};
+
+struct Config {
+    Limits limits;
+
+    // Worker threads for plugins' background jobs (forge spawn). 0: no workers
+    // (spawn fails); nullopt: one per core minus one, between 1 and 8. They are
+    // started when a plugin first spawns.
+    std::optional<unsigned> worker_threads;
+
+    // Directory where compiled plugin code is cached, so that later runs skip
+    // compilation. Empty: no cache.
+    //
+    // SECURITY: cached files are native code loaded without verification. Only
+    // enable this with a directory that untrusted users and plugins cannot write.
+    std::filesystem::path code_cache;
+
+    // Whether `plugin` may import (call) `service`. Called once per service
+    // when a plugin is loaded; a plugin importing a denied service fails to
+    // load. Null: every service is allowed.
+    std::function<bool(std::string_view plugin, std::string_view service)> allow_service;
+
+    // Diagnostics. Null: warnings and errors go to stderr.
+    log_sink log;
+};
+
+} // namespace forge

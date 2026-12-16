@@ -1,0 +1,121 @@
+// The services plugins can call, and the libraries that provide them.
+//
+// A library is a set of services registered by one init function. It can be:
+//   - linked into your application:   registry.add_library("app", register_app);
+//   - a shared object loaded at run time (if built with FORGE_SHARED_LIBRARIES):
+//                                     registry.load_library("libs/store.so");
+// Either way plugins see the same thing: typed imports `<service>.<method>`.
+//
+// Register every service before loading the first plugin: the registry is
+// sealed then (plugins are linked against it), and adding more throws.
+#pragma once
+
+#include <forge/abi.h>
+#include <forge/log.hpp>
+#include <forge/service.hpp>
+
+#include <concepts>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace forge {
+
+struct Signature {
+    std::vector<uint8_t> params; // FORGE_TYPE_*
+    std::vector<std::string> names;
+    uint8_t result = FORGE_TYPE_VOID;
+
+    [[nodiscard]] bool variadic() const { return params.size() == 1 && params[0] == FORGE_TYPE_ARGS; }
+};
+
+struct Method {
+    std::string name;
+    Signature signature;
+    forge_method_fn fn = nullptr;
+    uint32_t flags = 0; // FORGE_METHOD_*
+
+    [[nodiscard]] bool any_thread() const { return (flags & FORGE_METHOD_ANY_THREAD) != 0; }
+
+    // Wasm import name carrying the full signature, e.g. "count()->i64", so
+    // wasmtime rejects mismatches that lower to the same core wasm type.
+    [[nodiscard]] std::string import_name() const;
+};
+
+struct Service {
+    std::string name;
+    std::string library; // the library that registered it
+    std::unique_ptr<void, void (*)(void*)> instance{nullptr, nullptr};
+    std::vector<Method> methods;
+};
+
+// A library or service could not be registered.
+class registry_error : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class Registry {
+public:
+    // `events`: what libraries call plugins back with (forge::Events::abi());
+    // null: events go nowhere (e.g. a bindings generator). `log`: progress,
+    // libraries at info, services and methods at debug.
+    explicit Registry(const forge_events* events = nullptr, log_sink log = {});
+    ~Registry();
+    Registry(const Registry&) = delete;
+    Registry& operator=(const Registry&) = delete;
+
+    // Registers the services of a library linked into the application. `init`
+    // is `void(forge::registrar&)` (or a C forge_library_init_fn). If it fails
+    // (throws), whatever it registered is removed and registry_error thrown.
+    template <class F>
+        requires std::invocable<F&, registrar&>
+    void add_library(std::string_view name, F&& init)
+    {
+        add_library_impl(name, [&](const forge_registrar* r) { return run_library_init(r, init); });
+    }
+    void add_library(std::string_view name, forge_library_init_fn init);
+
+    // Loads a shared library and registers its services (its name is the
+    // file's stem). Its dependencies are searched next to it, never in the
+    // current directory or PATH. Throws registry_error; also when this build
+    // has no shared library support (see supports_shared_libraries()).
+    void load_library(const std::filesystem::path& path);
+    // Loads every shared library in `dir`, in name order.
+    void load_directory(const std::filesystem::path& dir);
+
+    [[nodiscard]] static bool supports_shared_libraries();
+    // ".dll", ".so" or ".dylib".
+    [[nodiscard]] static std::string_view shared_library_extension();
+
+    [[nodiscard]] const std::vector<Service>& services() const { return services_; }
+    [[nodiscard]] const Service* find(std::string_view service) const;
+
+    // No more libraries: plugins are being linked against these services.
+    void seal() { sealed_ = true; }
+    [[nodiscard]] bool sealed() const { return sealed_; }
+
+private:
+    class library_handle;
+
+    void add_library_impl(std::string_view name, const std::function<int32_t(const forge_registrar*)>& init);
+    void check_open(std::string_view what) const;
+
+    static int32_t add_service(void* host, const char* name, void* instance, void (*destroy)(void*));
+    static int32_t add_method(void* host, int32_t service, const char* name, const forge_signature* signature,
+                              forge_method_fn fn);
+
+    const forge_events* events_;
+    log_sink log_;
+    bool sealed_ = false;
+    std::string current_library_;
+    // Declared first: destroyed last, after the service instances they own.
+    std::vector<std::unique_ptr<library_handle>> libraries_;
+    std::vector<Service> services_;
+};
+
+} // namespace forge

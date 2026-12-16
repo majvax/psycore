@@ -1,0 +1,29 @@
+@PACKAGE_INIT@
+
+# forge @PROJECT_VERSION@: a sandboxed WebAssembly plugin system for C++.
+#
+#   find_package(forge 0.1 REQUIRED)
+#   target_link_libraries(app PRIVATE forge::forge)     # the runtime
+#   target_link_libraries(svc PRIVATE forge::sdk)       # a service library
+#
+# Also defines forge_add_library(), forge_add_plugin(), forge_add_bindings()
+# (see Forge.cmake) and FORGE_RUST_SDK_DIR (the forge-sdk crate).
+
+set(FORGE_SHARED_LIBRARIES @FORGE_SHARED_LIBRARIES@)
+set(FORGE_RUST_SDK_DIR "@PACKAGE_CMAKE_INSTALL_DATADIR@/forge/rust/forge-sdk")
+
+if(NOT TARGET forge::wasmtime AND NOT "@FORGE_WASMTIME_INSTALLED_LIBRARY@" STREQUAL "")
+    add_library(forge::wasmtime STATIC IMPORTED)
+    set_target_properties(forge::wasmtime PROPERTIES
+        IMPORTED_LOCATION "@PACKAGE_CMAKE_INSTALL_LIBDIR@/@FORGE_WASMTIME_INSTALLED_LIBRARY@"
+        INTERFACE_LINK_LIBRARIES "@FORGE_WASMTIME_SYSTEM_LIBRARIES@"
+    )
+endif()
+
+if(NOT TARGET forge::sdk)
+    include("${CMAKE_CURRENT_LIST_DIR}/forgeTargets.cmake")
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/Forge.cmake")
+
+check_required_components(forge)

@@ -1,0 +1,102 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+    "configurePresets": [
+        {
+            "name": "base",
+            "hidden": true,
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/${presetName}",
+            "installDir": "${sourceDir}/build/${presetName}/install",
+            "cacheVariables": {
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+            }
+        },
+        {
+            "name": "dev",
+            "displayName": "Development (Debug, examples, tests)",
+            "description": "The preset clangd and rust-analyzer are configured for (build/dev).",
+            "inherits": "base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "FORGE_BUILD_EXAMPLES": "ON",
+                "FORGE_BUILD_TESTS": "ON"
+            }
+        },
+        {
+            "name": "release",
+            "displayName": "Release",
+            "inherits": "base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "FORGE_BUILD_EXAMPLES": "OFF",
+                "FORGE_BUILD_TESTS": "OFF"
+            }
+        },
+        {
+            "name": "ci",
+            "displayName": "CI (RelWithDebInfo, warnings as errors)",
+            "inherits": "base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "FORGE_BUILD_EXAMPLES": "ON",
+                "FORGE_BUILD_TESTS": "ON",
+                "FORGE_WARNINGS_AS_ERRORS": "ON"
+            }
+        },
+        {
+            "name": "embedded-only",
+            "displayName": "No shared libraries (services linked into the application only)",
+            "inherits": "ci",
+            "cacheVariables": {
+                "FORGE_SHARED_LIBRARIES": "OFF"
+            }
+        },
+        {
+            "name": "tidy",
+            "displayName": "clang-tidy while compiling",
+            "inherits": "dev",
+            "cacheVariables": {
+                "FORGE_CLANG_TIDY": "ON"
+            }
+        },
+        {
+            "name": "asan",
+            "displayName": "AddressSanitizer + UBSan (Linux/macOS)",
+            "inherits": "dev",
+            "cacheVariables": {
+                "FORGE_SANITIZERS": "ON"
+            }
+        }
+    ],
+    "buildPresets": [
+        { "name": "dev", "configurePreset": "dev" },
+        { "name": "release", "configurePreset": "release" },
+        { "name": "ci", "configurePreset": "ci" },
+        { "name": "embedded-only", "configurePreset": "embedded-only" },
+        { "name": "tidy", "configurePreset": "tidy" },
+        { "name": "asan", "configurePreset": "asan" }
+    ],
+    "testPresets": [
+        {
+            "name": "base",
+            "hidden": true,
+            "output": { "outputOnFailure": true },
+            "execution": { "noTestsAction": "error", "stopOnFailure": false }
+        },
+        { "name": "dev", "inherits": "base", "configurePreset": "dev" },
+        { "name": "ci", "inherits": "base", "configurePreset": "ci" },
+        { "name": "embedded-only", "inherits": "base", "configurePreset": "embedded-only" },
+        { "name": "asan", "inherits": "base", "configurePreset": "asan" }
+    ],
+    "workflowPresets": [
+        {
+            "name": "ci",
+            "steps": [
+                { "type": "configure", "name": "ci" },
+                { "type": "build", "name": "ci" },
+                { "type": "test", "name": "ci" }
+            ]
+        }
+    ]
+}

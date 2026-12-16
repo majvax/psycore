@@ -1,176 +1,161 @@
-cmake_minimum_required(VERSION 3.28)
+cmake_minimum_required(VERSION 3.25)
 
-project(Forge LANGUAGES CXX)
-
-set(CMAKE_CXX_STANDARD 26)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
-
-# build/compile_commands.json for clangd (see .clangd).
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-
-set(FORGE_LIBRARY_OUTPUT "${CMAKE_BINARY_DIR}/library")
-set(FORGE_PLUGIN_OUTPUT "${CMAKE_BINARY_DIR}/plugin")
-set(FORGE_BINDINGS "${CMAKE_BINARY_DIR}/bindings")
-file(MAKE_DIRECTORY "${FORGE_LIBRARY_OUTPUT}" "${FORGE_PLUGIN_OUTPUT}" "${FORGE_BINDINGS}")
-
-# ---------------------------------------------------------------- wasmtime
-
-include(Dependencies.cmake)
-
-# ---------------------------------------------------------------- host + tools
-
-# Library loading and binding generation, shared by the host and forge-bindgen.
-add_library(forge_core STATIC
-    src/registry.cpp
-    src/bindgen.cpp
-)
-target_include_directories(forge_core PUBLIC src sdk)
-target_link_libraries(forge_core PUBLIC ${CMAKE_DL_LIBS})
-
-add_executable(Forge
-    src/main.cpp
-    src/plugin_host.cpp
-)
-target_include_directories(Forge PRIVATE "${wasmtime_SOURCE_DIR}/crates/c-api/include")
-target_link_libraries(Forge PRIVATE forge_core wasmtime)
-target_compile_definitions(Forge PRIVATE
-    FORGE_LIBRARY_DIR="${FORGE_LIBRARY_OUTPUT}"
-    FORGE_PLUGIN_DIR="${FORGE_PLUGIN_OUTPUT}"
+project(forge
+    VERSION 0.1.0
+    DESCRIPTION "A sandboxed WebAssembly plugin system for C++ applications"
+    HOMEPAGE_URL "https://github.com/majvax/psycore"
+    LANGUAGES CXX
 )
 
-# forge-bindgen [-o out.rs] <library|dir>...: typed Rust bindings for libraries.
-add_executable(forge-bindgen src/bindgen_main.cpp)
-target_link_libraries(forge-bindgen PRIVATE forge_core)
-
-# ---------------------------------------------------------------- libraries (C++26 reflection)
+# ---------------------------------------------------------------- options
 #
-# Libraries need a compiler with C++26 reflection. Either the project compiler
-# supports -freflection, or point FORGE_LIBRARY_CXX at one (e.g. g++-16-isolated).
-# They only share the C ABI with the host, so the compilers may differ.
+# Everything is configurable from the cache (cmake -D..., CMakePresets.json, or
+# set() before add_subdirectory / FetchContent_MakeAvailable / CPMAddPackage).
 
-set(FORGE_LIBRARY_CXX "" CACHE STRING "Reflection-capable C++ compiler for Forge libraries")
+option(FORGE_BUILD_RUNTIME "Build the plugin runtime (forge::forge; needs wasmtime and cargo)" ON)
+option(FORGE_SHARED_LIBRARIES "Let the runtime load services from shared libraries (.dll/.so/.dylib). \
+OFF: services can only be linked into the application, and no native code is ever loaded at run time" ON)
+option(FORGE_BUILD_BINDGEN "Build forge-bindgen (Rust bindings from shared libraries)" ${FORGE_SHARED_LIBRARIES})
+option(FORGE_BUILD_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
+option(FORGE_BUILD_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
+option(FORGE_INSTALL "Generate install rules and a CMake package" ${PROJECT_IS_TOP_LEVEL})
+option(FORGE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors (forge's own targets)" OFF)
+option(FORGE_CLANG_TIDY "Run clang-tidy while compiling forge's own targets" OFF)
+option(FORGE_SANITIZERS "Build forge's own targets with AddressSanitizer and UBSan (GCC/Clang, not MinGW)" OFF)
 
-include(CheckCXXCompilerFlag)
-check_cxx_compiler_flag(-freflection FORGE_HAS_REFLECTION)
+set(FORGE_LIBRARY_CXX "" CACHE STRING
+    "Reflection-capable C++ compiler for forge_add_library(... REFLECTION) when the project compiler has none")
 
-set(FORGE_SDK_HEADERS
-    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/forge_abi.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/cpp/forgelibsdk.hpp"
-)
-set(FORGE_BINDING_TARGETS "")
-
-# forge_add_library(<name> <sources>...): builds <name>.so/.dll from sources
-# under library/<name>/, then generates its Rust bindings (bindings/<name>.rs).
-# Dependencies go after LINK. With FORGE_LIBRARY_CXX the library is compiled by
-# that compiler directly, so only header-only (INTERFACE) dependencies can be
-# used: their include directories and definitions are passed on the command line.
-function(forge_add_library name)
-    cmake_parse_arguments(PARSE_ARGV 1 arg "" "" "LINK")
-    set(ARGN ${arg_UNPARSED_ARGUMENTS})
-    list(TRANSFORM ARGN PREPEND "library/${name}/")
-    set(output "${FORGE_LIBRARY_OUTPUT}/${name}${CMAKE_SHARED_LIBRARY_SUFFIX}")
-    # PE/COFF (Windows) has no PIC or ELF visibility: exports are __declspec(dllexport).
-    # Linux: $ORIGIN rpath so dependencies placed next to the library are found
-    # (Windows gets the same from LoadLibraryExW in the host).
-    if(WIN32)
-        set(pic_flags "")
-    else()
-        set(pic_flags -fPIC -fvisibility=hidden "-Wl,-rpath,\$ORIGIN")
-    endif()
-    if(FORGE_LIBRARY_CXX)
-        list(TRANSFORM ARGN PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/" OUTPUT_VARIABLE sources)
-        file(GLOB headers CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/library/${name}/*.hpp")
-        set(dep_flags "")
-        foreach(dep IN LISTS arg_LINK)
-            get_target_property(type ${dep} TYPE)
-            if(NOT type STREQUAL "INTERFACE_LIBRARY")
-                message(FATAL_ERROR "forge_add_library(${name}): ${dep} is not header-only; "
-                                    "FORGE_LIBRARY_CXX builds can only use header-only dependencies")
-            endif()
-            list(APPEND dep_flags
-                "$<LIST:TRANSFORM,$<TARGET_PROPERTY:${dep},INTERFACE_INCLUDE_DIRECTORIES>,PREPEND,-I>"
-                "$<LIST:TRANSFORM,$<TARGET_PROPERTY:${dep},INTERFACE_COMPILE_DEFINITIONS>,PREPEND,-D>")
-        endforeach()
-        add_custom_command(
-            OUTPUT "${output}"
-            COMMAND ${FORGE_LIBRARY_CXX} -std=c++26 -freflection -O2 -shared ${pic_flags}
-                    -static-libstdc++ -static-libgcc
-                    "-I${CMAKE_CURRENT_SOURCE_DIR}/sdk/cpp" ${dep_flags} ${sources} -o "${output}"
-            DEPENDS ${sources} ${headers} ${FORGE_SDK_HEADERS}
-            COMMENT "Building library ${name} with ${FORGE_LIBRARY_CXX}"
-            VERBATIM
-            COMMAND_EXPAND_LISTS
-        )
-        add_custom_target(library_${name} ALL DEPENDS "${output}")
-
-        # Never built: only gives clangd compile commands for these sources.
-        add_library(library_${name}_clangd OBJECT EXCLUDE_FROM_ALL ${ARGN})
-        target_include_directories(library_${name}_clangd PRIVATE sdk/cpp)
-        target_link_libraries(library_${name}_clangd PRIVATE ${arg_LINK})
-    else()
-        add_library(library_${name} SHARED ${ARGN})
-        target_include_directories(library_${name} PRIVATE sdk/cpp)
-        target_compile_options(library_${name} PRIVATE -freflection)
-        target_link_libraries(library_${name} PRIVATE ${arg_LINK})
-        if(MINGW)
-            # Self-contained DLL: no libstdc++-6.dll / libgcc_s to ship or find.
-            target_link_options(library_${name} PRIVATE -static-libstdc++ -static-libgcc)
-        endif()
-        set_target_properties(library_${name} PROPERTIES
-            OUTPUT_NAME "${name}"
-            PREFIX ""
-            CXX_VISIBILITY_PRESET hidden
-            BUILD_RPATH "\$ORIGIN"
-            INSTALL_RPATH "\$ORIGIN"
-            LIBRARY_OUTPUT_DIRECTORY "${FORGE_LIBRARY_OUTPUT}"
-            RUNTIME_OUTPUT_DIRECTORY "${FORGE_LIBRARY_OUTPUT}"
-        )
-    endif()
-
-    set(bindings "${FORGE_BINDINGS}/${name}.rs")
-    add_custom_command(
-        OUTPUT "${bindings}"
-        COMMAND forge-bindgen -o "${bindings}" "${output}"
-        DEPENDS forge-bindgen library_${name} "${output}"
-        COMMENT "Generating Rust bindings for ${name}"
-        VERBATIM
-    )
-    add_custom_target(bindings_${name} ALL DEPENDS "${bindings}")
-    set(FORGE_BINDING_TARGETS ${FORGE_BINDING_TARGETS} bindings_${name} PARENT_SCOPE)
-endfunction()
-
-if(FORGE_LIBRARY_CXX OR FORGE_HAS_REFLECTION)
-    forge_add_library(log main.cpp LINK spdlog::spdlog_header_only)
-    forge_add_library(store library.cpp kv.cpp counter.cpp)
-else()
-    message(WARNING "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} lacks C++26 reflection: "
-                    "Forge libraries will not be built. Set FORGE_LIBRARY_CXX to a compiler that has it.")
+if(FORGE_BUILD_BINDGEN AND NOT FORGE_SHARED_LIBRARIES)
+    message(FATAL_ERROR "FORGE_BUILD_BINDGEN needs FORGE_SHARED_LIBRARIES (it loads shared libraries)")
 endif()
 
-# ---------------------------------------------------------------- bindings + plugins (Rust -> wasm)
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(GNUInstallDirs)
+include(ForgeWarnings)
 
-find_program(CARGO cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+if(PROJECT_IS_TOP_LEVEL)
+    # build/<preset>/compile_commands.json for clangd (see .clangd).
+    set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+endif()
 
-function(forge_add_plugin name)
-    set(dir "${CMAKE_CURRENT_SOURCE_DIR}/plugin/${name}")
-    set(target_dir "${CMAKE_BINARY_DIR}/cargo")
-    string(REPLACE "-" "_" crate "forge-${name}")
-    add_custom_target(plugin_${name} ALL
-        COMMAND "${CMAKE_COMMAND}" -E env "FORGE_BINDINGS=${FORGE_BINDINGS}"
-                "${CARGO}" build --release --target wasm32-unknown-unknown
-                --manifest-path "${dir}/Cargo.toml" --target-dir "${target_dir}"
-        COMMAND "${CMAKE_COMMAND}" -E copy
-                "${target_dir}/wasm32-unknown-unknown/release/${crate}.wasm"
-                "${FORGE_PLUGIN_OUTPUT}/${name}.wasm"
-        WORKING_DIRECTORY "${dir}"
-        COMMENT "Building plugin ${name}"
-        VERBATIM
+# ---------------------------------------------------------------- headers
+#
+# forge::abi  the C ABI (C99), for native libraries in any language.
+# forge::sdk  the C++ service SDK (C++20; C++26 reflection optional).
+
+configure_file(cmake/version.hpp.in "${PROJECT_BINARY_DIR}/include/forge/version.hpp" @ONLY)
+
+add_library(forge_abi INTERFACE)
+add_library(forge::abi ALIAS forge_abi)
+target_include_directories(forge_abi INTERFACE
+    "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
+    "$<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+)
+set_target_properties(forge_abi PROPERTIES EXPORT_NAME abi)
+
+add_library(forge_sdk INTERFACE)
+add_library(forge::sdk ALIAS forge_sdk)
+target_link_libraries(forge_sdk INTERFACE forge::abi)
+target_compile_features(forge_sdk INTERFACE cxx_std_20)
+set_target_properties(forge_sdk PROPERTIES EXPORT_NAME sdk)
+
+# ---------------------------------------------------------------- runtime
+
+if(FORGE_BUILD_RUNTIME)
+    include(ForgeDependencies)
+
+    add_library(forge STATIC
+        src/bindgen.cpp
+        src/events.cpp
+        src/log.cpp
+        src/plugin.cpp
+        src/registry.cpp
+        src/runtime.cpp
     )
-    if(FORGE_BINDING_TARGETS)
-        add_dependencies(plugin_${name} ${FORGE_BINDING_TARGETS})
+    add_library(forge::forge ALIAS forge)
+    if(FORGE_SHARED_LIBRARIES)
+        if(WIN32)
+            target_sources(forge PRIVATE src/platform/shared_library_windows.cpp)
+        else()
+            target_sources(forge PRIVATE src/platform/shared_library_posix.cpp)
+            target_link_libraries(forge PRIVATE ${CMAKE_DL_LIBS})
+        endif()
     endif()
-endfunction()
+    target_link_libraries(forge
+        PUBLIC forge::sdk
+        PRIVATE "$<BUILD_INTERFACE:forge_wasmtime>" "$<INSTALL_INTERFACE:forge::wasmtime>"
+    )
+    target_include_directories(forge PRIVATE src)
+    target_compile_features(forge PUBLIC cxx_std_20)
+    set_target_properties(forge PROPERTIES
+        EXPORT_NAME forge
+        POSITION_INDEPENDENT_CODE ON
+    )
+    forge_target_defaults(forge)
+endif()
 
-forge_add_plugin(test)
-forge_add_plugin(notes)
+# ---------------------------------------------------------------- tools
+
+if(FORGE_BUILD_RUNTIME AND FORGE_BUILD_BINDGEN)
+    add_executable(forge-bindgen tools/forge-bindgen/main.cpp)
+    add_executable(forge::bindgen ALIAS forge-bindgen)
+    target_link_libraries(forge-bindgen PRIVATE forge::forge)
+    target_compile_features(forge-bindgen PRIVATE cxx_std_23) # <print>
+    set_target_properties(forge-bindgen PROPERTIES EXPORT_NAME bindgen)
+    if(MINGW)
+        # Self-contained: no libstdc++/libgcc/libwinpthread DLLs to ship or find.
+        target_link_options(forge-bindgen PRIVATE -static)
+    endif()
+    forge_target_defaults(forge-bindgen)
+endif()
+
+# forge_add_library(), forge_add_plugin(), forge_add_bindings().
+include(Forge)
+
+# ---------------------------------------------------------------- formatting
+#
+# cmake --build <dir> --target format        rewrite sources with clang-format
+# cmake --build <dir> --target format-check  fail if any source is not formatted
+
+if(PROJECT_IS_TOP_LEVEL)
+    find_program(FORGE_CLANG_FORMAT_EXE NAMES clang-format
+        PATHS "$ENV{LOCALAPPDATA}/Kiln/packages/clang-format/venv/Scripts") # also where kiln installs it
+    if(FORGE_CLANG_FORMAT_EXE)
+        file(GLOB_RECURSE forge_format_sources CONFIGURE_DEPENDS
+            include/*.h include/*.hpp src/*.cpp src/*.hpp tools/*.cpp tests/*.cpp examples/*.cpp examples/*.hpp)
+        add_custom_target(format
+            COMMAND "${FORGE_CLANG_FORMAT_EXE}" -i ${forge_format_sources}
+            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" COMMENT "clang-format" VERBATIM)
+        add_custom_target(format-check
+            COMMAND "${FORGE_CLANG_FORMAT_EXE}" --dry-run --Werror ${forge_format_sources}
+            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" COMMENT "clang-format (check)" VERBATIM)
+    endif()
+endif()
+
+# ---------------------------------------------------------------- examples, tests
+
+if(FORGE_BUILD_TESTS)
+    enable_testing() # before the examples: they add tests too
+endif()
+
+if(FORGE_BUILD_EXAMPLES)
+    if(NOT FORGE_BUILD_RUNTIME)
+        message(FATAL_ERROR "FORGE_BUILD_EXAMPLES needs FORGE_BUILD_RUNTIME")
+    endif()
+    add_subdirectory(examples)
+endif()
+
+if(FORGE_BUILD_TESTS)
+    if(NOT FORGE_BUILD_RUNTIME)
+        message(FATAL_ERROR "FORGE_BUILD_TESTS needs FORGE_BUILD_RUNTIME")
+    endif()
+    add_subdirectory(tests)
+endif()
+
+# ---------------------------------------------------------------- install
+
+if(FORGE_INSTALL)
+    include(ForgeInstall)
+endif()

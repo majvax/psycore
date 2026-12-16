@@ -1,6 +1,23 @@
-# clangd: compile commands come from the CMake build (CMAKE_EXPORT_COMPILE_COMMANDS).
-# Library sources are listed with the host compiler's flags; clangd has no C++26
-# reflection, so the SDK hides registration from it (see FORGE_TOOLING_ONLY).
+# clangd: compile commands come from the CMake build (dev preset, see
+# CMakePresets.json). Configure it once: cmake --preset dev
 CompileFlags:
-  CompilationDatabase: build
-  Remove: [-freflection]
+  CompilationDatabase: build/dev
+  # clangd's Clang has no C++26 reflection (yet): parse reflection-based
+  # sources as plain C++ (FORGE_SERVICE etc. expand to nothing, see
+  # <forge/service.hpp>) and turn off what only GCC understands.
+  Remove: [-freflection, -fconcepts-diagnostics-depth=*, -Wduplicated-cond, -Wduplicated-branches, -Wlogical-op]
+  Add: [-Wno-unknown-warning-option, -DFORGE_TOOLING_ONLY]
+
+Diagnostics:
+  ClangTidy:
+    FastCheckFilter: Loose
+  UnusedIncludes: Strict
+  MissingIncludes: None
+
+Index:
+  Background: Build
+
+InlayHints:
+  Enabled: true
+  ParameterNames: true
+  DeducedTypes: true

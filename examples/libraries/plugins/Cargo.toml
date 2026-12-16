@@ -1,0 +1,19 @@
+# The example's plugins, built to wasm32-unknown-unknown by forge_add_plugin().
+[workspace]
+members = ["hello", "notes"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+forge-sdk = { path = "../../../sdk/rust/forge-sdk" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"

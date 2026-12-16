@@ -1,2 +1,18 @@
-build/
-plugin/*/target/
+# CMake builds (presets put them in build/<preset>)
+/build/
+/out/
+CMakeUserPresets.json
+
+# Cargo
+target/
+examples/*/plugins/Cargo.lock
+
+# Editors
+.vs/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+.cache/
+*.swp
+sdk/rust/forge-sdk/Cargo.lock

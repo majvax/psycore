@@ -2,5 +2,8 @@
 name = "forge-sdk"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = "Write sandboxed WebAssembly plugins for Forge host applications"
+publish = false
 
 [dependencies]

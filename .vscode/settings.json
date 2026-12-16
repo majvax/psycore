@@ -1,0 +1,13 @@
+{
+  "cmake.useCMakePresets": "always",
+  "cmake.configureOnOpen": false,
+  "C_Cpp.intelliSenseEngine": "disabled",
+  "clangd.arguments": ["--header-insertion=never", "--clang-tidy", "--query-driver=**/g++*,**/c++*,**/gcc*"],
+  "rust-analyzer.linkedProjects": [
+    "sdk/rust/forge-sdk/Cargo.toml",
+    "examples/embedded/plugins/Cargo.toml",
+    "examples/libraries/plugins/Cargo.toml"
+  ],
+  "rust-analyzer.cargo.target": "wasm32-unknown-unknown",
+  "files.associations": { "*.wat": "wat" }
+}

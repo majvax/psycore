@@ -1,68 +1,44 @@
-#include "registry.hpp"
+#include <forge/registry.hpp>
+#include <forge/version.hpp>
+
+#include "log_util.hpp"
+
+#if FORGE_WITH_SHARED_LIBRARIES
+#include "platform/shared_library.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
-#include <iterator>
 #include <format>
-#include <print>
+#include <iterator>
 #include <ranges>
-#include <stdexcept>
-
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-// Dependencies of the library are searched in its own directory, then the
-// application directory and System32 -- never PATH or the current directory
-// (no DLL search-order hijacking). Requires an absolute path.
-static void* lib_open(const std::filesystem::path& p)
-{
-    // Report failures as errors instead of "missing DLL" / "bad image" message boxes.
-    DWORD old_mode = 0;
-    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
-    HMODULE h = LoadLibraryExW(std::filesystem::absolute(p).c_str(), nullptr,
-                               LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    DWORD error = GetLastError();
-    SetThreadErrorMode(old_mode, nullptr);
-    SetLastError(error);
-    return h;
-}
-static void* lib_sym(void* h, const char* s) { return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(h), s)); }
-static void lib_close(void* h) { FreeLibrary(static_cast<HMODULE>(h)); }
-static std::string lib_error()
-{
-    DWORD code = GetLastError();
-    char* msg = nullptr;
-    DWORD n = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-                             nullptr, code, 0, reinterpret_cast<LPSTR>(&msg), 0, nullptr);
-    std::string text = n ? std::string(msg, n) : "unknown error";
-    LocalFree(msg);
-    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == '.')) text.pop_back();
-    return std::format("{} (error {})", text, code);
-}
-static constexpr std::string_view lib_ext = ".dll";
-#else
-#include <dlfcn.h>
-// RTLD_NOW: fail now on missing symbols, not mid-call. RTLD_LOCAL: libraries
-// don't see each other's symbols. Dependencies next to the library are found
-// through its $ORIGIN rpath (set by forge_add_library).
-static void* lib_open(const std::filesystem::path& p) { return dlopen(std::filesystem::absolute(p).c_str(), RTLD_NOW | RTLD_LOCAL); }
-static void* lib_sym(void* h, const char* s) { return dlsym(h, s); }
-static void lib_close(void* h) { dlclose(h); }
-static std::string lib_error() { const char* e = dlerror(); return e ? e : "unknown error"; }
-static constexpr std::string_view lib_ext = ".so";
-#endif
+#include <utility>
 
 namespace forge {
 
 namespace {
 
-bool valid_type(uint8_t t) { return t >= FORGE_TYPE_I32 && t <= FORGE_TYPE_STR; }
+bool valid_type(uint8_t t)
+{
+    return t >= FORGE_TYPE_I32 && t <= FORGE_TYPE_STR;
+}
 
 bool valid_signature(const Signature& s)
 {
     return (s.result == FORGE_TYPE_VOID || valid_type(s.result))
-        && (s.variadic() || std::ranges::all_of(s.params, valid_type));
+           && (s.variadic() || std::ranges::all_of(s.params, valid_type));
+}
+
+// Service, method and parameter names end up in wasm import names and in
+// generated code: identifiers only ([A-Za-z_][A-Za-z0-9_]*, at most 128 bytes).
+bool valid_identifier(std::string_view name)
+{
+    if (name.empty() || name.size() > 128) {
+        return false;
+    }
+    auto alpha = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; };
+    auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    return alpha(name.front()) && std::ranges::all_of(name, [&](char c) { return alpha(c) || digit(c); });
 }
 
 std::string_view type_name(uint8_t t)
@@ -71,73 +47,225 @@ std::string_view type_name(uint8_t t)
     return t < names.size() ? names[t] : "?";
 }
 
+// For registries without a runtime (bindings generators): events go nowhere.
+const forge_events no_events{
+    nullptr,
+    [](void*, const char*, size_t) { return int32_t{0}; },
+    [](void*, int32_t) { return false; },
+    [](void*, int32_t, const forge_value*, size_t) { return int32_t{0}; },
+    [](void*, int32_t, const forge_value*, size_t) { },
+    [](void*, void (*)(void*), void*) { },
+};
+
 } // namespace
 
 std::string Method::import_name() const
 {
     std::string out = std::format("{}(", name);
-    for (auto [i, t] : std::views::enumerate(signature.params)) {
-        std::format_to(std::back_inserter(out), "{}{}", i ? "," : "", type_name(t));
+    for (size_t i = 0; i < signature.params.size(); ++i) {
+        std::format_to(std::back_inserter(out), "{}{}", i != 0 ? "," : "", type_name(signature.params[i]));
     }
     out += ')';
-    if (signature.result != FORGE_TYPE_VOID) std::format_to(std::back_inserter(out), "->{}", type_name(signature.result));
+    if (signature.result != FORGE_TYPE_VOID) {
+        std::format_to(std::back_inserter(out), "->{}", type_name(signature.result));
+    }
     return out;
 }
 
-void Registry::load_directory(const std::filesystem::path& dir)
+// ---------------------------------------------------------------- libraries
+
+class Registry::library_handle {
+public:
+#if FORGE_WITH_SHARED_LIBRARIES
+    explicit library_handle(platform::shared_library lib) : lib_(std::move(lib)) { }
+
+private:
+    platform::shared_library lib_;
+#endif
+};
+
+Registry::Registry(const forge_events* events, log_sink log)
+    : events_(events != nullptr ? events : &no_events)
+    , log_(std::move(log))
 {
-    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-        if (entry.is_regular_file() && entry.path().extension() == lib_ext) {
-            load_library(entry.path());
+}
+
+Registry::~Registry()
+{
+    // Services first (their code lives in the libraries), in reverse order.
+    while (!services_.empty()) {
+        services_.pop_back();
+    }
+    libraries_.clear();
+}
+
+bool Registry::supports_shared_libraries()
+{
+    return FORGE_WITH_SHARED_LIBRARIES != 0;
+}
+
+std::string_view Registry::shared_library_extension()
+{
+#if FORGE_WITH_SHARED_LIBRARIES
+    return platform::shared_library_extension();
+#elif defined(_WIN32)
+    return ".dll";
+#elif defined(__APPLE__)
+    return ".dylib";
+#else
+    return ".so";
+#endif
+}
+
+const Service* Registry::find(std::string_view service) const
+{
+    auto it = std::ranges::find(services_, service, &Service::name);
+    return it == services_.end() ? nullptr : &*it;
+}
+
+void Registry::check_open(std::string_view what) const
+{
+    if (sealed_) {
+        throw registry_error(
+            std::format("cannot add {}: plugins are already loaded (register services before loading plugins)", what));
+    }
+}
+
+void Registry::add_library(std::string_view name, forge_library_init_fn init)
+{
+    if (init == nullptr) {
+        throw registry_error(std::format("library {}: no init function", name));
+    }
+    add_library_impl(name, [init](const forge_registrar* r) { return init(r); });
+}
+
+void Registry::add_library_impl(std::string_view name, const std::function<int32_t(const forge_registrar*)>& init)
+{
+    check_open(std::format("library {}", name));
+    detail::log(log_, log_level::info, "Loading library {}", name);
+
+    const size_t before = services_.size();
+    current_library_ = name;
+    const forge_registrar registrar{FORGE_ABI_VERSION, this, events_, &add_service, &add_method};
+    int32_t status = 1;
+    try {
+        status = init(&registrar);
+    } catch (...) {
+        status = 1; // a C init must not throw; a C++ one is wrapped by run_library_init
+    }
+    current_library_.clear();
+    if (status != 0) {
+        // Nothing half-registered stays behind.
+        while (services_.size() > before) {
+            services_.pop_back();
         }
+        throw registry_error(std::format("library {} failed to initialize (status {})", name, status));
     }
 }
 
 void Registry::load_library(const std::filesystem::path& path)
 {
-    std::unique_ptr<void, void (*)(void*)> handle(lib_open(path), lib_close);
-    if (!handle) {
-        throw std::runtime_error(std::format("cannot load library {}: {}", path.string(), lib_error()));
+#if FORGE_WITH_SHARED_LIBRARIES
+    check_open(std::format("library {}", path.string()));
+    std::unique_ptr<library_handle> handle;
+    forge_library_init_fn init = nullptr;
+    try {
+        platform::shared_library lib(path);
+        init = reinterpret_cast<forge_library_init_fn>(lib.symbol(FORGE_LIBRARY_INIT_SYMBOL));
+        if (init == nullptr) {
+            throw registry_error(std::format("{} does not export " FORGE_LIBRARY_INIT_SYMBOL, path.string()));
+        }
+        handle = std::make_unique<library_handle>(std::move(lib));
+    } catch (const registry_error&) {
+        throw;
+    } catch (const std::exception& e) {
+        throw registry_error(e.what());
     }
-    auto init = reinterpret_cast<forge_library_init_fn>(lib_sym(handle.get(), FORGE_LIBRARY_INIT_SYMBOL));
-    if (!init) {
-        throw std::runtime_error(std::format("{} does not export " FORGE_LIBRARY_INIT_SYMBOL, path.string()));
-    }
+    // Kept even if init fails: services it registered before failing were
+    // removed, but code it started (threads...) may still run.
     libraries_.push_back(std::move(handle));
+    add_library(path.stem().string(), init);
+#else
+    throw registry_error(std::format("cannot load {}: forge was built without shared library support "
+                                     "(FORGE_SHARED_LIBRARIES=OFF)",
+                                     path.string()));
+#endif
+}
 
-    if (log_) std::println(log_, "[Forge] Loading library {}", path.filename().string());
-    forge_registrar registrar{FORGE_ABI_VERSION, this, &add_service, &add_method};
-    if (init(&registrar) != 0) {
-        throw std::runtime_error(std::format("library {} failed to initialize", path.string()));
+void Registry::load_directory(const std::filesystem::path& dir)
+{
+    std::vector<std::filesystem::path> paths;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.is_regular_file() && entry.path().extension() == shared_library_extension()) {
+            paths.push_back(entry.path());
+        }
+    }
+    std::ranges::sort(paths); // the same order, hence the same service ids, every run
+    for (const auto& path : paths) {
+        load_library(path);
     }
 }
+
+// ---------------------------------------------------------------- forge_registrar
 
 int32_t Registry::add_service(void* host, const char* name, void* instance, void (*destroy)(void*))
 {
     auto& self = *static_cast<Registry*>(host);
-    if (std::ranges::contains(self.services_, std::string_view(name), &Service::name)) return -1;
-    self.services_.push_back({name, {instance, destroy}, {}});
-    if (self.log_) std::println(self.log_, "[Forge]   service {}", name);
+    if (name == nullptr || !valid_identifier(name) || self.find(name) != nullptr || self.sealed_) {
+        detail::log(self.log_, log_level::error, "Library {}: cannot register service '{}' (invalid or taken name)",
+                    self.current_library_, name != nullptr ? name : "");
+        return -1;
+    }
+    Service service;
+    service.name = name;
+    service.library = self.current_library_;
+    service.instance = {instance, destroy != nullptr ? destroy : [](void*) { }};
+    self.services_.push_back(std::move(service));
+    detail::log(self.log_, log_level::debug, "  service {}", name);
     return static_cast<int32_t>(self.services_.size() - 1);
 }
 
-int32_t Registry::add_method(void* host, int32_t service, const char* name,
-                             const forge_signature* sig, forge_method_fn fn)
+int32_t Registry::add_method(void* host, int32_t service, const char* name, const forge_signature* sig,
+                             forge_method_fn fn)
 {
     auto& self = *static_cast<Registry*>(host);
-    if (service < 0 || static_cast<size_t>(service) >= self.services_.size() || !sig || !fn) return -1;
-    auto& methods = self.services_[service].methods;
-    if (std::ranges::contains(methods, std::string_view(name), &Method::name)) return -1;
-
-    Signature signature{
-        {sig->params, sig->params + sig->param_count},
-        {sig->param_names, sig->param_names + sig->param_count},
-        sig->result,
+    auto reject = [&](std::string_view why) {
+        detail::log(self.log_, log_level::error, "Library {}: cannot register method '{}': {}", self.current_library_,
+                    name != nullptr ? name : "", why);
+        return -1;
     };
-    if (!valid_signature(signature)) return -1;
+    if (service < 0 || static_cast<size_t>(service) >= self.services_.size() || sig == nullptr || fn == nullptr
+        || self.sealed_) {
+        return reject("invalid call");
+    }
+    Service& svc = self.services_[static_cast<size_t>(service)];
+    if (svc.library != self.current_library_) {
+        return reject("the service belongs to another library");
+    }
+    if (name == nullptr || !valid_identifier(name)) {
+        return reject("invalid name");
+    }
+    if (std::ranges::find(svc.methods, std::string_view(name), &Method::name) != svc.methods.end()) {
+        return reject("name taken");
+    }
+    if (sig->param_count > 64 || (sig->param_count > 0 && sig->params == nullptr)) {
+        return reject("invalid parameters");
+    }
 
-    methods.push_back({name, std::move(signature), fn});
-    if (self.log_) std::println(self.log_, "[Forge]     method {}.{}", self.services_[service].name, name);
+    Signature signature;
+    signature.params.assign(sig->params, sig->params + sig->param_count);
+    signature.result = sig->result;
+    for (uint32_t i = 0; i < sig->param_count; ++i) {
+        const char* param = sig->param_names != nullptr ? sig->param_names[i] : nullptr;
+        signature.names.emplace_back(param != nullptr && valid_identifier(param) ? std::string(param)
+                                                                                 : std::format("arg{}", i));
+    }
+    if (!valid_signature(signature)) {
+        return reject("unsupported signature");
+    }
+
+    svc.methods.push_back({name, std::move(signature), fn, sig->flags & FORGE_METHOD_ANY_THREAD});
+    detail::log(self.log_, log_level::debug, "    method {}.{}", svc.name, svc.methods.back().import_name());
     return 0;
 }
 

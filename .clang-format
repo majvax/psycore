@@ -1,0 +1,52 @@
+# clang-format 23 (sources are formatted with 23.1.5; older versions may disagree).
+---
+Language: Cpp
+BasedOnStyle: WebKit
+Standard: Latest
+ColumnLimit: 120
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+
+AccessModifierOffset: -4
+AlignAfterOpenBracket: Align
+AlignOperands: Align
+AllowShortFunctionsOnASingleLine: InlineOnly
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortLambdasOnASingleLine: All
+AlwaysBreakTemplateDeclarations: Yes
+BreakBeforeBraces: WebKit
+BreakBeforeBinaryOperators: NonAssignment
+BreakConstructorInitializers: BeforeComma
+BreakInheritanceList: BeforeComma
+Cpp11BracedListStyle: true
+FixNamespaceComments: true
+IncludeBlocks: Regroup
+IncludeCategories:
+  - Regex: '^<forge/'
+    Priority: 1
+  - Regex: '^"'
+    Priority: 2
+  - Regex: '^<(wasmtime|doctest|spdlog|fmt)'
+    Priority: 3
+  - Regex: '^<'
+    Priority: 4
+InsertBraces: true
+InsertNewlineAtEOF: true
+KeepEmptyLines:
+  AtStartOfBlock: false
+NamespaceIndentation: None
+PackConstructorInitializers: CurrentLine
+PointerAlignment: Left
+QualifierAlignment: Leave
+ReflowComments: false
+RequiresClausePosition: OwnLine
+SortIncludes: CaseSensitive
+SpaceAfterTemplateKeyword: true
+SpaceBeforeCpp11BracedList: false
+SpacesBeforeTrailingComments: 1
+---
+Language: Json
+DisableFormat: true

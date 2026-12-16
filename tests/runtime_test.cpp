@@ -1,0 +1,366 @@
+// The runtime end to end, with plugins written in the WebAssembly text format:
+// imports and lowering, errors, the sandbox's limits, events and workers.
+
+#include <forge/runtime.hpp>
+
+#include <doctest/doctest.h>
+#include <wasmtime.hh>
+
+#include <chrono>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+// What plugins did, as seen by the host.
+struct probe_state {
+    std::vector<int64_t> records;
+    std::string taken;
+    forge::Runtime* runtime = nullptr;
+};
+
+struct probe {
+    probe_state* s;
+    explicit probe(probe_state* state) : s(state) { }
+
+    int64_t add(int64_t a, int64_t b) const { return a + b; }
+    std::string echo(std::string_view text) const { return std::string(text) + "!"; }
+    void record(int64_t v) { s->records.push_back(v); }
+    void take(std::string_view text) { s->taken = text; }
+    int32_t count(const forge::args& a) const { return static_cast<int32_t>(a.size()); }
+    int64_t fail() const { throw std::runtime_error("boom"); }
+    int32_t twice(int32_t x) const { return 2 * x; }
+    int32_t reenter() const { return s->runtime->call("re", "ping").value_or(-1); }
+};
+
+void register_probe(forge::registrar& r, probe_state& state)
+{
+    r.service<probe>("probe", &state)
+        .method<&probe::add>("add", {"a", "b"})
+        .method<&probe::echo>("echo", {"text"})
+        .method<&probe::record>("record", {"v"})
+        .method<&probe::take>("take", {"text"})
+        .method<&probe::count>("count")
+        .method<&probe::fail>("fail")
+        .method<&probe::twice>("twice", {"x"}, forge::any_thread)
+        .method<&probe::reenter>("reenter");
+}
+
+std::vector<uint8_t> wasm(std::string_view wat)
+{
+    auto bytes = wasmtime::wat2wasm(wat);
+    if (!bytes) {
+        FAIL("invalid test module: ", bytes.err().message());
+    }
+    return bytes.ok();
+}
+
+// Memory, a bump allocator, and the probe's imports.
+constexpr std::string_view prelude = R"wat(
+  (import "probe" "add(i64,i64)->i64" (func $add (param i64 i64 i32) (result i64)))
+  (import "probe" "echo(str)->str" (func $echo (param i32 i32 i32) (result i64)))
+  (import "probe" "record(i64)" (func $record (param i64) (result i64)))
+  (import "probe" "take(str)" (func $take (param i32 i32) (result i64)))
+  (import "probe" "count(args)->i32" (func $count (param i32 i32 i32) (result i64)))
+  (import "probe" "fail()->i64" (func $fail (param i32) (result i64)))
+  (memory (export "memory") 1)
+  (global $heap (mut i32) (i32.const 32768))
+  (func (export "forge_alloc") (param $len i32) (result i32)
+    (local $p i32)
+    (local.set $p (global.get $heap))
+    (global.set $heap (i32.add (global.get $heap) (local.get $len)))
+    (local.get $p))
+)wat";
+
+std::vector<uint8_t> plugin(std::string_view body, std::string_view imports = "")
+{
+    // Imports come before any function.
+    return wasm(std::string("(module ") + std::string(imports) + std::string(prelude) + std::string(body) + ")");
+}
+
+struct fixture {
+    probe_state state;
+    forge::Runtime runtime;
+
+    explicit fixture(forge::Config config = quiet()) : runtime(std::move(config))
+    {
+        state.runtime = &runtime;
+        runtime.registry().add_library("probe", [this](forge::registrar& r) { register_probe(r, state); });
+    }
+
+    static forge::Config quiet()
+    {
+        forge::Config c;
+        c.log = [](forge::log_level, std::string_view) { };
+        return c;
+    }
+};
+
+} // namespace
+
+TEST_CASE("plugins call services with scalars, strings and variadic arguments")
+{
+    fixture f;
+    f.runtime.load_plugin("p", plugin(R"wat(
+      (data (i32.const 1024) "hello")
+      (func (export "forge_on_load") (result i32)
+        ;; add(40, 2) -> out at 0
+        (drop (call $add (i64.const 40) (i64.const 2) (i32.const 0)))
+        (drop (call $record (i64.load (i32.const 0))))
+        ;; echo("hello") -> {ptr, len} at 16, handed back with take
+        (drop (call $echo (i32.const 1024) (i32.const 5) (i32.const 16)))
+        (drop (call $take (i32.load (i32.const 16)) (i32.load (i32.const 20))))
+        ;; count(7, "hello"): two records at 2048
+        (i32.store (i32.const 2048) (i32.const 1))
+        (i64.store (i32.const 2056) (i64.const 7))
+        (i32.store (i32.const 2064) (i32.const 5))
+        (i64.store (i32.const 2072) (i64.or (i64.const 1024) (i64.shl (i64.const 5) (i64.const 32))))
+        (drop (call $count (i32.const 2048) (i32.const 2) (i32.const 32)))
+        (drop (call $record (i64.extend_i32_s (i32.load (i32.const 32)))))
+        (i32.const 0))
+    )wat"));
+    f.runtime.start();
+    CHECK(f.state.records == std::vector<int64_t>{42, 2});
+    CHECK(f.state.taken == "hello!");
+    CHECK(f.runtime.plugins() == std::vector<std::string>{"p"});
+}
+
+TEST_CASE("a service's exception is an error value for the plugin")
+{
+    fixture f;
+    f.runtime.load_plugin("p", plugin(R"wat(
+      (func (export "forge_on_load") (result i32)
+        (local $status i64)
+        (local.set $status (call $fail (i32.const 0)))
+        ;; status = ptr << 32 | len of the message
+        (drop (call $take (i32.wrap_i64 (i64.shr_u (local.get $status) (i64.const 32)))
+                          (i32.wrap_i64 (local.get $status))))
+        (i32.const 0))
+    )wat"));
+    f.runtime.start();
+    CHECK(f.state.taken == "boom");
+}
+
+TEST_CASE("plugins are confined to their memory")
+{
+    fixture f;
+    f.runtime.load_plugin("p", plugin(R"wat(
+      (func (export "forge_bad_pointer") (result i32)
+        (drop (call $take (i32.const 0xFFFFFF00) (i32.const 1000)))
+        (i32.const 0))
+      (func (export "forge_bad_out") (result i32)
+        (drop (call $echo (i32.const 0) (i32.const 1) (i32.const 0xFFFFFFF0)))
+        (i32.const 0))
+      (func (export "forge_bad_variadic") (result i32)
+        (drop (call $count (i32.const 65530) (i32.const 1000) (i32.const 0)))
+        (i32.const 0))
+      (func (export "forge_ping") (result i32) (i32.const 5))
+    )wat"));
+    CHECK_THROWS_AS(f.runtime.call("p", "bad_pointer"), forge::plugin_error);
+    CHECK_THROWS_AS(f.runtime.call("p", "bad_out"), forge::plugin_error);
+    CHECK_THROWS_AS(f.runtime.call("p", "bad_variadic"), forge::plugin_error);
+    // A trap ends the call, not the plugin.
+    CHECK(f.runtime.call("p", "ping") == 5);
+    CHECK_FALSE(f.runtime.call("p", "missing").has_value());
+    CHECK_THROWS_AS(f.runtime.call("p", "not a hook"), forge::plugin_error);
+}
+
+TEST_CASE("plugins only link against the services they may use, with the right types")
+{
+    fixture f;
+    CHECK_THROWS_AS(
+        f.runtime.load_plugin("unknown", wasm(R"wat((module (import "nope" "x()" (func (result i64)))))wat")),
+        forge::plugin_error);
+    CHECK_THROWS_AS(f.runtime.load_plugin("mistyped", wasm(R"wat((module
+                        (import "probe" "add(i64,i64)->i64" (func (param i32 i32 i32) (result i64)))))wat")),
+                    forge::plugin_error);
+    CHECK_THROWS_AS(f.runtime.load_plugin("renamed", wasm(R"wat((module
+                        (import "probe" "add(i32,i32)->i32" (func (param i32 i32 i32) (result i64)))))wat")),
+                    forge::plugin_error);
+    CHECK(f.runtime.plugins().empty());
+
+    forge::Config config = fixture::quiet();
+    config.allow_service = [](std::string_view plugin, std::string_view) { return plugin != "denied"; };
+    fixture g(config);
+    const auto uses_probe = plugin("");
+    CHECK_THROWS_AS(g.runtime.load_plugin("denied", uses_probe), forge::plugin_error);
+    g.runtime.load_plugin("allowed", uses_probe);
+    CHECK(g.runtime.has_plugin("allowed"));
+    // Registering services after plugins are linked is refused.
+    CHECK_THROWS_AS(g.runtime.registry().add_library("late", [](forge::registrar&) { }), forge::registry_error);
+}
+
+TEST_CASE("names and sizes are checked before anything runs")
+{
+    forge::Config config = fixture::quiet();
+    config.limits.max_module_bytes = 64;
+    fixture f(config);
+    const auto module = plugin("");
+    CHECK_THROWS_AS(f.runtime.load_plugin("big", module), forge::plugin_error);
+    CHECK_THROWS_AS(f.runtime.load_plugin("../escape", wasm("(module)")), forge::plugin_error);
+    CHECK_THROWS_AS(f.runtime.load_plugin("p", std::vector<uint8_t>{1, 2, 3}), forge::plugin_error);
+    f.runtime.load_plugin("p", wasm("(module)"));
+    CHECK_THROWS_AS(f.runtime.load_plugin("p", wasm("(module)")), forge::plugin_error); // taken
+}
+
+TEST_CASE("fuel bounds every call")
+{
+    forge::Config config = fixture::quiet();
+    config.limits.fuel_per_call = 1'000'000;
+    config.limits.call_timeout.reset();
+    fixture f(config);
+    f.runtime.load_plugin("p", wasm(R"wat((module
+      (func (export "forge_spin") (result i32) (loop (br 0)) (i32.const 0))
+      (func (export "forge_ping") (result i32) (i32.const 5))))wat"));
+    CHECK_THROWS_AS(f.runtime.call("p", "spin"), forge::plugin_error);
+    CHECK(f.runtime.call("p", "ping") == 5); // a fresh budget
+}
+
+TEST_CASE("a call that runs too long is interrupted")
+{
+    forge::Config config = fixture::quiet();
+    config.limits.call_timeout = std::chrono::milliseconds(50);
+    fixture f(config);
+    f.runtime.load_plugin("p", wasm(R"wat((module
+      (func (export "forge_spin") (result i32) (loop (br 0)) (i32.const 0))
+      (func (export "forge_ping") (result i32) (i32.const 5))))wat"));
+    const auto start = std::chrono::steady_clock::now();
+    CHECK_THROWS_AS(f.runtime.call("p", "spin"), forge::plugin_error);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
+    CHECK(f.runtime.call("p", "ping") == 5);
+
+    // Instantiation (a start function) is bounded too.
+    CHECK_THROWS_AS(f.runtime.load_plugin("stuck", wasm(R"wat((module (func $s (loop (br 0))) (start $s)))wat")),
+                    forge::plugin_error);
+}
+
+TEST_CASE("memory is limited per plugin")
+{
+    forge::Config config = fixture::quiet();
+    config.limits.max_memory_bytes = 1 << 20; // 16 pages
+    fixture f(config);
+    f.runtime.load_plugin("p", plugin(R"wat(
+      (func (export "forge_grow_small") (result i32) (memory.grow (i32.const 4)))
+      (func (export "forge_grow_big") (result i32) (memory.grow (i32.const 100)))
+    )wat"));
+    CHECK(f.runtime.call("p", "grow_small") == 1); // the old size in pages
+    CHECK(f.runtime.call("p", "grow_big") == -1); // refused, not a crash
+    CHECK_THROWS_AS(f.runtime.load_plugin("huge", wasm("(module (memory 100))")), forge::plugin_error);
+}
+
+TEST_CASE("events go both ways")
+{
+    fixture f;
+    f.runtime.load_plugin("p", wasm(R"wat((module
+      (import "forge" "subscribe" (func $subscribe (param i32 i32) (result i32)))
+      (import "forge" "emit" (func $emit (param i32 i32 i32 i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "t.ping")
+      (data (i32.const 16) "t.pong")
+      (global $heap (mut i32) (i32.const 32768))
+      (func (export "forge_alloc") (param $len i32) (result i32)
+        (local $p i32)
+        (local.set $p (global.get $heap))
+        (global.set $heap (i32.add (global.get $heap) (local.get $len)))
+        (local.get $p))
+      (func (export "forge_on_load") (result i32)
+        (drop (call $subscribe (i32.const 0) (i32.const 6)))
+        (i32.const 0))
+      ;; Answers 40 + its first argument, and emits "t.pong" with that argument.
+      (func (export "forge_on_event") (param $event i32) (param $ptr i32) (param $len i32) (param $count i32) (result i32)
+        (call $emit (i32.const 16) (i32.const 6) (local.get $ptr) (i32.const 1))
+        (i32.add (i32.const 40) (i32.wrap_i64 (i64.load (i32.add (local.get $ptr) (i32.const 8))))))))wat"));
+    f.runtime.start();
+
+    int64_t pong = 0;
+    auto sub = f.runtime.events().subscribe("t.pong", [&](const forge::args& a) {
+        pong = a.get<int64_t>(0);
+        return 0;
+    });
+    CHECK(f.runtime.events().wanted("t.ping"));
+    CHECK_FALSE(f.runtime.events().wanted("t.nobody"));
+    CHECK(f.runtime.events().send("t.ping", int64_t{2}) == 42);
+    CHECK(pong == 0); // posted: delivered by pump
+    f.runtime.pump();
+    CHECK(pong == 2);
+
+    sub.reset();
+    CHECK_FALSE(f.runtime.events().wanted("t.pong"));
+}
+
+TEST_CASE("a plugin is never re-entered")
+{
+    fixture f;
+    f.runtime.load_plugin("re", wasm(R"wat((module
+      (import "probe" "reenter()->i32" (func $reenter (param i32) (result i64)))
+      (memory (export "memory") 1)
+      (global $heap (mut i32) (i32.const 32768))
+      (func (export "forge_alloc") (param $len i32) (result i32)
+        (local $p i32)
+        (local.set $p (global.get $heap))
+        (global.set $heap (i32.add (global.get $heap) (local.get $len)))
+        (local.get $p))
+      ;; Non-zero status: reenter() failed (the runtime refused to call back in).
+      (func (export "forge_go") (result i32)
+        (i64.ne (call $reenter (i32.const 0)) (i64.const 0)))
+      (func (export "forge_ping") (result i32) (i32.const 5))))wat"));
+    CHECK(f.runtime.call("re", "go") == 1);
+}
+
+TEST_CASE("workers run in their own instance, with only any-thread services")
+{
+    forge::Config config = fixture::quiet();
+    config.worker_threads = 1;
+    fixture f(config);
+    f.runtime.load_plugin("w", plugin(R"wat(
+      (data (i32.const 0) "job")
+      (data (i32.const 8) "refused")
+      (data (i32.const 16) "allowed")
+      (func (export "forge_on_load") (result i32)
+        (drop (call $spawn (i32.const 0) (i32.const 3) (i32.const 0) (i32.const 0)))
+        (i32.const 0))
+      ;; record() is main-thread only: refused; twice() is any-thread: allowed.
+      (func (export "forge_worker") (param i32 i32 i32 i32) (result i32)
+        (if (i64.ne (call $record (i64.const 1)) (i64.const 0))
+          (then
+            (if (i64.eq (call $twice (i32.const 21) (i32.const 64)) (i64.const 0))
+              (then (call $result (i32.const 8) (i32.const 7)))
+              (else (call $result (i32.const 16) (i32.const 7))))))
+        (i32.const 0))
+      ;; forge.worker: (task, job, ok, output); output is record 3.
+      (func (export "forge_on_event") (param $event i32) (param $ptr i32) (param $len i32) (param $count i32) (result i32)
+        (local $bits i64)
+        (local.set $bits (i64.load (i32.add (local.get $ptr) (i32.const 56))))
+        (drop (call $take (i32.wrap_i64 (local.get $bits)) (i32.wrap_i64 (i64.shr_u (local.get $bits) (i64.const 32)))))
+        (i32.const 1))
+    )wat",
+                                      R"wat(
+      (import "forge" "spawn" (func $spawn (param i32 i32 i32 i32) (result i64)))
+      (import "forge" "result" (func $result (param i32 i32)))
+      (import "probe" "twice(i32)->i32" (func $twice (param i32 i32) (result i64)))
+    )wat"));
+    f.runtime.start();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (f.state.taken.empty() && std::chrono::steady_clock::now() < deadline) {
+        f.runtime.pump();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(f.state.taken == "refused");
+    CHECK(f.state.records.empty());
+}
+
+TEST_CASE("without workers, spawn fails instead of running")
+{
+    forge::Config config = fixture::quiet();
+    config.worker_threads = 0;
+    fixture f(config);
+    f.runtime.load_plugin("w", wasm(R"wat((module
+      (import "forge" "spawn" (func $spawn (param i32 i32 i32 i32) (result i64)))
+      (memory (export "memory") 1)
+      (func (export "forge_worker") (param i32 i32 i32 i32) (result i32) (i32.const 0))
+      (func (export "forge_go") (result i32)
+        (drop (call $spawn (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+        (i32.const 0))))wat"));
+    CHECK_THROWS_AS(f.runtime.call("w", "go"), forge::plugin_error);
+}
