@@ -89,6 +89,7 @@ if(FORGE_BUILD_RUNTIME)
         src/kernel/plugin.cpp
         src/kernel/registry.cpp
         src/kernel/runtime.cpp
+        src/kernel/types.cpp
         # The schema: what bindings are generated from (JSON by glaze).
         src/schema/schema.cpp
         # Bindings for plugin authors.

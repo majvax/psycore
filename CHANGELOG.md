@@ -40,6 +40,10 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   versioned, language-independent document, read and written as JSON
   (`to_json`, `from_json`, which validates untrusted input). The input to
   every bindings generator from now on.
+- The Forge encoding of structured values ([docs/encoding.md](docs/encoding.md)):
+  `<forge/codec.hpp>` encodes and decodes C++ values (records by reflection,
+  `std::vector`, `std::optional`, bytes), `<forge/types.hpp>` holds type tables
+  and `forge::validate_value`, which the kernel uses on untrusted input.
 - glaze 9.1 (`FORGE_GLAZE_VERSION`), a private, header-only dependency of the
   runtime.
 
