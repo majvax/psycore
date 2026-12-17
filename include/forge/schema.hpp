@@ -1,0 +1,83 @@
+// The schema: a description of the services a registry offers plugins,
+// independent of any language. Bindings for plugin authors (Rust, Lua...) are
+// generated from it, and it is what a host or a library ships for them
+// (<name>.forge.json), so that nobody needs to load native code to know what
+// a service looks like.
+//
+//     const forge::schema::document doc = forge::schema::of(runtime.registry());
+//     std::string json = forge::schema::to_json(doc);
+//     forge::schema::document back = forge::schema::from_json(json);   // throws schema_error
+//
+// Versioned: `version` is bumped on any change a reader must know about.
+// Unknown fields are refused when reading, so a newer schema is never
+// half-understood.
+#pragma once
+
+#include <forge/registry.hpp>
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace forge::schema {
+
+inline constexpr uint32_t current_version = 1;
+
+// A schema could not be read, or does not describe a valid set of services.
+class schema_error : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+struct param {
+    std::string name;
+    std::string type; // "i32" "i64" "f64" "bool" "str", or "args" (variadic, alone)
+
+    bool operator==(const param&) const = default;
+};
+
+struct method {
+    std::string name;
+    std::vector<param> params;
+    std::string result = "void"; // a param type but "args", or "void"
+    bool any_thread = false; // callable from plugin workers
+
+    bool operator==(const method&) const = default;
+};
+
+struct service {
+    std::string name;
+    std::string library; // the library that registered it
+    std::vector<method> methods;
+
+    bool operator==(const service&) const = default;
+};
+
+struct document {
+    uint32_t version = current_version;
+    std::string forge; // the Forge version that wrote it
+    std::vector<service> services;
+
+    bool operator==(const document&) const = default;
+};
+
+// The services of `registry`, in registration order.
+[[nodiscard]] document of(const Registry& registry);
+
+// JSON, indented when `pretty`. Throws schema_error if it cannot be written.
+[[nodiscard]] std::string to_json(const document& doc, bool pretty = true);
+// Reads and checks a document: its version, its names and types. Throws
+// schema_error, with the position of the problem.
+[[nodiscard]] document from_json(std::string_view json);
+
+// Why `doc` is not a valid set of services ("" if it is): unknown types,
+// "args" not alone, duplicate or invalid names.
+[[nodiscard]] std::string validate(const document& doc);
+
+// "i64" for FORGE_TYPE_I64..., and back. type_of returns 0xFF for an unknown name.
+[[nodiscard]] std::string_view type_name(uint8_t type);
+[[nodiscard]] uint8_t type_of(std::string_view name);
+
+} // namespace forge::schema

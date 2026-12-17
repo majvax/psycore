@@ -36,6 +36,12 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
 - CMake: `FORGE_BACKEND_WASM` (on by default). Off, the runtime builds without
   wasmtime, so no Rust toolchain is needed.
 - `kernel-only` preset (no backends at all), built and tested in CI.
+- `forge::schema` (`<forge/schema.hpp>`): the services of a registry as a
+  versioned, language-independent document, read and written as JSON
+  (`to_json`, `from_json`, which validates untrusted input). The input to
+  every bindings generator from now on.
+- glaze 9.1 (`FORGE_GLAZE_VERSION`), a private, header-only dependency of the
+  runtime.
 
 ### Changed
 

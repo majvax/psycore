@@ -3,7 +3,7 @@
 Status: agreed plan, 2026-12-17. Source of intent: [future.md](future.md).
 This document says where Forge is today, where it is going, what changes on the
 way, and in which order. Decisions marked **(decision)** were agreed on
-2026-12-17. §15 lists them, and the one item still to settle (a spike).
+2026-12-17. §15 lists them.
 
 ---
 
@@ -272,6 +272,32 @@ configuration, and it proves the kernel doesn't depend on any backend.
   Choose BEVE if it decodes safely and compactly in Rust. Otherwise write the
   Forge encoding. Either way, the codec stays behind one internal interface,
   so it can be replaced.
+
+  **Spike result (2026-12-17): the Forge encoding (decision).** The `beve`
+  crate (11.2.1, serde, `default-features = false`) decodes and validates
+  well, but it adds **~135 KB** to a release wasm plugin (16.8 KB → 151.5 KB
+  for a plugin decoding a `Vec<struct>`, `opt-level = "s"`, LTO, stripped).
+  Today's example plugins are 23–50 KB, and every worker instance loads its
+  own copy. The Forge encoding is generated per type by bindgen (plain Rust,
+  no serde), so it costs a few KB.
+
+  It is also faster. A native Rust benchmark (release, LTO) decoded the same
+  owned structs, with UTF-8 validation on both sides:
+
+  | Case | Forge encoding | `beve` (serde) |
+  | --- | --- | --- |
+  | decode 10 records (`Vec<User>`) | 1.4 µs | 2.4 µs (1.7× slower) |
+  | decode 1000 records | 211 µs | 268 µs (1.3× slower) |
+  | encode 1000 records | 12 µs | 34 µs (2.9× slower) |
+  | decode 100 000 `f64` | 26 µs | 295 µs (11× slower) |
+  | size of 1000 records | 49 KB | 63 KB |
+
+  BEVE is self-describing (a type tag per value), and the serde path decodes
+  numeric arrays one element at a time. A schema-driven decoder skips both.
+  BEVE's speed comes from glaze's C++ implementation, which doesn't help
+  inside a Rust plugin. glaze stays the C++ serializer for JSON,
+  TOML and YAML. BEVE could still be used where size doesn't matter (native
+  libraries, host tooling).
 - **(decision)** Keep Forge's own core-wasm ABI, and don't move to the
   WebAssembly Component Model before 1.0. The Component Model has records,
   lists and results natively. But it would tie the type system to wasm while
@@ -982,4 +1008,4 @@ storage module, possibly a UI module (ImGui), and possibly Python on wasm.
 | Network permissions | `net.http` with a per-host allowlist, refusing private and loopback addresses by default |
 | HTTP implementation | `glz::http_client`. Forge handles redirects and deadlines itself. DNS rebinding stays a documented gap until glaze has a connect hook |
 | Modules | Opt-in, the first one (HTTP) right after permissions and signing. UI not planned now |
-| Composite-value codec | **Open**: BEVE vs a Forge encoding, settled by a spike at the start of phase 2 |
+| Composite-value codec | The Forge encoding, generated per type (BEVE costs ~135 KB per wasm plugin, §5.1) |

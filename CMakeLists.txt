@@ -89,12 +89,17 @@ if(FORGE_BUILD_RUNTIME)
         src/kernel/plugin.cpp
         src/kernel/registry.cpp
         src/kernel/runtime.cpp
+        # The schema: what bindings are generated from (JSON by glaze).
+        src/schema/schema.cpp
         # Bindings for plugin authors.
         src/bindgen/lua.cpp
         src/bindgen/rust.cpp
         src/bindgen/write.cpp
     )
     add_library(forge::forge ALIAS forge)
+    include("${PROJECT_SOURCE_DIR}/cmake/build/glaze.cmake")
+    # Header-only and private: forge.a needs nothing of it at link time.
+    target_link_libraries(forge PRIVATE "$<BUILD_INTERFACE:glaze::glaze>")
     if(FORGE_BACKEND_WASM)
         include("${PROJECT_SOURCE_DIR}/cmake/build/wasmtime.cmake")
         target_sources(forge PRIVATE src/backends/wasm/backend.cpp src/backends/wasm/plugin.cpp)
