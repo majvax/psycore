@@ -14,6 +14,7 @@ add_executable(forge-tests
     core/backend_test.cpp
     core/schema_test.cpp
     core/codec_test.cpp
+    core/structured_test.cpp
     # Plugins end to end: Lua (and WebAssembly below).
     lua/lua_test.cpp
 )

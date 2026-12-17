@@ -32,15 +32,18 @@ bool valid_hook(std::string_view hook)
 
 forge_value call_result::value() const
 {
-    if (value_.type == FORGE_TYPE_STR) {
-        return to_abi(std::string_view(str_));
+    if (value_.type == FORGE_TYPE_STR || value_.type == FORGE_TYPE_ENCODED) {
+        forge_value v{value_.type, {}};
+        v.as.str = {str_.data(), str_.size()};
+        return v;
     }
     return value_;
 }
 
 namespace {
 
-constexpr std::string_view type_name(uint8_t type)
+// A value's type, in messages.
+constexpr std::string_view value_type_name(uint8_t type)
 {
     switch (type) {
     case FORGE_TYPE_VOID: return "void";
@@ -49,9 +52,15 @@ constexpr std::string_view type_name(uint8_t type)
     case FORGE_TYPE_F64: return "f64";
     case FORGE_TYPE_BOOL: return "bool";
     case FORGE_TYPE_STR: return "str";
-    case FORGE_TYPE_ARGS: return "args";
+    case FORGE_TYPE_ENCODED: return "encoded value";
     default: return "invalid";
     }
+}
+
+// Whether a parameter of type `t` is passed as FORGE_TYPE_ENCODED.
+bool encoded(type_ref t)
+{
+    return t == bytes_type || t >= first_structured;
 }
 
 // Why `args` don't fit `method` under `limits`, or "" if they do.
@@ -83,19 +92,36 @@ std::string check_args(const Limits& limits, const Method& method, std::span<con
         }
         return {};
     }
+    const auto expected = [&](type_ref t) {
+        return method.types != nullptr ? method.types->name_of(t)
+                                       : std::string(value_type_name(static_cast<uint8_t>(t)));
+    };
     if (args.size() != sig.params.size()) {
         return std::format("takes {} argument{}, got {}", sig.params.size(), sig.params.size() == 1 ? "" : "s",
                            args.size());
     }
     for (size_t i = 0; i < args.size(); ++i) {
-        if (args[i].type != sig.params[i]) {
-            return std::format("argument {} ({}) is a {}, expected a {}", i + 1,
-                               i < sig.names.size() ? sig.names[i] : std::string("?"), type_name(args[i].type),
-                               type_name(sig.params[i]));
+        const type_ref t = sig.params[i];
+        const std::string name = i < sig.names.size() ? sig.names[i] : std::string("?");
+        if (args[i].type != (encoded(t) ? type_ref{FORGE_TYPE_ENCODED} : t)) {
+            return std::format("argument {} ({}) is a {}, expected a {}", i + 1, name, value_type_name(args[i].type),
+                               expected(t));
         }
-        if (args[i].type == FORGE_TYPE_STR) {
+        if (args[i].type == FORGE_TYPE_STR || args[i].type == FORGE_TYPE_ENCODED) {
             if (std::string why = check_str(args[i]); !why.empty()) {
                 return why;
+            }
+        }
+        if (args[i].type == FORGE_TYPE_ENCODED) {
+            // Untrusted bytes: checked against the type before the service sees them.
+            if (method.types == nullptr) {
+                return "no type table for a structured parameter";
+            }
+            const std::span bytes(reinterpret_cast<const std::byte*>(args[i].as.str.data), args[i].as.str.len);
+            if (std::string why =
+                    validate_value(*method.types, t, bytes, {limits.max_value_depth, limits.max_string_bytes});
+                !why.empty()) {
+                return std::format("argument {} ({}) is not a valid {}: {}", i + 1, name, expected(t), why);
             }
         }
     }
@@ -147,9 +173,12 @@ call_result invoke(const plugin& caller, const Limits& limits, const Service& se
             out.error_ = st.error.empty() ? "unknown error" : std::move(st.error);
             return out;
         }
-        const uint8_t result = method.signature.result;
+        const type_ref result = method.signature.result;
         if (result == FORGE_TYPE_STR) {
             out.value_ = forge_value{FORGE_TYPE_STR, {}};
+        } else if (encoded(result)) {
+            // From the service (trusted): encoded by forge::codec.
+            out.value_ = forge_value{FORGE_TYPE_ENCODED, {}};
         } else if (result == FORGE_TYPE_VOID) {
             out.value_ = forge_value{FORGE_TYPE_VOID, {}};
         } else if (call.result.type != result) {

@@ -5,8 +5,10 @@
 
 #include <doctest/doctest.h>
 
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -105,4 +107,65 @@ TEST_CASE("schema: untrusted JSON is checked")
     } catch (const schema_error& e) {
         CHECK(std::string_view(e.what()).contains("s.m: parameter x has an invalid type 'int'"));
     }
+}
+
+namespace {
+
+struct point {
+    double x = 0;
+    double y = 0;
+};
+
+struct shape {
+    std::string name;
+    std::vector<point> points;
+    std::optional<point> anchor;
+};
+
+struct shapes {
+    std::optional<shape> find(std::string_view) const { return std::nullopt; }
+    int32_t count(const std::vector<shape>&) const { return 0; }
+};
+
+} // namespace
+
+TEST_CASE("schema: records and structured types")
+{
+    forge::Registry registry;
+    registry.add_library("geo", [](forge::registrar& r) {
+        r.service<shapes>("shapes").method<&shapes::find>("find", {"name"}).method<&shapes::count>("count", {"all"});
+    });
+    const auto doc = forge::schema::of(registry);
+    REQUIRE(doc.records.size() == 2);
+    CHECK(doc.records[0].name == "point");
+    CHECK(doc.records[1].name == "shape");
+    CHECK(doc.records[1].fields[1] == forge::schema::param{"points", "list<point>"});
+    CHECK(doc.records[1].fields[2] == forge::schema::param{"anchor", "option<point>"});
+    CHECK(doc.services[0].methods[0].result == "option<shape>");
+    CHECK(doc.services[0].methods[1].params[0].type == "list<shape>");
+
+    const auto back = forge::schema::from_json(forge::schema::to_json(doc));
+    CHECK(back == doc);
+    forge::type_table types = forge::schema::types_of(back);
+    CHECK(types.name_of(forge::schema::parse_type(types, "list<option<shape>>")) == "list<option<shape>>");
+    CHECK(forge::schema::parse_type(types, "list<circle>") == 0);
+    CHECK(forge::schema::parse_type(types, "list<void>") == 0);
+    CHECK(forge::schema::parse_type(types, "list<point") == 0);
+
+    auto bad = doc;
+    bad.records[0].fields[0].type = "shape"; // only records listed before
+    CHECK(forge::schema::validate(bad).contains("invalid type 'shape'"));
+    bad = doc;
+    bad.records.push_back(bad.records[0]);
+    CHECK(forge::schema::validate(bad).contains("described twice"));
+    bad = doc;
+    bad.version = 1;
+    CHECK(forge::schema::validate(bad).contains("version 2"));
+    bad = doc;
+    std::string deep = "str";
+    for (int i = 0; i < 100; ++i) {
+        deep = "list<" + deep + ">";
+    }
+    bad.services[0].methods[1].params[0].type = deep;
+    CHECK(forge::schema::validate(bad).contains("invalid type"));
 }

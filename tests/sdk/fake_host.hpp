@@ -3,6 +3,7 @@
 #pragma once
 
 #include <forge/service.hpp>
+#include <forge/types.hpp>
 
 #include <cstdint>
 #include <stdexcept>
@@ -15,9 +16,9 @@ namespace forge_test {
 struct fake_host {
     struct method {
         std::string name;
-        std::vector<uint8_t> params;
+        std::vector<forge::type_ref> params;
         std::vector<std::string> names;
-        uint8_t result;
+        forge::type_ref result;
         uint32_t flags;
         forge_method_fn fn;
     };
@@ -28,6 +29,7 @@ struct fake_host {
         std::vector<method> methods;
     };
     std::vector<service> services;
+    forge::type_table types;
 
     ~fake_host()
     {
@@ -38,7 +40,9 @@ struct fake_host {
 
     forge_registrar registrar()
     {
-        return {FORGE_ABI_VERSION, this, nullptr,
+        return {FORGE_ABI_VERSION,
+                this,
+                nullptr,
                 [](void* host, const char* name, void* instance, void (*destroy)(void*)) {
                     auto& self = *static_cast<fake_host*>(host);
                     for (const auto& s : self.services) {
@@ -57,6 +61,24 @@ struct fake_host {
                     }
                     self.services[static_cast<size_t>(svc)].methods.push_back(std::move(m));
                     return 0;
+                },
+                [](void* host, const forge_type_desc* d) -> uint32_t {
+                    auto& self = *static_cast<fake_host*>(host);
+                    try {
+                        switch (d->kind) {
+                        case FORGE_KIND_LIST: return self.types.add_list(d->element);
+                        case FORGE_KIND_OPTION: return self.types.add_option(d->element);
+                        default: {
+                            std::vector<forge::field> fields;
+                            for (uint32_t i = 0; i < d->field_count; ++i) {
+                                fields.push_back({d->fields[i].name, d->fields[i].type});
+                            }
+                            return self.types.add_record(d->name, std::move(fields));
+                        }
+                        }
+                    } catch (const forge::type_error&) {
+                        return 0;
+                    }
                 }};
     }
 

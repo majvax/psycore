@@ -129,7 +129,8 @@ public:
     // Why it failed (when !ok()).
     [[nodiscard]] const std::string& error() const { return error_; }
     // The result (when ok()): of the method's result type, FORGE_TYPE_VOID for
-    // none. A string points into this call_result.
+    // none. A string or an encoded value (FORGE_TYPE_ENCODED, for structured
+    // results) points into this call_result.
     [[nodiscard]] forge_value value() const;
 
 private:

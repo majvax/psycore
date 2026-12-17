@@ -1,8 +1,8 @@
 // Lua definitions of a registry's services, for lua-language-server (LuaLS).
 #include <forge/bindgen.hpp>
 
-#include "bindgen/write.hpp"
 #include "backends/lua/names.hpp"
+#include "bindgen/write.hpp"
 
 #include <format>
 #include <iterator>
@@ -21,7 +21,7 @@ std::string lua_ident(std::string_view name)
     return lua_keyword(name) ? std::format("{}_", name) : std::string(name);
 }
 
-std::string_view lua_type(uint8_t type)
+std::string_view lua_type(type_ref type)
 {
     switch (type) {
     case FORGE_TYPE_I32:
@@ -29,7 +29,8 @@ std::string_view lua_type(uint8_t type)
     case FORGE_TYPE_F64: return "number";
     case FORGE_TYPE_BOOL: return "boolean";
     case FORGE_TYPE_STR: return "string";
-    default: return "nil";
+    case FORGE_TYPE_VOID: return "nil";
+    default: return "table"; // TODO(phase 2, layer 3): records, lists and options
     }
 }
 

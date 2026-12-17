@@ -19,8 +19,25 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   a deprecation warning.
 - Error messages from service calls that the kernel refuses now read
   `<service>.<method>: <why>`.
+- C ABI version 4 (`FORGE_ABI_VERSION`): libraries must be rebuilt.
+  `forge_signature`'s parameter and result types are `uint32_t` type
+  references, `forge_registrar` gained `add_type`, and `FORGE_TYPE_BYTES`
+  and `FORGE_TYPE_ENCODED` are new.
+- `Signature::params` and `Signature::result` are `forge::type_ref`s, and
+  `Method::import_name()` returns a reference to a string the registry sets.
+- Schema version 2: `records`, and types such as `list<point>`. Version 1
+  documents are still read.
 
 ### Added
+
+- Structured parameters and results: services take and return
+  `std::vector<T>`, `std::optional<T>`, `std::vector<std::byte>` and record
+  structs (by reflection), encoded on the way
+  ([docs/encoding.md](docs/encoding.md)). The registry keeps their types
+  (`Registry::types()`). The kernel validates every encoded argument against
+  its type before the service runs, within `Limits::max_string_bytes` and the
+  new `Limits::max_value_depth`. Wasm plugins pass them as `(ptr, len)`; Lua
+  plugins and generated Rust bindings don't support them yet.
 
 - Public backend interface, `<forge/backend.hpp>`: `forge::backend`,
   `forge::plugin`, `forge::plugin_host`, `forge::plugin_worker`.

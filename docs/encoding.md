@@ -23,6 +23,15 @@ the values, in order, little-endian.
 
 An encoded value is valid only if it is consumed exactly: no trailing bytes.
 
+## Across the C ABI
+
+Structured types are registered by libraries with `forge_registrar::add_type`
+(the C++ SDK does it by reflection) and referred to by number in signatures
+(`>= FORGE_TYPE_FIRST_STRUCTURED`). A structured or bytes argument or result is
+a `forge_value` of type `FORGE_TYPE_ENCODED` whose `as.str` holds the bytes.
+Wasm plugins pass them as `(ptr, len)`, like strings, and get results the same
+way; the import name spells the type out: `"sum(list<cell>)->cell"`.
+
 ## Validation
 
 Plugins are untrusted, so the kernel validates every encoded value a plugin

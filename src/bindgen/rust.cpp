@@ -42,7 +42,7 @@ struct Lowering {
     std::string_view raw; // raw extern type (params) or out type (results)
 };
 
-Lowering lowering(uint8_t type)
+Lowering lowering(type_ref type)
 {
     switch (type) {
     case FORGE_TYPE_I32: return {"i32", "i32"};
@@ -58,6 +58,13 @@ Lowering lowering(uint8_t type)
 void method_bindings(std::string& out, std::string_view service, const Method& method)
 {
     const Signature& sig = method.signature;
+    const auto structured = [](type_ref t) { return t == bytes_type || t >= first_structured; };
+    if (structured(sig.result) || std::ranges::any_of(sig.params, structured)) {
+        // TODO(phase 2, layer 4): generated encoders and decoders.
+        std::format_to(std::back_inserter(out), "    // {}.{}: structured types are not supported in Rust yet\n\n",
+                       service, method.import_name());
+        return;
+    }
     std::string params;
     std::string raw_params;
     std::string prelude;
@@ -65,7 +72,7 @@ void method_bindings(std::string& out, std::string_view service, const Method& m
     auto o = [](std::string& s) { return std::back_inserter(s); };
 
     for (size_t i = 0; i < sig.params.size(); ++i) {
-        const uint8_t t = sig.params[i];
+        const type_ref t = sig.params[i];
         // Parameters are prefixed in the raw declaration so that they never
         // collide with the generated locals (__out).
         const std::string n = ident(sig.names[i]);

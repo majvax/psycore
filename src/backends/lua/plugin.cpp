@@ -339,15 +339,20 @@ std::string_view host_string(lua_State* L, int idx, const Limits& limits)
 }
 
 // Argument `idx` (number `n` for messages) as a value of `type`.
-forge_value to_param(lua_State* L, int idx, int n, uint8_t type, const Limits& limits, std::string_view where,
+forge_value to_param(lua_State* L, int idx, int n, type_ref type, const Limits& limits, std::string_view where,
                      std::string_view param)
 {
     auto bad = [&](std::string_view why) {
         raise(L, std::format("bad argument #{} ({}) to '{}' ({})", n, param, where, why));
     };
     const int t = lua_type(L, idx);
-    auto expected = [&] { bad(std::format("{} expected, got {}", lua_type_of(type), lua_typename(L, t))); };
-    forge_value v{type, {}};
+    if (type == bytes_type || type >= first_structured) {
+        bad("structured values are not supported in Lua yet");
+    }
+    auto expected = [&] {
+        bad(std::format("{} expected, got {}", lua_type_of(static_cast<uint8_t>(type)), lua_typename(L, t)));
+    };
+    forge_value v{static_cast<uint8_t>(type), {}};
     switch (type) {
     case FORGE_TYPE_I32:
     case FORGE_TYPE_I64: {

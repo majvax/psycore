@@ -27,10 +27,10 @@ namespace forge {
 using type_ref = uint32_t;
 
 // Scalars, inside structured values (and, for the first five, as parameters
-// and results). FORGE_TYPE_BYTES only exists inside structured values for now.
-inline constexpr type_ref bytes_type = 7;
+// and results).
+inline constexpr type_ref bytes_type = FORGE_TYPE_BYTES;
 // The first reference to a structured type.
-inline constexpr type_ref first_structured = 64;
+inline constexpr type_ref first_structured = FORGE_TYPE_FIRST_STRUCTURED;
 
 enum class type_kind : uint8_t {
     scalar,
@@ -84,6 +84,13 @@ public:
     [[nodiscard]] std::string name_of(type_ref t) const;
 
     [[nodiscard]] const std::vector<type_desc>& types() const { return types_; }
+    // Removes the types added after the first `count` (a registration that failed).
+    void truncate(size_t count)
+    {
+        if (count < types_.size()) {
+            types_.resize(count);
+        }
+    }
 
 private:
     type_ref add(type_desc desc);

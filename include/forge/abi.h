@@ -35,7 +35,7 @@ extern "C" {
 
 /* Bumped on any incompatible change. A library built for another version is
  * refused by the host (forge_library_init gets a registrar it rejects). */
-#define FORGE_ABI_VERSION 3u
+#define FORGE_ABI_VERSION 4u
 #define FORGE_LIBRARY_INIT_SYMBOL "forge_library_init"
 
 /* Value types. I32..STR double as indices (+1) of forge::value's variant. */
@@ -47,7 +47,37 @@ enum {
     FORGE_TYPE_BOOL = 4,
     FORGE_TYPE_STR = 5, /* UTF-8, not null-terminated */
     FORGE_TYPE_ARGS = 6, /* params only, alone: any number of values of any type */
+    FORGE_TYPE_BYTES = 7, /* a type (not a forge_value type): arbitrary bytes */
+    /* forge_value only: an encoded value (docs/encoding.md) of the structured
+     * type (or bytes) the signature says, in as.str. */
+    FORGE_TYPE_ENCODED = 8,
 };
+
+/* Type references (in signatures, records, lists...) are FORGE_TYPE_I32 to
+ * FORGE_TYPE_BYTES, or structured types from forge_registrar::add_type, which
+ * are >= FORGE_TYPE_FIRST_STRUCTURED. Parameters and results of a structured
+ * type (or bytes) are passed as FORGE_TYPE_ENCODED values. */
+#define FORGE_TYPE_FIRST_STRUCTURED 64u
+
+/* Structured types. */
+enum {
+    FORGE_KIND_LIST = 1, /* of element */
+    FORGE_KIND_OPTION = 2, /* of element */
+    FORGE_KIND_RECORD = 3, /* named, with fields (at least one) */
+};
+
+typedef struct forge_field {
+    const char* name;
+    uint32_t type;
+} forge_field;
+
+typedef struct forge_type_desc {
+    uint8_t kind; /* FORGE_KIND_* */
+    const char* name; /* records */
+    uint32_t element; /* lists, options */
+    const forge_field* fields; /* records */
+    uint32_t field_count;
+} forge_type_desc;
 
 typedef struct forge_str {
     const char* data;
@@ -74,10 +104,10 @@ enum {
 };
 
 typedef struct forge_signature {
-    const uint8_t* params; /* FORGE_TYPE_* per parameter */
+    const uint32_t* params; /* a type reference per parameter */
     const char* const* param_names; /* for generated bindings; may be null */
     uint32_t param_count;
-    uint8_t result; /* FORGE_TYPE_* */
+    uint32_t result; /* a type reference, or FORGE_TYPE_VOID */
     uint32_t flags; /* FORGE_METHOD_* */
 } forge_signature;
 
@@ -90,7 +120,8 @@ typedef struct forge_call {
     size_t arg_count;
     forge_value result; /* set by the method for scalar results */
     void* ctx;
-    void (*return_str)(void* ctx, const char* data, size_t len); /* copied */
+    /* The result, for a str or encoded result (copied). */
+    void (*return_str)(void* ctx, const char* data, size_t len);
     void (*fail)(void* ctx, const char* msg, size_t len); /* copied */
 } forge_call;
 
@@ -129,6 +160,10 @@ typedef struct forge_registrar {
     /* Returns 0 on success, -1 on error. The signature is copied. */
     int32_t (*add_method)(void* host, int32_t service, const char* name, const forge_signature* signature,
                           forge_method_fn fn);
+    /* Registers a structured type (its element and field types first) and
+     * returns its reference, or 0 on error (invalid, or another record of
+     * that name). The same type registered again gets the same reference. */
+    uint32_t (*add_type)(void* host, const forge_type_desc* desc);
 } forge_registrar;
 
 /* Returns 0 on success. */

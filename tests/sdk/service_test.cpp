@@ -54,7 +54,7 @@ TEST_CASE("the builder registers signatures, names and flags")
     REQUIRE(forge::run_library_init(&r, register_calc) == 0);
 
     const auto& add = host.find("calc", "add");
-    CHECK(add.params == std::vector<uint8_t>{FORGE_TYPE_I64, FORGE_TYPE_I64});
+    CHECK(add.params == std::vector<forge::type_ref>{FORGE_TYPE_I64, FORGE_TYPE_I64});
     CHECK(add.names == std::vector<std::string>{"a", "b"});
     CHECK(add.result == FORGE_TYPE_I64);
     CHECK(add.flags == 0);
@@ -63,7 +63,7 @@ TEST_CASE("the builder registers signatures, names and flags")
     CHECK(host.find("calc", "even").names == std::vector<std::string>{"arg0"});
     CHECK(host.find("calc", "greet").names == std::vector<std::string>{"who", "arg1"});
     CHECK(host.find("calc", "greet").result == FORGE_TYPE_STR);
-    CHECK(host.find("calc", "count").params == std::vector<uint8_t>{FORGE_TYPE_ARGS});
+    CHECK(host.find("calc", "count").params == std::vector<forge::type_ref>{FORGE_TYPE_ARGS});
 }
 
 TEST_CASE("thunks marshal arguments and results")

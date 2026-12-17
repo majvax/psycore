@@ -72,6 +72,8 @@
 #include <utility>
 #include <vector>
 
+#include <forge/codec.hpp>
+
 #if defined(__cpp_impl_reflection)
 #define FORGE_HAS_REFLECTION 1
 #include <meta>
@@ -89,11 +91,14 @@ inline constexpr uint32_t any_thread = FORGE_METHOD_ANY_THREAD;
 
 namespace detail {
 
-inline constexpr uint8_t invalid_type = 0xFF;
+inline constexpr type_ref invalid_type = 0xFFFFFFFF;
+// A structured type (or bytes): its reference comes from the host, at
+// registration (forge::codec<T>::add).
+inline constexpr type_ref structured_type = 0xFFFFFFFE;
 
-// FORGE_TYPE_* of a C++ parameter or result type.
+// FORGE_TYPE_* of a C++ parameter or result type, or structured_type.
 template <class T>
-consteval uint8_t type_tag()
+consteval type_ref type_tag()
 {
     using U = std::remove_cvref_t<T>;
     if constexpr (std::is_void_v<U>) {
@@ -110,8 +115,56 @@ consteval uint8_t type_tag()
         return FORGE_TYPE_STR;
     } else if constexpr (std::is_same_v<U, forge::args>) {
         return FORGE_TYPE_ARGS;
+    } else if constexpr (encodable<U>) {
+        return structured_type;
     } else {
         return invalid_type;
+    }
+}
+
+// Registers structured types with the host, through its forge_registrar
+// (forge::codec<T>::add calls these).
+class registrar_types {
+public:
+    explicit registrar_types(const forge_registrar* r) : r_(r) { }
+
+    type_ref add_list(type_ref element) { return add({FORGE_KIND_LIST, nullptr, element, nullptr, 0}); }
+    type_ref add_option(type_ref element) { return add({FORGE_KIND_OPTION, nullptr, element, nullptr, 0}); }
+    type_ref add_record(std::string_view name, const std::vector<field>& fields)
+    {
+        const std::string record(name);
+        std::vector<forge_field> abi;
+        abi.reserve(fields.size());
+        for (const field& f : fields) {
+            abi.push_back({f.name.c_str(), f.type});
+        }
+        return add({FORGE_KIND_RECORD, record.c_str(), 0, abi.data(), static_cast<uint32_t>(abi.size())});
+    }
+
+private:
+    type_ref add(const forge_type_desc& desc)
+    {
+        const type_ref t = r_->add_type(r_->host, &desc);
+        if (t == 0) {
+            throw std::runtime_error(desc.name != nullptr ? std::format("cannot register type {}", desc.name)
+                                                          : std::string("cannot register a type"));
+        }
+        return t;
+    }
+
+    const forge_registrar* r_;
+};
+
+// The type reference of T, registering it first if it is structured.
+template <class T>
+type_ref type_ref_of(const forge_registrar* r)
+{
+    using U = std::remove_cvref_t<T>;
+    if constexpr (type_tag<U>() == structured_type) {
+        registrar_types sink(r);
+        return register_type<U>(sink);
+    } else {
+        return type_tag<U>();
     }
 }
 
@@ -156,15 +209,15 @@ struct callable_info {
     using cls = std::remove_const_t<typename traits::cls>;
     static constexpr bool bound = !std::is_void_v<cls>;
 
-    static constexpr uint8_t result = type_tag<typename traits::result>();
-    static constexpr std::array<uint8_t, traits::arity> params = []<size_t... I>(std::index_sequence<I...>) {
-        return std::array<uint8_t, traits::arity>{type_tag<std::tuple_element_t<I, typename traits::params>>()...};
+    static constexpr type_ref result = type_tag<typename traits::result>();
+    static constexpr std::array<type_ref, traits::arity> params = []<size_t... I>(std::index_sequence<I...>) {
+        return std::array<type_ref, traits::arity>{type_tag<std::tuple_element_t<I, typename traits::params>>()...};
     }(std::make_index_sequence<traits::arity>{});
     static constexpr bool variadic = traits::arity == 1 && params[0] == FORGE_TYPE_ARGS;
 
     static constexpr bool valid_result = result != invalid_type && result != FORGE_TYPE_ARGS;
     static constexpr bool valid_params = [] {
-        for (uint8_t p : params) {
+        for (type_ref p : params) {
             if (p == invalid_type || p == FORGE_TYPE_VOID || (p == FORGE_TYPE_ARGS && !variadic)) {
                 return false;
             }
@@ -195,9 +248,12 @@ decltype(auto) from_abi(const forge_value& v)
         return v.as.f64;
     } else if constexpr (std::is_same_v<U, std::string_view>) {
         return std::string_view(v.as.str.data, v.as.str.len);
-    } else {
-        static_assert(std::is_same_v<U, std::string>);
+    } else if constexpr (std::is_same_v<U, std::string>) {
         return std::string(v.as.str.data, v.as.str.len);
+    } else {
+        // Encoded, and already validated by the host against U's type; the
+        // decoder checks again (with a generous depth: the host's limit applied).
+        return forge::decode<U>(std::string_view(v.as.str.data, v.as.str.len), 1024);
     }
 }
 
@@ -208,6 +264,9 @@ void set_result(forge_call* call, R&& r)
     if constexpr (std::is_same_v<U, std::string> || std::is_same_v<U, std::string_view>) {
         std::string_view s = r;
         call->return_str(call->ctx, s.data(), s.size());
+    } else if constexpr (type_tag<U>() == structured_type) {
+        const std::string bytes = forge::encode(r);
+        call->return_str(call->ctx, bytes.data(), bytes.size());
     } else {
         call->result = to_abi(static_cast<U>(r));
     }
@@ -262,9 +321,14 @@ template <class Info>
 void add_method(const forge_registrar* r, int32_t id, std::string_view service, std::string_view name,
                 std::span<const char* const> param_names, uint32_t flags, forge_method_fn fn)
 {
+    using traits = typename Info::traits;
     const std::string method_name(name);
-    const forge_signature sig{Info::params.data(), param_names.data(), static_cast<uint32_t>(Info::params.size()),
-                              Info::result, flags};
+    // Structured types are registered first: their references come from the host.
+    const auto params = [&]<size_t... I>(std::index_sequence<I...>) {
+        return std::array<type_ref, traits::arity>{type_ref_of<std::tuple_element_t<I, typename traits::params>>(r)...};
+    }(std::make_index_sequence<traits::arity>{});
+    const type_ref result = type_ref_of<typename traits::result>(r);
+    const forge_signature sig{params.data(), param_names.data(), static_cast<uint32_t>(params.size()), result, flags};
     if (r->add_method(r->host, id, method_name.c_str(), &sig, fn) != 0) {
         throw std::runtime_error(std::format("cannot register method {}.{}", service, name));
     }
@@ -287,9 +351,12 @@ void add_described(const forge_registrar* r, int32_t id, std::string_view servic
                    std::initializer_list<std::string_view> param_names, uint32_t flags)
 {
     static_assert(Info::valid_result, "unsupported forge result type: use void, int32_t, int64_t, double, "
-                                      "bool, std::string or std::string_view");
+                                      "bool, std::string, std::string_view, or an encodable type "
+                                      "(std::vector, std::optional, a record struct: see forge/codec.hpp)");
     static_assert(Info::valid_params, "unsupported forge parameter type: use int32_t, int64_t, double, bool, "
-                                      "std::string_view, std::string, or a single const forge::args&");
+                                      "std::string_view, std::string, an encodable type (std::vector, "
+                                      "std::optional, a record struct: see forge/codec.hpp), or a single "
+                                      "const forge::args&");
     const std::vector<std::string> names = param_names_or_default(Info::params.size(), param_names);
     std::vector<const char*> ptrs;
     ptrs.reserve(names.size());

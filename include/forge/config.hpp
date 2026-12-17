@@ -36,8 +36,12 @@ struct Limits {
     size_t max_module_bytes = size_t{64} << 20;
     // Most values a plugin may pass to a variadic method or emit in an event.
     uint32_t max_variadic_args = 1024;
-    // Longest string a plugin may hand to the host (method argument, error, event name...).
+    // Longest string (or encoded structured value) a plugin may hand to the
+    // host: a method argument, an error, an event name...
     uint32_t max_string_bytes = uint32_t{16} << 20;
+    // Deepest nesting of lists, options and records in a structured value a
+    // plugin hands to the host (docs/encoding.md).
+    uint32_t max_value_depth = 32;
 };
 
 struct Config {

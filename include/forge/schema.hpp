@@ -10,7 +10,10 @@
 //
 // Versioned: `version` is bumped on any change a reader must know about.
 // Unknown fields are refused when reading, so a newer schema is never
-// half-understood.
+// half-understood. Version 2 added records and structured types.
+//
+// Types are written as text: the scalars "i32" "i64" "f64" "bool" "str"
+// "bytes", "list<T>", "option<T>", or the name of a record of `records`.
 #pragma once
 
 #include <forge/registry.hpp>
@@ -23,7 +26,7 @@
 
 namespace forge::schema {
 
-inline constexpr uint32_t current_version = 1;
+inline constexpr uint32_t current_version = 2;
 
 // A schema could not be read, or does not describe a valid set of services.
 class schema_error : public std::runtime_error {
@@ -33,9 +36,18 @@ public:
 
 struct param {
     std::string name;
-    std::string type; // "i32" "i64" "f64" "bool" "str", or "args" (variadic, alone)
+    std::string type; // a type (see above), or "args" (variadic, alone)
 
     bool operator==(const param&) const = default;
+};
+
+// A record: named fields (at least one), each of a type. A record only uses
+// the records listed before it.
+struct record {
+    std::string name;
+    std::vector<param> fields;
+
+    bool operator==(const record&) const = default;
 };
 
 struct method {
@@ -58,6 +70,7 @@ struct service {
 struct document {
     uint32_t version = current_version;
     std::string forge; // the Forge version that wrote it
+    std::vector<record> records;
     std::vector<service> services;
 
     bool operator==(const document&) const = default;
@@ -76,7 +89,14 @@ struct document {
 // "args" not alone, duplicate or invalid names.
 [[nodiscard]] std::string validate(const document& doc);
 
-// "i64" for FORGE_TYPE_I64..., and back. type_of returns 0xFF for an unknown name.
+// The records of `doc` as a type table (they must be valid: see validate).
+[[nodiscard]] type_table types_of(const document& doc);
+// The type a text names ("list<point>"...) in `types`, adding the lists and
+// options it needs; 0 if it names no type. "void" and "args" are not types.
+[[nodiscard]] type_ref parse_type(type_table& types, std::string_view text);
+
+// "i64" for FORGE_TYPE_I64... (scalars, "void" and "args"), and back.
+// type_of returns 0xFF for an unknown name.
 [[nodiscard]] std::string_view type_name(uint8_t type);
 [[nodiscard]] uint8_t type_of(std::string_view name);
 

@@ -14,7 +14,7 @@ namespace forge::schema {
 
 namespace {
 
-constexpr std::array<std::string_view, 7> type_names{"void", "i32", "i64", "f64", "bool", "str", "args"};
+constexpr std::array<std::string_view, 8> type_names{"void", "i32", "i64", "f64", "bool", "str", "args", "bytes"};
 
 // The same identifiers as the registry accepts: [A-Za-z_][A-Za-z0-9_]{0,127}.
 bool valid_identifier(std::string_view name)
@@ -31,7 +31,58 @@ bool valid_identifier(std::string_view name)
 // unknown keys rather than ignoring them.
 constexpr glz::opts read_opts{.error_on_unknown_keys = true};
 
+// parse_type, at most `depth` lists and options deep.
+type_ref parse(type_table& types, std::string_view text, int depth)
+{
+    for (std::string_view kind : {"list<", "option<"}) {
+        if (text.starts_with(kind) && text.ends_with('>')) {
+            if (depth == 0) {
+                return 0;
+            }
+            const type_ref inner = parse(types, text.substr(kind.size(), text.size() - kind.size() - 1), depth - 1);
+            if (inner == 0) {
+                return 0;
+            }
+            return kind == "list<" ? types.add_list(inner) : types.add_option(inner);
+        }
+    }
+    const uint8_t scalar = type_of(text);
+    if (scalar != 0xFF) {
+        return type_table::scalar(scalar) ? scalar : 0;
+    }
+    return types.ref_of_record(text);
+}
+
 } // namespace
+
+type_ref parse_type(type_table& types, std::string_view text)
+{
+    return parse(types, text, 32);
+}
+
+type_table types_of(const document& doc)
+{
+    type_table types;
+    for (const record& r : doc.records) {
+        std::vector<field> fields;
+        for (const param& f : r.fields) {
+            const type_ref t = parse_type(types, f.type);
+            if (t == 0) {
+                throw schema_error(std::format("record {}: field {} has an invalid type '{}'", r.name, f.name, f.type));
+            }
+            fields.push_back({f.name, t});
+        }
+        if (types.find_record(r.name) != nullptr) {
+            throw schema_error(std::format("record {} is described twice", r.name));
+        }
+        try {
+            static_cast<void>(types.add_record(r.name, std::move(fields)));
+        } catch (const type_error& e) {
+            throw schema_error(e.what());
+        }
+    }
+    return types;
+}
 
 std::string_view type_name(uint8_t type)
 {
@@ -48,13 +99,28 @@ document of(const Registry& registry)
 {
     document doc;
     doc.forge = FORGE_VERSION_STRING;
+    const type_table& types = registry.types();
+    const auto name = [&](type_ref t) {
+        return t == FORGE_TYPE_VOID || t == FORGE_TYPE_ARGS ? std::string(type_name(static_cast<uint8_t>(t)))
+                                                            : types.name_of(t);
+    };
+    // In table order: a record's fields' types were added before it.
+    for (const type_desc& d : types.types()) {
+        if (d.kind == type_kind::record) {
+            record r{d.name, {}};
+            for (const field& f : d.fields) {
+                r.fields.push_back({f.name, name(f.type)});
+            }
+            doc.records.push_back(std::move(r));
+        }
+    }
     for (const Service& s : registry.services()) {
         service out{s.name, s.library, {}};
         for (const Method& m : s.methods) {
-            method mo{m.name, {}, std::string(type_name(m.signature.result)), m.any_thread()};
+            method mo{m.name, {}, name(m.signature.result), m.any_thread()};
             for (size_t i = 0; i < m.signature.params.size(); ++i) {
                 mo.params.push_back({i < m.signature.names.size() ? m.signature.names[i] : std::format("arg{}", i),
-                                     std::string(type_name(m.signature.params[i]))});
+                                     name(m.signature.params[i])});
             }
             out.methods.push_back(std::move(mo));
         }
@@ -69,6 +135,23 @@ std::string validate(const document& doc)
         return std::format("schema version {} is not supported (this Forge reads 1 to {})", doc.version,
                            current_version);
     }
+    if (doc.version < 2 && !doc.records.empty()) {
+        return "records need schema version 2";
+    }
+    type_table types;
+    try {
+        types = types_of(doc);
+    } catch (const schema_error& e) {
+        return e.what();
+    }
+    // A method's type: "void" (results), "args" (a lone parameter), or a type.
+    const auto type_ref_of = [&](std::string_view text) -> type_ref {
+        const uint8_t special = type_of(text);
+        if (special == FORGE_TYPE_VOID || special == FORGE_TYPE_ARGS) {
+            return special;
+        }
+        return parse_type(types, text);
+    };
     std::unordered_set<std::string_view> services;
     for (const service& s : doc.services) {
         if (!valid_identifier(s.name)) {
@@ -86,14 +169,14 @@ std::string validate(const document& doc)
             if (!methods.insert(m.name).second) {
                 return std::format("{} is described twice", where);
             }
-            const uint8_t result = type_of(m.result);
-            if (result == 0xFF || result == FORGE_TYPE_ARGS) {
+            const type_ref result = m.result == "void" ? type_ref{FORGE_TYPE_VOID} : type_ref_of(m.result);
+            if ((result == 0 && m.result != "void") || result == FORGE_TYPE_ARGS) {
                 return std::format("{}: invalid result type '{}'", where, m.result);
             }
             std::unordered_set<std::string_view> params;
             for (const param& p : m.params) {
-                const uint8_t t = type_of(p.type);
-                if (t == 0xFF || t == FORGE_TYPE_VOID) {
+                const type_ref t = type_ref_of(p.type);
+                if (t == FORGE_TYPE_VOID) {
                     return std::format("{}: parameter {} has an invalid type '{}'", where, p.name, p.type);
                 }
                 if (t == FORGE_TYPE_ARGS && m.params.size() != 1) {

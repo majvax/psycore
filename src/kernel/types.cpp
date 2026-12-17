@@ -116,7 +116,7 @@ type_ref type_table::add_record(std::string_view name, std::vector<field> fields
 
 std::string type_table::name_of(type_ref t) const
 {
-    if (t < std::size(scalar_names) && scalar(t)) {
+    if (t < std::size(scalar_names)) { // scalars, and "void" and "args"
         return std::string(scalar_names[t]);
     }
     if (!valid(t)) {

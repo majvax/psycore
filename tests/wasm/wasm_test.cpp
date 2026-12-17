@@ -366,3 +366,56 @@ TEST_CASE("without workers, spawn fails instead of running")
         (i32.const 0))))wat"));
     CHECK_THROWS_AS(f.runtime.call("w", "go"), forge::plugin_error);
 }
+
+namespace {
+
+struct cell {
+    int32_t x = 0;
+    int32_t y = 0;
+};
+
+struct grid {
+    cell sum(const std::vector<cell>& cells) const
+    {
+        cell out;
+        for (const cell& c : cells) {
+            out.x += c.x;
+            out.y += c.y;
+        }
+        return out;
+    }
+};
+
+} // namespace
+
+TEST_CASE("plugins pass and get structured values, encoded")
+{
+    fixture f;
+    f.runtime.registry().add_library(
+        "grid", [](forge::registrar& r) { r.service<grid>("grid").method<&grid::sum>("sum", {"cells"}); });
+    f.runtime.load_plugin("wasm", "p",
+                          plugin(R"wat(
+      ;; list<cell>: count 2, then {1, 2} and {3, 4}
+      (data (i32.const 1024) "\02\00\00\00\01\00\00\00\02\00\00\00\03\00\00\00\04\00\00\00")
+      ;; a count the bytes cannot hold
+      (data (i32.const 1100) "\ff\ff\ff\7f\01\00\00\00\02\00\00\00")
+      (func (export "forge_sum") (result i32)
+        (drop (call $sum (i32.const 1024) (i32.const 20) (i32.const 64)))
+        ;; the result: {ptr, len} at 64, a cell of 8 bytes at ptr
+        (i32.add (i32.mul (i32.load (i32.load (i32.const 64))) (i32.const 100))
+                 (i32.load offset=4 (i32.load (i32.const 64)))))
+      (func (export "forge_hostile") (result i32)
+        (local $status i64)
+        (local.set $status (call $sum (i32.const 1100) (i32.const 12) (i32.const 64)))
+        (drop (call $take (i32.wrap_i64 (i64.shr_u (local.get $status) (i64.const 32)))
+                          (i32.wrap_i64 (local.get $status))))
+        (i32.const 0))
+    )wat",
+                                 R"wat(
+      (import "grid" "sum(list<cell>)->cell" (func $sum (param i32 i32 i32) (result i64)))
+    )wat"));
+    CHECK(f.runtime.call("p", "sum") == 406);
+    CHECK(f.runtime.call("p", "hostile") == 0);
+    CHECK(f.state.taken
+          == "grid.sum: argument 1 (cells) is not a valid list<cell>: list of 2147483647 elements in 8 bytes");
+}

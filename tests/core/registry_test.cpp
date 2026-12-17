@@ -68,7 +68,7 @@ TEST_CASE("C init functions are accepted, and checked")
 {
     forge::Registry registry;
     registry.add_library("c", [](const forge_registrar* r) -> int32_t {
-        static const uint8_t params[] = {FORGE_TYPE_I32, FORGE_TYPE_ARGS}; // ARGS must be alone
+        static const uint32_t params[] = {FORGE_TYPE_I32, FORGE_TYPE_ARGS}; // ARGS must be alone
         const forge_signature bad{params, nullptr, 2, FORGE_TYPE_VOID, 0};
         const int32_t id = r->add_service(r->host, "c_service", nullptr, nullptr);
         const forge_method_fn fn = [](void*, forge_call*) { };

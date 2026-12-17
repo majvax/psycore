@@ -214,19 +214,25 @@ std::pair<uint32_t, uint32_t> give_values(GuestMemory& mem, std::span<const forg
     return {ptr, static_cast<uint32_t>(len)};
 }
 
+// Whether a value of type `t` crosses encoded (docs/encoding.md).
+bool encoded(type_ref t)
+{
+    return t == bytes_type || t >= first_structured;
+}
+
 FuncType lower(const Signature& sig)
 {
     std::vector<ValType> params;
-    for (uint8_t t : sig.params) {
+    for (type_ref t : sig.params) {
         switch (t) {
         case FORGE_TYPE_I64: params.emplace_back(ValType::i64()); break;
         case FORGE_TYPE_F64: params.emplace_back(ValType::f64()); break;
-        case FORGE_TYPE_STR:
-        case FORGE_TYPE_ARGS:
+        case FORGE_TYPE_I32:
+        case FORGE_TYPE_BOOL: params.emplace_back(ValType::i32()); break;
+        default: // str, args, encoded: (ptr, len)
             params.emplace_back(ValType::i32());
             params.emplace_back(ValType::i32());
             break;
-        default: params.emplace_back(ValType::i32()); break; // i32, bool
         }
     }
     if (sig.result != FORGE_TYPE_VOID) {
@@ -252,14 +258,15 @@ try {
 
     std::vector<forge_value> args;
     size_t i = 0;
-    for (uint8_t t : sig.params) {
-        forge_value v{t, {}};
-        switch (t) {
+    for (type_ref t : sig.params) {
+        forge_value v{static_cast<uint8_t>(encoded(t) ? type_ref{FORGE_TYPE_ENCODED} : t), {}};
+        switch (v.type) {
         case FORGE_TYPE_I32: v.as.i32 = in[i++].i32(); break;
         case FORGE_TYPE_I64: v.as.i64 = in[i++].i64(); break;
         case FORGE_TYPE_F64: v.as.f64 = in[i++].f64(); break;
         case FORGE_TYPE_BOOL: v.as.b = in[i++].i32() != 0; break;
         case FORGE_TYPE_STR:
+        case FORGE_TYPE_ENCODED: // validated by the kernel
             v.as.str =
                 guest_str(mem, limits, static_cast<uint32_t>(in[i].i32()), static_cast<uint32_t>(in[i + 1].i32()));
             i += 2;
@@ -285,12 +292,13 @@ try {
     if (sig.result != FORGE_TYPE_VOID) {
         const auto result = static_cast<uint32_t>(in[i].i32());
         const forge_value v = r.value();
-        switch (sig.result) {
+        switch (v.type) {
         case FORGE_TYPE_I32: mem.write(result, v.as.i32); break;
         case FORGE_TYPE_I64: mem.write(result, v.as.i64); break;
         case FORGE_TYPE_F64: mem.write(result, v.as.f64); break;
         case FORGE_TYPE_BOOL: mem.write<int32_t>(result, v.as.b ? 1 : 0); break;
-        case FORGE_TYPE_STR: {
+        case FORGE_TYPE_STR:
+        case FORGE_TYPE_ENCODED: {
             mem.bytes(result, 8); // before allocating: a bad pointer must not leak a buffer
             auto [ptr, len] = mem.give(std::string_view(v.as.str.data, v.as.str.len));
             mem.write(result, ptr);

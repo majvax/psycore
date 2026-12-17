@@ -13,6 +13,7 @@
 #include <forge/abi.h>
 #include <forge/log.hpp>
 #include <forge/service.hpp>
+#include <forge/types.hpp>
 
 #include <concepts>
 #include <cstdint>
@@ -26,9 +27,9 @@
 namespace forge {
 
 struct Signature {
-    std::vector<uint8_t> params; // FORGE_TYPE_*
+    std::vector<type_ref> params; // scalars, FORGE_TYPE_ARGS alone, or the registry's types
     std::vector<std::string> names;
-    uint8_t result = FORGE_TYPE_VOID;
+    type_ref result = FORGE_TYPE_VOID;
 
     [[nodiscard]] bool variadic() const { return params.size() == 1 && params[0] == FORGE_TYPE_ARGS; }
 };
@@ -38,12 +39,15 @@ struct Method {
     Signature signature;
     forge_method_fn fn = nullptr;
     uint32_t flags = 0; // FORGE_METHOD_*
+    // Wasm import name carrying the full signature, e.g. "count()->i64" or
+    // "save(list<point>)", so wasmtime rejects mismatches that lower to the
+    // same core wasm type. Set by the registry.
+    std::string import;
+    // The registry's types, which the signature's structured types refer to.
+    const type_table* types = nullptr;
 
     [[nodiscard]] bool any_thread() const { return (flags & FORGE_METHOD_ANY_THREAD) != 0; }
-
-    // Wasm import name carrying the full signature, e.g. "count()->i64", so
-    // wasmtime rejects mismatches that lower to the same core wasm type.
-    [[nodiscard]] std::string import_name() const;
+    [[nodiscard]] const std::string& import_name() const { return import; }
 };
 
 struct Service {
@@ -94,6 +98,8 @@ public:
 
     [[nodiscard]] const std::vector<Service>& services() const { return services_; }
     [[nodiscard]] const Service* find(std::string_view service) const;
+    // The structured types (records, lists, options) of the services' methods.
+    [[nodiscard]] const type_table& types() const { return types_; }
 
     // No more libraries: plugins are being linked against these services.
     void seal() { sealed_ = true; }
@@ -108,6 +114,7 @@ private:
     static int32_t add_service(void* host, const char* name, void* instance, void (*destroy)(void*));
     static int32_t add_method(void* host, int32_t service, const char* name, const forge_signature* signature,
                               forge_method_fn fn);
+    static uint32_t add_type(void* host, const forge_type_desc* desc);
 
     const forge_events* events_;
     log_sink log_;
@@ -116,6 +123,7 @@ private:
     // Declared first: destroyed last, after the service instances they own.
     std::vector<std::unique_ptr<library_handle>> libraries_;
     std::vector<Service> services_;
+    type_table types_;
 };
 
 } // namespace forge

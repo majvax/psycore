@@ -18,15 +18,10 @@ namespace forge {
 
 namespace {
 
-bool valid_type(uint8_t t)
+bool valid_signature(const type_table& types, const Signature& s)
 {
-    return t >= FORGE_TYPE_I32 && t <= FORGE_TYPE_STR;
-}
-
-bool valid_signature(const Signature& s)
-{
-    return (s.result == FORGE_TYPE_VOID || valid_type(s.result))
-           && (s.variadic() || std::ranges::all_of(s.params, valid_type));
+    const auto valid = [&](type_ref t) { return types.valid(t); };
+    return (s.result == FORGE_TYPE_VOID || valid(s.result)) && (s.variadic() || std::ranges::all_of(s.params, valid));
 }
 
 // Service, method and parameter names end up in wasm import names and in
@@ -41,12 +36,6 @@ bool valid_identifier(std::string_view name)
     return alpha(name.front()) && std::ranges::all_of(name, [&](char c) { return alpha(c) || digit(c); });
 }
 
-std::string_view type_name(uint8_t t)
-{
-    static constexpr std::array<std::string_view, 7> names{"void", "i32", "i64", "f64", "bool", "str", "args"};
-    return t < names.size() ? names[t] : "?";
-}
-
 // For registries without a runtime (bindings generators): events go nowhere.
 const forge_events no_events{
     nullptr,
@@ -59,15 +48,15 @@ const forge_events no_events{
 
 } // namespace
 
-std::string Method::import_name() const
+static std::string import_name(const type_table& types, std::string_view name, const Signature& sig)
 {
     std::string out = std::format("{}(", name);
-    for (size_t i = 0; i < signature.params.size(); ++i) {
-        std::format_to(std::back_inserter(out), "{}{}", i != 0 ? "," : "", type_name(signature.params[i]));
+    for (size_t i = 0; i < sig.params.size(); ++i) {
+        std::format_to(std::back_inserter(out), "{}{}", i != 0 ? "," : "", types.name_of(sig.params[i]));
     }
     out += ')';
-    if (signature.result != FORGE_TYPE_VOID) {
-        std::format_to(std::back_inserter(out), "->{}", type_name(signature.result));
+    if (sig.result != FORGE_TYPE_VOID) {
+        std::format_to(std::back_inserter(out), "->{}", types.name_of(sig.result));
     }
     return out;
 }
@@ -145,8 +134,9 @@ void Registry::add_library_impl(std::string_view name, const std::function<int32
     detail::log(log_, log_level::info, "Loading library {}", name);
 
     const size_t before = services_.size();
+    const size_t types_before = types_.types().size();
     current_library_ = name;
-    const forge_registrar registrar{FORGE_ABI_VERSION, this, events_, &add_service, &add_method};
+    const forge_registrar registrar{FORGE_ABI_VERSION, this, events_, &add_service, &add_method, &add_type};
     int32_t status = 1;
     try {
         status = init(&registrar);
@@ -159,6 +149,7 @@ void Registry::add_library_impl(std::string_view name, const std::function<int32
         while (services_.size() > before) {
             services_.pop_back();
         }
+        types_.truncate(types_before);
         throw registry_error(std::format("library {} failed to initialize (status {})", name, status));
     }
 }
@@ -260,13 +251,53 @@ int32_t Registry::add_method(void* host, int32_t service, const char* name, cons
         signature.names.emplace_back(param != nullptr && valid_identifier(param) ? std::string(param)
                                                                                  : std::format("arg{}", i));
     }
-    if (!valid_signature(signature)) {
+    if (!valid_signature(self.types_, signature)) {
         return reject("unsupported signature");
     }
 
-    svc.methods.push_back({name, std::move(signature), fn, sig->flags & FORGE_METHOD_ANY_THREAD});
+    std::string import = import_name(self.types_, name, signature);
+    svc.methods.push_back(
+        {name, std::move(signature), fn, sig->flags & FORGE_METHOD_ANY_THREAD, std::move(import), &self.types_});
     detail::log(self.log_, log_level::debug, "    method {}.{}", svc.name, svc.methods.back().import_name());
     return 0;
+}
+
+uint32_t Registry::add_type(void* host, const forge_type_desc* desc)
+{
+    auto& self = *static_cast<Registry*>(host);
+    auto reject = [&](std::string_view why) {
+        detail::log(self.log_, log_level::error, "Library {}: cannot register a type: {}", self.current_library_, why);
+        return 0u;
+    };
+    if (desc == nullptr || self.sealed_) {
+        return reject("invalid call");
+    }
+    try {
+        switch (desc->kind) {
+        case FORGE_KIND_LIST: return self.types_.add_list(desc->element);
+        case FORGE_KIND_OPTION: return self.types_.add_option(desc->element);
+        case FORGE_KIND_RECORD: {
+            if (desc->name == nullptr || desc->field_count > 1024
+                || (desc->field_count > 0 && desc->fields == nullptr)) {
+                return reject("invalid record");
+            }
+            std::vector<field> fields;
+            fields.reserve(desc->field_count);
+            for (uint32_t i = 0; i < desc->field_count; ++i) {
+                if (desc->fields[i].name == nullptr) {
+                    return reject(std::format("record {}: field {} has no name", desc->name, i));
+                }
+                fields.push_back({desc->fields[i].name, desc->fields[i].type});
+            }
+            const type_ref t = self.types_.add_record(desc->name, std::move(fields));
+            detail::log(self.log_, log_level::debug, "  type {}", desc->name);
+            return t;
+        }
+        default: return reject(std::format("unknown kind {}", desc->kind));
+        }
+    } catch (const type_error& e) {
+        return reject(e.what());
+    }
 }
 
 } // namespace forge

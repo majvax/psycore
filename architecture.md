@@ -909,12 +909,13 @@ states, which move to phase 5 with `Runtime::discover`. See CHANGELOG.md)
   same conformance suite as wasm and Lua.
 
 **Phase 2: Schema, types and ABI v4**
-- `forge::schema` and its JSON serialization (glaze). Registry → schema.
+- `forge::schema` and its JSON serialization (glaze). Registry → schema. (done)
 - Codec spike first: BEVE or the Forge encoding (§5.1), judged on Rust
-  support, wasm code size and hostile-input validation.
-- Composite types and the chosen codec. Records by reflection. `std::expected`
-  and `forge::error`.
-- ABI v4. Rust SDK and Lua conversions.
+  support, wasm code size and hostile-input validation. (done: the Forge encoding)
+- Composite types and the chosen codec. Records by reflection. (done: lists,
+  options, bytes, records, validated by the kernel) `std::expected` and
+  `forge::error`.
+- ABI v4 (done, with wasm). Rust SDK and Lua conversions.
 - Done when: `result<std::vector<user>>` round-trips through wasm and Lua, and
   every limit (depth, sizes) is tested with hostile inputs.
 
