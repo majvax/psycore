@@ -1,4 +1,6 @@
+#include <forge/codec.hpp>
 #include <forge/runtime.hpp>
+#include <forge/types.hpp>
 #include <forge/version.hpp>
 
 #include "backends/lua/backend.hpp"
@@ -10,6 +12,7 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <deque>
 #include <exception>
 #include <format>
 #include <limits>
@@ -338,16 +341,244 @@ std::string_view host_string(lua_State* L, int idx, const Limits& limits)
     return {s, len};
 }
 
+// ---------------------------------------------------------------- structured values
+
+bool encoded_type(type_ref t)
+{
+    return t == bytes_type || t >= first_structured;
+}
+
+// A Lua value as an encoded value of a structured type (docs/encoding.md):
+// records are tables with their fields' names as keys (and no others), lists
+// are sequences, optionals nil or a value, bytes strings. Throws codec_error
+// with the path of the offending value ("items[2].qty: ...").
+class lua_encoder {
+public:
+    lua_encoder(lua_State* L, const type_table& types, const Limits& limits, std::string& out)
+        : L_(L)
+        , types_(types)
+        , limits_(limits)
+        , w_(out)
+        , out_(out)
+    {
+    }
+
+    void value(int idx, type_ref t, uint32_t depth)
+    {
+        idx = lua_absindex(L_, idx);
+        const int lt = lua_type(L_, idx);
+        switch (t) {
+        case FORGE_TYPE_I32:
+        case FORGE_TYPE_I64: {
+            expect(lt == LUA_TNUMBER, "integer", idx);
+            int ok = 0;
+            const lua_Integer i = lua_tointegerx(L_, idx, &ok);
+            if (ok == 0) {
+                fail("number has no integer representation");
+            }
+            if (t == FORGE_TYPE_I64) {
+                w_.le(static_cast<int64_t>(i));
+            } else {
+                if (i < std::numeric_limits<int32_t>::min() || i > std::numeric_limits<int32_t>::max()) {
+                    fail("integer out of the i32 range");
+                }
+                w_.le(static_cast<int32_t>(i));
+            }
+            return;
+        }
+        case FORGE_TYPE_F64:
+            expect(lt == LUA_TNUMBER, "number", idx);
+            w_.le(static_cast<double>(lua_tonumber(L_, idx)));
+            return;
+        case FORGE_TYPE_BOOL:
+            expect(lt == LUA_TBOOLEAN, "boolean", idx);
+            w_.u8(lua_toboolean(L_, idx) != 0 ? 1 : 0);
+            return;
+        case FORGE_TYPE_STR:
+        case bytes_type: {
+            expect(lt == LUA_TSTRING, "string", idx);
+            size_t len = 0;
+            const char* s = lua_tolstring(L_, idx, &len);
+            if (t == FORGE_TYPE_STR && !valid_utf8({s, len})) {
+                fail("string is not valid UTF-8");
+            }
+            check_size(len);
+            w_.length(len);
+            w_.raw(s, len);
+            return;
+        }
+        default: break;
+        }
+        if (depth >= limits_.max_value_depth) {
+            fail(std::format("values nested deeper than {}", limits_.max_value_depth));
+        }
+        if (lua_checkstack(L_, 3) == 0) {
+            fail("stack overflow");
+        }
+        const type_desc& d = types_.get(t);
+        switch (d.kind) {
+        case type_kind::option:
+            if (lt == LUA_TNIL) {
+                w_.u8(0);
+            } else {
+                w_.u8(1);
+                value(idx, d.element, depth + 1);
+            }
+            return;
+        case type_kind::list: {
+            expect(lt == LUA_TTABLE, std::format("{} (a sequence)", types_.name_of(t)), idx);
+            const lua_Unsigned n = lua_rawlen(L_, idx);
+            if (n > UINT32_MAX) {
+                fail("list too long");
+            }
+            w_.u32(static_cast<uint32_t>(n));
+            const size_t mark = path_.size();
+            for (lua_Unsigned i = 1; i <= n; ++i) {
+                path_ += std::format("[{}]", i);
+                lua_rawgeti(L_, idx, static_cast<lua_Integer>(i));
+                value(-1, d.element, depth + 1);
+                lua_pop(L_, 1);
+                path_.resize(mark);
+                check_size(0);
+            }
+            return;
+        }
+        case type_kind::record: {
+            expect(lt == LUA_TTABLE, std::format("{} (a table)", d.name), idx);
+            // No keys but the fields: a misspelled field is an error, not ignored.
+            lua_pushnil(L_);
+            while (lua_next(L_, idx) != 0) {
+                lua_pop(L_, 1); // the value
+                if (lua_type(L_, -1) != LUA_TSTRING) {
+                    fail(std::format("{} has a key that is not a field name", d.name));
+                }
+                size_t len = 0;
+                const char* key = lua_tolstring(L_, -1, &len);
+                const std::string_view k(key, len);
+                if (std::ranges::find(d.fields, k, &field::name) == d.fields.end()) {
+                    fail(std::format("{} has no field '{}'", d.name, k.substr(0, 64)));
+                }
+            }
+            const size_t mark = path_.size();
+            for (const field& f : d.fields) {
+                path_ += path_.empty() ? f.name : "." + f.name;
+                lua_pushlstring(L_, f.name.data(), f.name.size());
+                lua_rawget(L_, idx);
+                value(-1, f.type, depth + 1);
+                lua_pop(L_, 1);
+                path_.resize(mark);
+            }
+            return;
+        }
+        default: fail("invalid type");
+        }
+    }
+
+private:
+    void expect(bool ok, std::string_view what, int idx)
+    {
+        if (!ok) {
+            fail(std::format("{} expected, got {}", what, luaL_typename(L_, idx)));
+        }
+    }
+
+    void check_size(size_t more)
+    {
+        if (out_.size() + more > limits_.max_string_bytes) {
+            fail(std::format("value exceeds the limit ({} bytes)", limits_.max_string_bytes));
+        }
+    }
+
+    [[noreturn]] void fail(std::string_view why)
+    {
+        throw codec_error(path_.empty() ? std::string(why) : std::format("{}: {}", path_, why));
+    }
+
+    lua_State* L_;
+    const type_table& types_;
+    const Limits& limits_;
+    wire::writer w_;
+    std::string& out_;
+    std::string path_;
+};
+
+// Pushes the encoded value of type `t` at the reader as a Lua value (the
+// opposite of lua_encoder; a none in a list leaves a hole).
+void push_decoded(lua_State* L, const type_table& types, wire::reader& r, type_ref t)
+{
+    switch (t) {
+    case FORGE_TYPE_I32: lua_pushinteger(L, r.le<int32_t>()); return;
+    case FORGE_TYPE_I64: lua_pushinteger(L, r.le<int64_t>()); return;
+    case FORGE_TYPE_F64: lua_pushnumber(L, r.le<double>()); return;
+    case FORGE_TYPE_BOOL: lua_pushboolean(L, r.flag() ? 1 : 0); return;
+    case FORGE_TYPE_STR:
+    case bytes_type: {
+        const std::string_view s = r.take(r.u32());
+        lua_pushlstring(L, s.data(), s.size());
+        return;
+    }
+    default: break;
+    }
+    if (lua_checkstack(L, 3) == 0) {
+        throw codec_error("stack overflow");
+    }
+    const type_desc& d = types.get(t);
+    r.enter();
+    switch (d.kind) {
+    case type_kind::option:
+        if (r.flag()) {
+            push_decoded(L, types, r, d.element);
+        } else {
+            lua_pushnil(L);
+        }
+        break;
+    case type_kind::list: {
+        const size_t n = r.count();
+        lua_createtable(L, static_cast<int>(std::min<size_t>(n, INT32_MAX)), 0);
+        for (size_t i = 0; i < n; ++i) {
+            push_decoded(L, types, r, d.element);
+            lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+        }
+        break;
+    }
+    case type_kind::record:
+        lua_createtable(L, 0, static_cast<int>(d.fields.size()));
+        for (const field& f : d.fields) {
+            push_decoded(L, types, r, f.type);
+            lua_setfield(L, -2, f.name.c_str());
+        }
+        break;
+    default: throw codec_error("invalid type");
+    }
+    r.leave();
+}
+
 // Argument `idx` (number `n` for messages) as a value of `type`.
-forge_value to_param(lua_State* L, int idx, int n, type_ref type, const Limits& limits, std::string_view where,
-                     std::string_view param)
+// Structured values are encoded into `storage`, which must outlive the call.
+forge_value to_param(lua_State* L, int idx, int n, const Method& method, type_ref type, const Limits& limits,
+                     std::string_view where, std::string_view param, std::deque<std::string>& storage)
 {
     auto bad = [&](std::string_view why) {
         raise(L, std::format("bad argument #{} ({}) to '{}' ({})", n, param, where, why));
     };
     const int t = lua_type(L, idx);
-    if (type == bytes_type || type >= first_structured) {
-        bad("structured values are not supported in Lua yet");
+    if (encoded_type(type)) {
+        if (method.types == nullptr) {
+            bad("no type table");
+        }
+        std::string& bytes = storage.emplace_back();
+        std::string why;
+        try {
+            lua_encoder(L, *method.types, limits, bytes).value(idx, type, 0);
+        } catch (const codec_error& e) {
+            why = e.what();
+        }
+        if (!why.empty()) {
+            bad(why); // outside the catch: raising unwinds with a Lua exception
+        }
+        forge_value v{FORGE_TYPE_ENCODED, {}};
+        v.as.str = {bytes.data(), bytes.size()};
+        return v;
     }
     auto expected = [&] {
         bad(std::format("{} expected, got {}", lua_type_of(static_cast<uint8_t>(type)), lua_typename(L, t)));
@@ -470,6 +701,7 @@ int call_method(lua_State* L)
     // service:method(...) works as well as service.method(...).
     const int first = lua_rawequal(L, 1, lua_upvalueindex(3)) != 0 ? 2 : 1;
     std::vector<forge_value> args;
+    std::deque<std::string> storage; // encoded arguments
     if (sig.variadic()) {
         args = to_values(L, first, limits, where);
     } else {
@@ -481,7 +713,7 @@ int call_method(lua_State* L)
         args.reserve(sig.params.size());
         for (size_t i = 0; i < sig.params.size(); ++i) {
             const int n = static_cast<int>(i) + 1;
-            args.push_back(to_param(L, first + n - 1, n, sig.params[i], limits, where, sig.names[i]));
+            args.push_back(to_param(L, first + n - 1, n, method, sig.params[i], limits, where, sig.names[i], storage));
         }
     }
 
@@ -493,6 +725,13 @@ int call_method(lua_State* L)
     }
     if (sig.result == FORGE_TYPE_VOID) {
         return 0;
+    }
+    if (encoded_type(sig.result)) {
+        const forge_value v = r.value();
+        wire::reader reader(std::string_view(v.as.str.data, v.as.str.len), 1024);
+        push_decoded(L, *method.types, reader, sig.result); // codec_error: raised by guarded
+        reader.finish();
+        return 1;
     }
     push_value(L, r.value());
     return 1;

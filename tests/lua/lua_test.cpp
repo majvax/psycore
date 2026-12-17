@@ -12,6 +12,7 @@
 #include <format>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -476,6 +477,130 @@ TEST_CASE("lua: finalizers, which no budget could stop, are refused")
         return { close = function() local x <close> = setmetatable({}, { __close = function() while true do end end }) end }
     )lua");
     CHECK(f.failure("p", "close").contains("time limit exceeded"));
+}
+
+namespace {
+
+struct lua_item {
+    std::string name;
+    int32_t qty = 0;
+};
+
+struct lua_order {
+    int64_t id = 0;
+    std::vector<lua_item> items;
+    std::optional<std::string> note;
+    std::vector<std::byte> blob;
+};
+
+struct lua_shop {
+    int32_t total(const lua_order& o) const
+    {
+        int32_t n = 0;
+        for (const lua_item& i : o.items) {
+            n += i.qty;
+        }
+        return n + static_cast<int32_t>(o.blob.size()) * 100;
+    }
+    lua_order find(int64_t id) const { return {id, {{"tea", 2}, {"cake", 3}}, std::nullopt, {std::byte{65}}}; }
+    std::optional<lua_item> first(const std::vector<lua_item>& items) const
+    {
+        return items.empty() ? std::nullopt : std::optional(items.front());
+    }
+    std::vector<std::vector<int32_t>> grid(int32_t n) const
+    {
+        return std::vector<std::vector<int32_t>>(static_cast<size_t>(n), std::vector<int32_t>{1, 2});
+    }
+};
+
+void register_lua_shop(forge::registrar& r)
+{
+    r.service<lua_shop>("shop")
+        .method<&lua_shop::total>("total", {"o"})
+        .method<&lua_shop::find>("find", {"id"})
+        .method<&lua_shop::first>("first", {"items"})
+        .method<&lua_shop::grid>("grid", {"n"});
+}
+
+} // namespace
+
+TEST_CASE("lua: structured values are tables")
+{
+    lua_fixture f;
+    f.runtime.registry().add_library("shop", register_lua_shop);
+    f.runtime.load_plugin("lua", "p", R"lua(
+        local plugin = {}
+        function plugin.on_load()
+            probe.record(shop.total({ id = 1, items = { { name = "tea", qty = 2 }, { name = "cake", qty = 3 } },
+                                      blob = "xy" }))                                  -- note: nil
+            local o = shop.find(9)
+            probe.record(o.id)
+            probe.record(#o.items)
+            probe.take(o.items[2].name .. tostring(o.note) .. o.blob)
+            probe.record(shop.first({}) == nil and 1 or 0)
+            probe.record(shop.first({ { name = "x", qty = 4 } }).qty)
+            probe.record(#shop.grid(3) * 10 + shop.grid(3)[3][2])
+            probe.record(shop.total(shop.find(1)))                       -- a result passed back
+        end
+        return plugin
+    )lua");
+    f.runtime.start();
+    CHECK(f.state.records == std::vector<int64_t>{205, 9, 2, 1, 4, 32, 105});
+    CHECK(f.state.taken == "cakenilA");
+}
+
+TEST_CASE("lua: wrong tables are errors that say where")
+{
+    lua_fixture f;
+    f.runtime.registry().add_library("shop", register_lua_shop);
+    f.runtime.load_plugin("lua", "p", R"lua(
+        local function try(o) local ok, err = pcall(shop.total, o); probe.take(err) end
+        return {
+            missing  = function() try({ id = 1, items = { { name = "tea" } }, blob = "" }) end,
+            typo     = function() try({ id = 1, items = {}, blob = "", nmae = 1 }) end,
+            not_list = function() try({ id = 1, items = 5, blob = "" }) end,
+            range    = function() try({ id = 1, items = { { name = "a", qty = 1 << 40 } }, blob = "" }) end,
+            utf8     = function() try({ id = 1, items = { { name = "\xff", qty = 1 } }, blob = "" }) end,
+            keys     = function() try({ id = 1, items = {}, blob = "", [1] = true }) end,
+        }
+    )lua");
+    const auto error = [&](std::string_view hook) {
+        f.runtime.call("p", hook);
+        return f.state.taken;
+    };
+    CHECK(error("missing").ends_with("bad argument #1 (o) to 'shop.total' (items[1].qty: integer expected, got nil)"));
+    CHECK(error("typo").ends_with("(lua_order has no field 'nmae')"));
+    CHECK(error("not_list").ends_with("(items: list<lua_item> (a sequence) expected, got number)"));
+    CHECK(error("range").ends_with("(items[1].qty: integer out of the i32 range)"));
+    CHECK(error("utf8").ends_with("(items[1].name: string is not valid UTF-8)"));
+    CHECK(error("keys").ends_with("(lua_order has a key that is not a field name)"));
+}
+
+TEST_CASE("lua: structured values are bounded")
+{
+    forge::Config c = lua_fixture::quiet();
+    c.limits.max_string_bytes = 200;
+    c.limits.max_value_depth = 2;
+    lua_fixture f(c);
+    f.runtime.registry().add_library("shop", register_lua_shop);
+    f.runtime.load_plugin("lua", "p", R"lua(
+        local function try(o) local ok, err = pcall(shop.total, o); probe.take(err) end
+        return {
+            big  = function() try({ id = 1, items = {}, blob = string.rep("x", 300) }) end,
+            many = function()
+                local items = {}
+                for i = 1, 100 do items[i] = { name = "n", qty = 1 } end
+                local ok, err = pcall(shop.first, items); probe.take(err)   -- list > item: within the depth
+            end,
+            deep = function() try({ id = 1, items = { { name = "a", qty = 1 } }, blob = "" }) end,
+        }
+    )lua");
+    f.runtime.call("p", "big");
+    CHECK(f.state.taken.ends_with("(blob: value exceeds the limit (200 bytes))"));
+    f.runtime.call("p", "many");
+    CHECK(f.state.taken.contains("value exceeds the limit (200 bytes)"));
+    f.runtime.call("p", "deep"); // order > items > item
+    CHECK(f.state.taken.ends_with("(items[1]: values nested deeper than 2)"));
 }
 
 #else

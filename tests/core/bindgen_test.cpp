@@ -6,7 +6,9 @@
 
 #include <doctest/doctest.h>
 
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -84,4 +86,27 @@ TEST_CASE("Lua definitions")
     CHECK(lua.find("function forge_service_string.half(x) end") != std::string::npos);
     CHECK(lua.find("---@class forge.services\n---@field counter forge.services.counter\n") != std::string::npos);
     CHECK(lua.find("---@field string forge.services.string\n") != std::string::npos);
+}
+
+namespace {
+
+struct pin {
+    double lat = 0;
+    std::optional<std::string> label;
+};
+
+struct pins {
+    std::vector<std::optional<pin>> near(const std::vector<std::byte>&) const { return {}; }
+};
+
+} // namespace
+
+TEST_CASE("Lua definitions of structured types")
+{
+    forge::Registry registry;
+    registry.add_library("map",
+                         [](forge::registrar& r) { r.service<pins>("pins").method<&pins::near>("near", {"key"}); });
+    const std::string lua = forge::lua_definitions(registry);
+    CHECK(lua.contains("---@class forge.record.pin\n---@field lat number\n---@field label string?\n"));
+    CHECK(lua.contains("---@param key string\n---@return (forge.record.pin?)[]\nfunction pins.near(key) end"));
 }

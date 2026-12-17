@@ -99,6 +99,30 @@ An integer parameter takes an integer, or a float with an exact integer value
 integers, numbers, booleans and strings. Variadic methods (`forge::args`) take
 any number of integers, numbers, booleans and strings.
 
+### Records, lists and optionals
+
+Services can take and return structured values ([encoding.md](encoding.md)).
+In Lua:
+
+| C++ | Lua |
+| --- | --- |
+| a record struct | a table with exactly its fields as keys |
+| `std::vector<T>` | a sequence (`{a, b, c}`) |
+| `std::optional<T>` | `nil` or a value |
+| `std::vector<std::byte>` | a string |
+
+```lua
+local total = shop.total({ id = 1, items = { { name = "tea", qty = 2 } } })  -- note: nil
+local order = shop.find(7)          -- a new table: order.items[1].name
+```
+
+A table that doesn't match raises an error that says where: a missing field
+(`items[1].qty: integer expected, got nil`), a key that is not a field (a
+typo: `order has no field 'nmae'`), a value of the wrong type. Values are
+bounded by `Limits::max_string_bytes` (the whole encoded value) and
+`Limits::max_value_depth`. A `nil` in a list of optionals comes back as a
+hole in the sequence.
+
 ## The `forge` module
 
 A global, also `require("forge")`:

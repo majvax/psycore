@@ -36,8 +36,11 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   ([docs/encoding.md](docs/encoding.md)). The registry keeps their types
   (`Registry::types()`). The kernel validates every encoded argument against
   its type before the service runs, within `Limits::max_string_bytes` and the
-  new `Limits::max_value_depth`. Wasm plugins pass them as `(ptr, len)`; Lua
-  plugins and generated Rust bindings don't support them yet.
+  new `Limits::max_value_depth`. Wasm plugins pass them as `(ptr, len)`, Lua
+  plugins as tables (records with exactly their fields, lists as sequences,
+  optionals as nil), with errors that name the offending field. LuaLS
+  definitions describe records as `forge.record.<name>` classes. Generated
+  Rust bindings don't support them yet.
 
 - Public backend interface, `<forge/backend.hpp>`: `forge::backend`,
   `forge::plugin`, `forge::plugin_host`, `forge::plugin_worker`.

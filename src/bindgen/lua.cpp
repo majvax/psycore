@@ -21,16 +21,35 @@ std::string lua_ident(std::string_view name)
     return lua_keyword(name) ? std::format("{}_", name) : std::string(name);
 }
 
-std::string_view lua_type(type_ref type)
+// The LuaLS type of a value: records are classes forge.record.<name>,
+// lists T[], optionals T?.
+std::string lua_type(const type_table& types, type_ref type)
 {
     switch (type) {
     case FORGE_TYPE_I32:
     case FORGE_TYPE_I64: return "integer";
     case FORGE_TYPE_F64: return "number";
     case FORGE_TYPE_BOOL: return "boolean";
-    case FORGE_TYPE_STR: return "string";
+    case FORGE_TYPE_STR:
+    case bytes_type: return "string";
     case FORGE_TYPE_VOID: return "nil";
-    default: return "table"; // TODO(phase 2, layer 3): records, lists and options
+    default: break;
+    }
+    if (!types.valid(type) || type < first_structured) {
+        return "any";
+    }
+    const type_desc& d = types.get(type);
+    switch (d.kind) {
+    case type_kind::record: return std::format("forge.record.{}", d.name);
+    case type_kind::list: {
+        const std::string element = lua_type(types, d.element);
+        return element.ends_with('?') ? std::format("({})[]", element) : element + "[]";
+    }
+    case type_kind::option: {
+        const std::string element = lua_type(types, d.element);
+        return element.ends_with('?') ? element : element + "?";
+    }
+    default: return "any";
     }
 }
 
@@ -41,7 +60,8 @@ bool lua_global(std::string_view name)
     return !detail::lua_reserved_global(name) && !lua_keyword(name);
 }
 
-void lua_method(std::string& out, std::string_view table, const Service& service, const Method& method)
+void lua_method(std::string& out, const type_table& types, std::string_view table, const Service& service,
+                const Method& method)
 {
     const Signature& sig = method.signature;
     auto o = std::back_inserter(out);
@@ -54,12 +74,12 @@ void lua_method(std::string& out, std::string_view table, const Service& service
     } else {
         for (size_t i = 0; i < sig.params.size(); ++i) {
             const std::string n = lua_ident(sig.names[i]);
-            std::format_to(o, "---@param {} {}\n", n, lua_type(sig.params[i]));
+            std::format_to(o, "---@param {} {}\n", n, lua_type(types, sig.params[i]));
             std::format_to(std::back_inserter(params), "{}{}", i != 0 ? ", " : "", n);
         }
     }
     if (sig.result != FORGE_TYPE_VOID) {
-        std::format_to(o, "---@return {}\n", lua_type(sig.result));
+        std::format_to(o, "---@return {}\n", lua_type(types, sig.result));
     }
     // Methods named like Lua keywords can only be reached with brackets.
     if (lua_keyword(method.name)) {
@@ -78,6 +98,18 @@ std::string lua_definitions(const Registry& registry)
                       "-- Definitions of the services Lua plugins can call, for lua-language-server\n"
                       "-- (LuaLS); the forge module itself is described in sdk/lua/forge.lua.\n\n";
     auto o = std::back_inserter(out);
+    const type_table& types = registry.types();
+    for (const type_desc& d : types.types()) {
+        if (d.kind != type_kind::record) {
+            continue;
+        }
+        std::format_to(o, "---Record `{}`: a table with exactly these fields.\n---@class forge.record.{}\n", d.name,
+                       d.name);
+        for (const field& f : d.fields) {
+            std::format_to(o, "---@field {} {}\n", f.name, lua_type(types, f.type));
+        }
+        out += "\n";
+    }
     std::string fields;
     for (const Service& service : registry.services()) {
         const std::string cls = std::format("forge.services.{}", service.name);
@@ -89,7 +121,7 @@ std::string lua_definitions(const Registry& registry)
                        global ? std::format(", also `require(\"{}\")`", service.name) : " (only as forge.services)",
                        cls, global ? "" : "local ", table);
         for (const Method& method : service.methods) {
-            lua_method(out, table, service, method);
+            lua_method(out, types, table, service, method);
         }
         std::format_to(std::back_inserter(fields), "---@field {} {}\n", service.name, cls);
     }
