@@ -10,8 +10,10 @@
 
 #include <forge/forge.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <print>
 #include <span>
@@ -19,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -49,6 +52,13 @@ public:
 
 private:
     app_state& app_;
+};
+
+// A line of the scoreboard: a record, which plugins get as a struct (Rust)
+// or a table (Lua).
+struct entry {
+    std::string player;
+    int64_t score = 0;
 };
 
 // The scoreboard, read and written by plugins.
@@ -88,6 +98,27 @@ public:
             }
         }
         return best;
+    }
+
+    // The scoreboard, best first.
+    std::vector<entry> table() const
+    {
+        std::vector<entry> out;
+        for (const auto& [name, score] : app_.scores) {
+            out.push_back({name, score});
+        }
+        std::ranges::stable_sort(out, std::greater{}, &entry::score);
+        return out;
+    }
+
+    // Whether `table` is the scoreboard as it is: plugins send structured
+    // values too.
+    bool matches(const std::vector<entry>& table) const
+    {
+        return table.size() == app_.scores.size() && std::ranges::all_of(table, [&](const entry& e) {
+                   auto it = app_.scores.find(e.player);
+                   return it != app_.scores.end() && it->second == e.score;
+               });
     }
 
 private:
@@ -156,6 +187,12 @@ int main(int argc, char** argv)
 
     // The host listens to plugins too.
     int welcomed = 0;
+    int ranked = 0;
+    auto on_ranked = runtime.events().subscribe("greeter.ranked", [&](const forge::args& a) {
+        std::println("[host] the greeter read a scoreboard of {} players", a.get<int64_t>(0));
+        ++ranked;
+        return 0;
+    });
     auto on_welcome = runtime.events().subscribe("greeter.welcomed", [&](const forge::args& a) {
         std::println("[host] {} was welcomed, score {}", a.get<std::string_view>(0), a.get<int64_t>(1));
         ++welcomed;
@@ -193,5 +230,5 @@ int main(int argc, char** argv)
     runtime.stop();
     std::println("[host] leader: {}, {} console lines, {} welcomes, {} announcements", scores_service(app).leader(),
                  app.console_lines, welcomed, announced);
-    return welcomed == 3 && announced == expected_announcements ? 0 : 1;
+    return welcomed == 3 && ranked == 1 && announced == expected_announcements ? 0 : 1;
 }

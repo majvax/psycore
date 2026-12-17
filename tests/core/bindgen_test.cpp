@@ -110,3 +110,33 @@ TEST_CASE("Lua definitions of structured types")
     CHECK(lua.contains("---@class forge.record.pin\n---@field lat number\n---@field label string?\n"));
     CHECK(lua.contains("---@param key string\n---@return (forge.record.pin?)[]\nfunction pins.near(key) end"));
 }
+
+TEST_CASE("Rust bindings of structured types")
+{
+    forge::Registry registry;
+    registry.add_library("map",
+                         [](forge::registrar& r) { r.service<pins>("pins").method<&pins::near>("near", {"key"}); });
+    const std::string rust = forge::rust_bindings(registry);
+    CHECK(rust.contains("pub struct Pin {\n    pub lat: f64,\n    pub label: Option<String>,\n}"));
+    CHECK(rust.contains("impl crate::codec::Decode for Pin {"));
+    CHECK(rust.contains("#[link_name = \"near(bytes)->list<option<pin>>\"]\n"
+                        "        fn raw_near(p0_ptr: *const u8, p0_len: usize, out: *mut [u32; 2]) -> u64;"));
+    CHECK(rust.contains("pub fn near(key: &[u8]) -> Result<Vec<Option<super::Pin>>> {\n"
+                        "        let mut __p0 = Vec::new();\n"
+                        "        crate::codec::encode_bytes(key, &mut __p0);\n"));
+
+    // Two records whose Rust names would collide.
+    struct a_b {
+        int32_t x = 0;
+    };
+    struct aB {
+        int32_t x = 0;
+    };
+    struct both {
+        int32_t f(const a_b&, const aB&) const { return 0; }
+    };
+    forge::Registry clash;
+    clash.add_library("c", [](forge::registrar& r) { r.service<both>("both").method<&both::f>("f"); });
+    CHECK_THROWS_WITH(static_cast<void>(forge::rust_bindings(clash)),
+                      "records a_b and aB would both be the Rust type AB");
+}

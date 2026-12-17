@@ -40,7 +40,9 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   plugins as tables (records with exactly their fields, lists as sequences,
   optionals as nil), with errors that name the offending field. LuaLS
   definitions describe records as `forge.record.<name>` classes. Generated
-  Rust bindings don't support them yet.
+  Rust bindings define records as structs (`forge_sdk::services::<Name>`,
+  CamelCase), take lists as `&[T]` and records as `&T`, and return owned
+  values; the Rust SDK has a `codec` module (no serde, so plugins stay small).
 
 - Public backend interface, `<forge/backend.hpp>`: `forge::backend`,
   `forge::plugin`, `forge::plugin_host`, `forge::plugin_worker`.

@@ -9,6 +9,8 @@
 #include <iterator>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace forge {
 
@@ -55,16 +57,85 @@ Lowering lowering(type_ref type)
     }
 }
 
-void method_bindings(std::string& out, std::string_view service, const Method& method)
+bool encoded(type_ref t)
+{
+    return t == bytes_type || t >= first_structured;
+}
+
+// The Rust name of a record: CamelCase (lua_order -> LuaOrder).
+std::string record_name(std::string_view name)
+{
+    std::string out;
+    bool upper = true;
+    for (char c : name) {
+        if (c == '_') {
+            upper = true;
+            continue;
+        }
+        out += upper && c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+        upper = false;
+    }
+    if (out.empty() || (out[0] >= '0' && out[0] <= '9')) {
+        out.insert(0, "R");
+    }
+    return ident(out);
+}
+
+// The owned Rust type of a value; records are named with `scope` in front
+// ("super::" from a service's module).
+std::string rust_type(const type_table& types, type_ref t, std::string_view scope)
+{
+    switch (t) {
+    case FORGE_TYPE_I32: return "i32";
+    case FORGE_TYPE_I64: return "i64";
+    case FORGE_TYPE_F64: return "f64";
+    case FORGE_TYPE_BOOL: return "bool";
+    case FORGE_TYPE_STR: return "String";
+    case bytes_type: return "crate::codec::Bytes";
+    default: break;
+    }
+    const type_desc& d = types.get(t);
+    switch (d.kind) {
+    case type_kind::list: return std::format("Vec<{}>", rust_type(types, d.element, scope));
+    case type_kind::option: return std::format("Option<{}>", rust_type(types, d.element, scope));
+    default: return std::format("{}{}", scope, record_name(d.name));
+    }
+}
+
+// A record: a struct, and how it is encoded and decoded.
+void record_bindings(std::string& out, const type_table& types, const type_desc& d)
+{
+    auto o = std::back_inserter(out);
+    const std::string name = record_name(d.name);
+    std::string fields;
+    std::string encode;
+    std::string decode;
+    for (const field& f : d.fields) {
+        const std::string n = ident(f.name);
+        std::format_to(std::back_inserter(fields), "    pub {}: {},\n", n, rust_type(types, f.type, ""));
+        std::format_to(std::back_inserter(encode), "        crate::codec::Encode::encode(&self.{}, out);\n", n);
+        std::format_to(std::back_inserter(decode), "            {}: crate::codec::Decode::decode(r)?,\n", n);
+    }
+    std::format_to(o,
+                   "/// Record `{0}`.\n"
+                   "#[derive(Debug, Clone, PartialEq, Default)]\n"
+                   "#[allow(non_snake_case)]\n"
+                   "pub struct {1} {{\n{2}}}\n\n"
+                   "impl crate::codec::Encode for {1} {{\n"
+                   "    fn encode(&self, out: &mut Vec<u8>) {{\n{3}    }}\n}}\n\n"
+                   "impl crate::codec::Decode for {1} {{\n"
+                   "    fn decode(r: &mut crate::codec::Reader<'_>) -> crate::Result<Self> {{\n"
+                   "        r.enter()?;\n"
+                   "        let v = {1} {{\n{4}        }};\n"
+                   "        r.leave();\n"
+                   "        Ok(v)\n"
+                   "    }}\n}}\n\n",
+                   d.name, name, fields, encode, decode);
+}
+
+void method_bindings(std::string& out, const type_table& types, std::string_view service, const Method& method)
 {
     const Signature& sig = method.signature;
-    const auto structured = [](type_ref t) { return t == bytes_type || t >= first_structured; };
-    if (structured(sig.result) || std::ranges::any_of(sig.params, structured)) {
-        // TODO(phase 2, layer 4): generated encoders and decoders.
-        std::format_to(std::back_inserter(out), "    // {}.{}: structured types are not supported in Rust yet\n\n",
-                       service, method.import_name());
-        return;
-    }
     std::string params;
     std::string raw_params;
     std::string prelude;
@@ -77,8 +148,29 @@ void method_bindings(std::string& out, std::string_view service, const Method& m
         // collide with the generated locals (__out).
         const std::string n = ident(sig.names[i]);
         const std::string raw = std::format("p{}", i);
-        std::format_to(o(params), "{}{}: {}", i != 0 ? ", " : "", n, lowering(t).rust);
         const auto* sep = raw_params.empty() ? "" : ", ";
+        const auto* psep = i != 0 ? ", " : "";
+        if (encoded(t)) {
+            // Encoded into a buffer, passed as (ptr, len).
+            std::string type;
+            if (t == bytes_type) {
+                type = "&[u8]";
+                std::format_to(o(prelude),
+                               "        let mut __{0} = Vec::new();\n"
+                               "        crate::codec::encode_bytes({1}, &mut __{0});\n",
+                               raw, n);
+            } else {
+                const type_desc& d = types.get(t);
+                type = d.kind == type_kind::list ? std::format("&[{}]", rust_type(types, d.element, "super::"))
+                                                 : std::format("&{}", rust_type(types, t, "super::"));
+                std::format_to(o(prelude), "        let __{} = crate::codec::encode({});\n", raw, n);
+            }
+            std::format_to(o(params), "{}{}: {}", psep, n, type);
+            std::format_to(o(raw_params), "{}{}_ptr: *const u8, {}_len: usize", sep, raw, raw);
+            std::format_to(o(call_args), "__{0}.as_ptr(), __{0}.len(), ", raw);
+            continue;
+        }
+        std::format_to(o(params), "{}{}: {}", psep, n, lowering(t).rust);
         switch (t) {
         case FORGE_TYPE_STR:
             std::format_to(o(raw_params), "{}{}_ptr: *const u8, {}_len: usize", sep, raw, raw);
@@ -103,11 +195,14 @@ void method_bindings(std::string& out, std::string_view service, const Method& m
     const std::string name = ident(method.name);
     const std::string raw_name = std::format("raw_{}", method.name);
     const bool has_result = sig.result != FORGE_TYPE_VOID;
-    const auto result = lowering(sig.result);
-    const std::string rust_result = sig.result == FORGE_TYPE_STR ? "String" : std::string(result.rust);
+    const bool encoded_result = encoded(sig.result);
+    const std::string raw_result = encoded_result ? "[u32; 2]" : std::string(lowering(sig.result).raw);
+    const std::string rust_result = encoded_result                 ? rust_type(types, sig.result, "super::")
+                                    : sig.result == FORGE_TYPE_STR ? "String"
+                                                                   : std::string(lowering(sig.result).rust);
 
     if (has_result) {
-        std::format_to(o(raw_params), "{}out: *mut {}", raw_params.empty() ? "" : ", ", result.raw);
+        std::format_to(o(raw_params), "{}out: *mut {}", raw_params.empty() ? "" : ", ", raw_result);
         call_args += "&mut __out";
     } else if (call_args.ends_with(", ")) {
         call_args.resize(call_args.size() - 2);
@@ -125,13 +220,14 @@ void method_bindings(std::string& out, std::string_view service, const Method& m
     if (!has_result) {
         body = std::format("unsafe {{ check({}({})) }}", raw_name, call_args);
     } else {
-        const std::string_view convert = sig.result == FORGE_TYPE_STR    ? "unsafe { take_string(__out) }"
-                                         : sig.result == FORGE_TYPE_BOOL ? "__out != 0"
-                                                                         : "__out";
+        const std::string_view convert = encoded_result                  ? "unsafe { take_decoded(__out) }"
+                                         : sig.result == FORGE_TYPE_STR  ? "Ok(unsafe { take_string(__out) })"
+                                         : sig.result == FORGE_TYPE_BOOL ? "Ok(__out != 0)"
+                                                                         : "Ok(__out)";
         body = std::format("let mut __out: {} = Default::default();\n"
                            "        unsafe {{ check({}({}))? }};\n"
-                           "        Ok({})",
-                           result.raw, raw_name, call_args, convert);
+                           "        {}",
+                           raw_result, raw_name, call_args, convert);
     }
     std::string signature_doc = std::format("    /// `{}.{}`", service, method.import_name());
     if (method.any_thread()) {
@@ -145,11 +241,28 @@ void method_bindings(std::string& out, std::string_view service, const Method& m
 
 std::string rust_bindings(const Registry& registry)
 {
-    std::string out = "// Generated by forge-bindgen. Do not edit.\n\n";
+    std::string out = "// Generated by forge. Do not edit.\n\n";
+    const type_table& types = registry.types();
+
+    // Records first, at the top (forge_sdk::services::<Name>), in table order.
+    std::vector<std::pair<std::string, std::string>> names; // Rust name, record name
+    for (const type_desc& d : types.types()) {
+        if (d.kind != type_kind::record) {
+            continue;
+        }
+        const std::string name = record_name(d.name);
+        if (auto it = std::ranges::find(names, name, &std::pair<std::string, std::string>::first); it != names.end()) {
+            throw std::runtime_error(
+                std::format("records {} and {} would both be the Rust type {}", it->second, d.name, name));
+        }
+        names.emplace_back(name, d.name);
+        record_bindings(out, types, d);
+    }
+
     for (const Service& service : registry.services()) {
         std::string methods;
         for (const Method& method : service.methods) {
-            method_bindings(methods, service.name, method);
+            method_bindings(methods, types, service.name, method);
         }
         std::format_to(
             std::back_inserter(out),

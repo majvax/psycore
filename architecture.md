@@ -915,7 +915,7 @@ states, which move to phase 5 with `Runtime::discover`. See CHANGELOG.md)
 - Composite types and the chosen codec. Records by reflection. (done: lists,
   options, bytes, records, validated by the kernel) `std::expected` and
   `forge::error`.
-- ABI v4 (done, with wasm). Lua conversions (done). Rust SDK.
+- ABI v4 (done, with wasm). Lua conversions (done). Rust SDK (done).
 - Done when: `result<std::vector<user>>` round-trips through wasm and Lua, and
   every limit (depth, sizes) is tested with hostile inputs.
 

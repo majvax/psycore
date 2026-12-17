@@ -354,6 +354,249 @@ macro_rules! export_plugin {
     };
 }
 
+// ------------------------------------------------------------------ structured values
+
+/// The Forge encoding of structured values (docs/encoding.md in the Forge
+/// repository): what records, lists and optionals become between a plugin and
+/// the host. Generated bindings implement [`codec::Encode`] and
+/// [`codec::Decode`] for the host's records; plugins rarely need this module
+/// directly.
+pub mod codec {
+    use crate::{Error, Result};
+
+    /// Deepest nesting of lists, options and records the decoder accepts.
+    pub const MAX_DEPTH: u32 = 64;
+
+    /// A value that can be written in the Forge encoding.
+    pub trait Encode {
+        /// Appends the encoding of `self` to `out`.
+        fn encode(&self, out: &mut Vec<u8>);
+    }
+
+    /// A value that can be read from the Forge encoding.
+    pub trait Decode: Sized {
+        /// Reads a value, checking every bound.
+        fn decode(r: &mut Reader<'_>) -> Result<Self>;
+    }
+
+    /// The encoding of `v`.
+    pub fn encode<T: Encode + ?Sized>(v: &T) -> Vec<u8> {
+        let mut out = Vec::new();
+        v.encode(&mut out);
+        out
+    }
+
+    /// The `T` encoded in `bytes`, all of them.
+    pub fn decode<T: Decode>(bytes: &[u8]) -> Result<T> {
+        let mut r = Reader::new(bytes);
+        let v = T::decode(&mut r)?;
+        r.finish()?;
+        Ok(v)
+    }
+
+    fn invalid(what: &str) -> Error {
+        Error(format!("invalid encoded value: {what}"))
+    }
+
+    fn length(out: &mut Vec<u8>, n: usize) {
+        // Values a plugin can hold fit in u32 (wasm32).
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+    }
+
+    /// Reads encoded values, checking every bound.
+    pub struct Reader<'a> {
+        bytes: &'a [u8],
+        depth: u32,
+    }
+
+    impl<'a> Reader<'a> {
+        /// A reader of `bytes`.
+        pub fn new(bytes: &'a [u8]) -> Self {
+            Reader { bytes, depth: 0 }
+        }
+
+        /// The next `n` bytes.
+        pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+            if n > self.bytes.len() {
+                return Err(invalid("truncated"));
+            }
+            let (head, tail) = self.bytes.split_at(n);
+            self.bytes = tail;
+            Ok(head)
+        }
+
+        fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+            Ok(self.take(N)?.try_into().unwrap())
+        }
+
+        /// A length or count.
+        pub fn u32(&mut self) -> Result<u32> {
+            Ok(u32::from_le_bytes(self.array()?))
+        }
+
+        /// A byte that must be 0 or 1 (bool, option).
+        pub fn flag(&mut self) -> Result<bool> {
+            match self.array::<1>()?[0] {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(invalid("flag byte")),
+            }
+        }
+
+        /// A list's count, refused if the remaining bytes cannot hold that
+        /// many elements (each takes at least one).
+        pub fn count(&mut self) -> Result<usize> {
+            let n = self.u32()? as usize;
+            if n > self.bytes.len() {
+                return Err(invalid("list longer than its bytes"));
+            }
+            Ok(n)
+        }
+
+        /// One level deeper (a list, an option, a record).
+        pub fn enter(&mut self) -> Result<()> {
+            self.depth += 1;
+            if self.depth > MAX_DEPTH {
+                return Err(invalid("nested too deep"));
+            }
+            Ok(())
+        }
+
+        /// One level back up.
+        pub fn leave(&mut self) {
+            self.depth -= 1;
+        }
+
+        /// Fails if bytes remain.
+        pub fn finish(&self) -> Result<()> {
+            if self.bytes.is_empty() { Ok(()) } else { Err(invalid("trailing bytes")) }
+        }
+    }
+
+    macro_rules! number {
+        ($($t:ty),*) => {$(
+            impl Encode for $t {
+                fn encode(&self, out: &mut Vec<u8>) {
+                    out.extend_from_slice(&self.to_le_bytes());
+                }
+            }
+            impl Decode for $t {
+                fn decode(r: &mut Reader<'_>) -> Result<Self> {
+                    Ok(<$t>::from_le_bytes(r.array()?))
+                }
+            }
+        )*};
+    }
+    number!(i32, i64, f64);
+
+    impl Encode for bool {
+        fn encode(&self, out: &mut Vec<u8>) {
+            out.push(*self as u8);
+        }
+    }
+    impl Decode for bool {
+        fn decode(r: &mut Reader<'_>) -> Result<Self> {
+            r.flag()
+        }
+    }
+
+    impl Encode for str {
+        fn encode(&self, out: &mut Vec<u8>) {
+            length(out, self.len());
+            out.extend_from_slice(self.as_bytes());
+        }
+    }
+    impl Encode for String {
+        fn encode(&self, out: &mut Vec<u8>) {
+            self.as_str().encode(out);
+        }
+    }
+    impl Decode for String {
+        fn decode(r: &mut Reader<'_>) -> Result<Self> {
+            let n = r.u32()? as usize;
+            let bytes = r.take(n)?;
+            std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| invalid("string is not UTF-8"))
+        }
+    }
+
+    /// Bytes (`std::vector<std::byte>` in C++): a length, then the bytes.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct Bytes(pub Vec<u8>);
+
+    /// Appends the encoding of bytes to `out`.
+    pub fn encode_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+        length(out, bytes.len());
+        out.extend_from_slice(bytes);
+    }
+
+    impl Encode for Bytes {
+        fn encode(&self, out: &mut Vec<u8>) {
+            encode_bytes(&self.0, out);
+        }
+    }
+    impl Decode for Bytes {
+        fn decode(r: &mut Reader<'_>) -> Result<Self> {
+            let n = r.u32()? as usize;
+            Ok(Bytes(r.take(n)?.to_vec()))
+        }
+    }
+
+    impl<T: Encode> Encode for [T] {
+        fn encode(&self, out: &mut Vec<u8>) {
+            length(out, self.len());
+            for v in self {
+                v.encode(out);
+            }
+        }
+    }
+    impl<T: Encode> Encode for Vec<T> {
+        fn encode(&self, out: &mut Vec<u8>) {
+            self.as_slice().encode(out);
+        }
+    }
+    impl<T: Decode> Decode for Vec<T> {
+        fn decode(r: &mut Reader<'_>) -> Result<Self> {
+            r.enter()?;
+            let n = r.count()?;
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                out.push(T::decode(r)?);
+            }
+            r.leave();
+            Ok(out)
+        }
+    }
+
+    impl<T: Encode> Encode for Option<T> {
+        fn encode(&self, out: &mut Vec<u8>) {
+            match self {
+                None => out.push(0),
+                Some(v) => {
+                    out.push(1);
+                    v.encode(out);
+                }
+            }
+        }
+    }
+    impl<T: Decode> Decode for Option<T> {
+        fn decode(r: &mut Reader<'_>) -> Result<Self> {
+            if !r.flag()? {
+                return Ok(None);
+            }
+            r.enter()?;
+            let v = T::decode(r)?;
+            r.leave();
+            Ok(Some(v))
+        }
+    }
+
+    impl<T: Encode + ?Sized> Encode for &T {
+        fn encode(&self, out: &mut Vec<u8>) {
+            (**self).encode(out);
+        }
+    }
+}
+
 #[doc(hidden)]
 pub mod __private {
     pub use crate::{Args, Error, RawValue, Result};
@@ -475,6 +718,12 @@ pub mod __private {
         }
     }
 
+    /// Takes a host-written encoded value `{ptr, len}` and decodes it.
+    pub unsafe fn take_decoded<T: crate::codec::Decode>([ptr, len]: [u32; 2]) -> Result<T> {
+        let bytes = if len == 0 { Vec::new() } else { unsafe { take_bytes(ptr, len) } };
+        crate::codec::decode(&bytes)
+    }
+
     /// Takes a host-written string `{ptr, len}`.
     pub unsafe fn take_string([ptr, len]: [u32; 2]) -> String {
         if len == 0 {
@@ -543,4 +792,56 @@ pub mod prelude {
     pub use crate::{
         Args, Error, Event, IntoValue, Plugin, Result, Value, emit, export_plugin, spawn, subscribe, unsubscribe,
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::codec::{Bytes, decode, encode};
+
+    #[test]
+    fn round_trips() {
+        let list = vec![Some("é".to_string()), None];
+        assert_eq!(decode::<Vec<Option<String>>>(&encode(&list)).unwrap(), list);
+        assert_eq!(encode(&vec![1i32, 2]), [2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(decode::<Bytes>(&encode(&Bytes(vec![0, 255]))).unwrap(), Bytes(vec![0, 255]));
+        assert_eq!(decode::<f64>(&encode(&1.5f64)).unwrap(), 1.5);
+    }
+
+    #[test]
+    fn refuses_hostile_input() {
+        // A count the bytes cannot hold: refused before allocating.
+        assert!(decode::<Vec<String>>(&[0xff, 0xff, 0xff, 0xff]).is_err());
+        assert!(decode::<Vec<i32>>(&[1, 0, 0, 0, 1, 0]).is_err()); // truncated
+        assert!(decode::<i32>(&[1, 0, 0, 0, 9]).is_err()); // trailing
+        assert!(decode::<bool>(&[2]).is_err());
+        assert!(decode::<Option<i32>>(&[7]).is_err());
+        assert!(decode::<String>(&[2, 0, 0, 0, 0xc0, 0xaf]).is_err()); // overlong UTF-8
+        // Nesting deeper than MAX_DEPTH.
+        let deep = vec![1u8; 100];
+        type Deep = Option<Option<Option<Option<Option<Option<Option<Option<bool>>>>>>>>;
+        assert!(decode::<Deep>(&deep[..9]).is_ok());
+        let mut nested = Vec::new();
+        for _ in 0..70 {
+            nested.extend_from_slice(&[1, 0, 0, 0]);
+        }
+        nested.extend_from_slice(&[0, 0, 0, 0]);
+        fn depth(bytes: &[u8]) -> crate::Result<()> {
+            // 70 nested lists, decoded through a recursive type-erased reader.
+            let mut r = crate::codec::Reader::new(bytes);
+            fn list(r: &mut crate::codec::Reader<'_>, left: u32) -> crate::Result<()> {
+                r.enter()?;
+                let n = r.count()?;
+                for _ in 0..n {
+                    if left > 0 {
+                        list(r, left - 1)?;
+                    }
+                }
+                r.leave();
+                Ok(())
+            }
+            list(&mut r, 70)?;
+            r.finish()
+        }
+        assert!(depth(&nested).is_err());
+    }
 }

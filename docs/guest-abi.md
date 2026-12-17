@@ -21,13 +21,18 @@ little-endian, and pointers are `i32` offsets into the plugin's exported `memory
 
 Each method is imported from module `<service>` under the name
 `<method>(<params>)-><result>` (no `->...` for `void`), with types
-`i32 i64 f64 bool str args`. Example: `scores` / `add(str,i64)->i64`.
+`i32 i64 f64 bool str args`, and the structured types `bytes`, `list<T>`,
+`option<T>` and records, by name. Examples: `scores` / `add(str,i64)->i64`,
+`scores` / `table()->list<entry>`.
 
 Core wasm lowering:
 - parameters: `i32`, `i64` and `f64` as themselves; `bool` as `i32`; `str` as `(ptr, len)`;
-  `args` (variadic, alone) as `(ptr, count)` of records (below);
+  structured types as `(ptr, len)` of their encoding ([encoding.md](encoding.md)), which
+  the host validates before the service runs; `args` (variadic, alone) as `(ptr, count)`
+  of records (below);
 - then, if the result is not `void`, an `i32` pointer where the result is written:
-  4 bytes for `i32`/`bool`, 8 for `i64`/`f64`, `{u32 ptr; u32 len}` for `str` (from `forge_alloc`);
+  4 bytes for `i32`/`bool`, 8 for `i64`/`f64`, `{u32 ptr; u32 len}` for `str` and
+  structured types (from `forge_alloc`);
 - the return value is an `i64` status: 0, or `ptr << 32 | len` of an error message (from `forge_alloc`).
 
 Variadic and event records are 16 bytes: `{u32 type; u32 0; u64 bits}`, with

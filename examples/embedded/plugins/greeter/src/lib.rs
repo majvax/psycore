@@ -1,7 +1,7 @@
 //! Welcomes players: keeps score through the host's services, shouts their
 //! name on a worker thread, and tells the host when it is done.
 use forge_sdk::prelude::*;
-use forge_sdk::services::{console, scores, text};
+use forge_sdk::services::{Entry, console, scores, text};
 
 #[derive(Default)]
 struct Greeter {
@@ -29,6 +29,14 @@ impl Plugin for Greeter {
             self.ticks += 1;
             if self.ticks == 3 {
                 console::print(("leader after 3 ticks: ", scores::leader()?))?;
+                // Records and lists: a Vec<Entry> comes back, and goes over again.
+                let table: Vec<Entry> = scores::table()?;
+                for Entry { player, score } in &table {
+                    console::print(("  ", player.as_str(), ": ", *score))?;
+                }
+                if scores::matches(&table)? {
+                    emit("greeter.ranked", &(table.len() as i64,));
+                }
             }
         } else if let Some(done) = event.worker() {
             let player = match done.result {

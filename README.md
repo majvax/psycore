@@ -74,7 +74,8 @@ return plugin
 - **Typed from end to end.** Every method is imported as
   `<service>.<method>(<params>)-><result>`: a wasm plugin built against other
   services, or other signatures, is refused when it loads, and a Lua call with
-  the wrong arguments raises an error. Rust bindings and Lua editor definitions
+  the wrong arguments raises an error. Records, lists and optionals cross too:
+  structs in Rust, tables in Lua. Rust bindings and Lua editor definitions
   are generated from the host, so a wrong call doesn't compile (Rust) or is
   flagged by your editor (Lua).
 - **Secure by default.** See [Security](#security).
