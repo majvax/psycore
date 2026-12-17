@@ -7,6 +7,7 @@
 #include <wasmtime.hh>
 
 #include <chrono>
+#include <expected>
 #include <string>
 #include <thread>
 #include <vector>
@@ -134,12 +135,15 @@ TEST_CASE("a service's exception is an error value for the plugin")
         (local $status i64)
         (local.set $status (call $fail (i32.const 0)))
         ;; status = ptr << 32 | len of the message
-        (drop (call $take (i32.wrap_i64 (i64.shr_u (local.get $status) (i64.const 32)))
-                          (i32.wrap_i64 (local.get $status))))
+        ;; status = ptr << 32 | len of the error: its code (4 bytes), then its message
+        (drop (call $record (i64.extend_i32_s (i32.load (i32.wrap_i64 (i64.shr_u (local.get $status) (i64.const 32)))))))
+        (drop (call $take (i32.add (i32.wrap_i64 (i64.shr_u (local.get $status) (i64.const 32))) (i32.const 4))
+                          (i32.sub (i32.wrap_i64 (local.get $status)) (i32.const 4))))
         (i32.const 0))
     )wat"));
     f.runtime.start();
     CHECK(f.state.taken == "boom");
+    CHECK(f.state.records == std::vector<int64_t>{FORGE_ERROR_FAILED});
 }
 
 TEST_CASE("plugins are confined to their memory")
@@ -407,8 +411,10 @@ TEST_CASE("plugins pass and get structured values, encoded")
       (func (export "forge_hostile") (result i32)
         (local $status i64)
         (local.set $status (call $sum (i32.const 1100) (i32.const 12) (i32.const 64)))
-        (drop (call $take (i32.wrap_i64 (i64.shr_u (local.get $status) (i64.const 32)))
-                          (i32.wrap_i64 (local.get $status))))
+        ;; status = ptr << 32 | len of the error: its code (4 bytes), then its message
+        (drop (call $record (i64.extend_i32_s (i32.load (i32.wrap_i64 (i64.shr_u (local.get $status) (i64.const 32)))))))
+        (drop (call $take (i32.add (i32.wrap_i64 (i64.shr_u (local.get $status) (i64.const 32))) (i32.const 4))
+                          (i32.sub (i32.wrap_i64 (local.get $status)) (i32.const 4))))
         (i32.const 0))
     )wat",
                                  R"wat(
@@ -416,6 +422,61 @@ TEST_CASE("plugins pass and get structured values, encoded")
     )wat"));
     CHECK(f.runtime.call("p", "sum") == 406);
     CHECK(f.runtime.call("p", "hostile") == 0);
+    CHECK(f.state.records == std::vector<int64_t>{FORGE_ERROR_INVALID_ARGUMENT});
     CHECK(f.state.taken
           == "grid.sum: argument 1 (cells) is not a valid list<cell>: list of 2147483647 elements in 8 bytes");
+}
+
+namespace {
+
+struct user {
+    int64_t id = 0;
+    std::string name;
+};
+
+struct users {
+    // A result: the users, or an error with a code the plugin sees.
+    std::expected<std::vector<user>, forge::error> list(int32_t n) const
+    {
+        if (n < 0) {
+            return std::unexpected(forge::error(forge::errc::not_found, "no such page"));
+        }
+        std::vector<user> out;
+        for (int32_t i = 0; i < n; ++i) {
+            out.push_back({i + 1, "u"});
+        }
+        return out;
+    }
+    void clear() const { throw forge::error(forge::errc::user, "read only"); }
+};
+
+} // namespace
+
+TEST_CASE("results: a std::expected's value, or its error and code, reach the plugin")
+{
+    fixture f;
+    f.runtime.registry().add_library("users", [](forge::registrar& r) {
+        r.service<users>("users").method<&users::list>("list", {"n"}).method<&users::clear>("clear");
+    });
+    f.runtime.load_plugin("wasm", "p",
+                          plugin(R"wat(
+      (func $code (param $status i64)
+        (drop (call $record (i64.extend_i32_s (i32.load (i32.wrap_i64 (i64.shr_u (local.get $status) (i64.const 32))))))))
+      (func (export "forge_run") (result i32)
+        ;; list(3): {ptr, len} at 64; the count first, then the second user's id
+        (drop (call $list (i32.const 3) (i32.const 64)))
+        (drop (call $record (i64.extend_i32_s (i32.load (i32.load (i32.const 64))))))
+        (drop (call $record (i64.load offset=17 (i32.load (i32.const 64)))))
+        (call $code (call $list (i32.const -1) (i32.const 64)))
+        (call $code (call $clear))
+        (i32.const 0))
+    )wat",
+                                 R"wat(
+      (import "users" "list(i32)->list<user>" (func $list (param i32 i32) (result i64)))
+      (import "users" "clear()" (func $clear (result i64)))
+    )wat"));
+    CHECK(f.runtime.call("p", "run") == 0);
+    // 3 users; user 2's id (after the count, 4 bytes, and user 1: 8 + 4 + 1);
+    // not_found; a service's own code.
+    CHECK(f.state.records == std::vector<int64_t>{3, 2, FORGE_ERROR_NOT_FOUND, FORGE_ERROR_USER});
 }

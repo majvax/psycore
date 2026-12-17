@@ -53,6 +53,16 @@ enum {
     FORGE_TYPE_ENCODED = 8,
 };
 
+/* Error codes (forge_call::fail): what kind of failure, for plugins to tell
+ * them apart. Services may use their own from FORGE_ERROR_USER up. */
+enum {
+    FORGE_ERROR_FAILED = 1, /* the service failed (an exception...) */
+    FORGE_ERROR_DENIED = 2, /* the caller may not do this */
+    FORGE_ERROR_INVALID_ARGUMENT = 3, /* the call does not fit the method */
+    FORGE_ERROR_NOT_FOUND = 4,
+    FORGE_ERROR_USER = 1000,
+};
+
 /* Type references (in signatures, records, lists...) are FORGE_TYPE_I32 to
  * FORGE_TYPE_BYTES, or structured types from forge_registrar::add_type, which
  * are >= FORGE_TYPE_FIRST_STRUCTURED. Parameters and results of a structured
@@ -122,7 +132,9 @@ typedef struct forge_call {
     void* ctx;
     /* The result, for a str or encoded result (copied). */
     void (*return_str)(void* ctx, const char* data, size_t len);
-    void (*fail)(void* ctx, const char* msg, size_t len); /* copied */
+    /* Fails the call with a FORGE_ERROR_* code (or one of the service's own)
+     * and a message (copied). */
+    void (*fail)(void* ctx, int32_t code, const char* msg, size_t len);
 } forge_call;
 
 /* Must not throw / unwind. Report errors with call->fail. */

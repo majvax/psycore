@@ -85,14 +85,29 @@ A service named like a standard global (`string`, `table`, `print`...) or a Lua
 keyword doesn't replace it: it is only reachable through `forge.services`.
 Methods named like keywords need brackets: `text["repeat"]("ab", 3)`.
 
-Arguments are checked against the method's signature, and a wrong call raises a
-Lua error, as does an exception thrown by the service. Both can be caught with
-`pcall`:
+Arguments are checked against the method's signature. A call that fails (wrong
+arguments, the service's error or exception) raises a `forge.error`: a table
+with a `code` (one of `forge.errors`, or a service's own), a `message`, and
+a `tostring` that puts the position in front. Catch it with `pcall`:
 
 ```lua
 scores.add("ada", "ten")   -- bad argument #2 (points) to 'scores.add' (integer expected, got string)
-local ok, err = pcall(kv.get, "missing")   -- false, "kv: no key 'missing'"
+local ok, err = pcall(kv.get, "missing")
+if not ok and err.code == forge.errors.not_found then
+    print(err.message)     -- "kv: no key 'missing'"
+end
 ```
+
+| `forge.errors.` | |
+| --- | --- |
+| `failed` | the service failed (an exception) |
+| `denied` | not allowed (a worker calling a main-thread method) |
+| `invalid_argument` | the call doesn't fit the method |
+| `not_found` | what was asked for doesn't exist |
+| `user` | the first code of a service's own |
+
+A service reports a code by returning `std::expected<T, forge::error>` or
+throwing a `forge::error` (`<forge/error.hpp>`).
 
 An integer parameter takes an integer, or a float with an exact integer value
 (`2.0`). i32 parameters also refuse out-of-range values. Results come back as
@@ -136,6 +151,7 @@ A global, also `require("forge")`:
 | `forge.log(level, ...)` | log at `"trace"`, `"debug"`, `"info"`, `"warn"` or `"error"` |
 | `forge.name`, `forge.worker`, `forge.version` | the plugin's name, whether this is a worker state, Forge's version |
 | `forge.services` | the services, by name |
+| `forge.errors` | the codes of `forge.error` values |
 
 `print` writes to the host's log too, at the `info` level, prefixed with the
 plugin's name. So does `warn`.

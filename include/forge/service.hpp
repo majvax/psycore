@@ -53,12 +53,15 @@
 #pragma once
 
 #include <forge/abi.h>
+#include <forge/codec.hpp>
+#include <forge/error.hpp>
 #include <forge/value.hpp>
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <expected>
 #include <format>
 #include <functional>
 #include <initializer_list>
@@ -71,8 +74,6 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-
-#include <forge/codec.hpp>
 
 #if defined(__cpp_impl_reflection)
 #define FORGE_HAS_REFLECTION 1
@@ -168,6 +169,19 @@ type_ref type_ref_of(const forge_registrar* r)
     }
 }
 
+// std::expected<T, forge::error>: a method that may fail with a code. Its
+// signature's result is T's.
+template <class R>
+struct result_of {
+    using type = R;
+    static constexpr bool expected = false;
+};
+template <class T>
+struct result_of<std::expected<T, error>> {
+    using type = T;
+    static constexpr bool expected = true;
+};
+
 template <class C, class R, class... P>
 struct fn_base {
     using cls = C; // the object it is called on; void for a plain function
@@ -209,7 +223,9 @@ struct callable_info {
     using cls = std::remove_const_t<typename traits::cls>;
     static constexpr bool bound = !std::is_void_v<cls>;
 
-    static constexpr type_ref result = type_tag<typename traits::result>();
+    using result_type = typename result_of<std::remove_cvref_t<typename traits::result>>::type;
+    static constexpr bool expected = result_of<std::remove_cvref_t<typename traits::result>>::expected;
+    static constexpr type_ref result = type_tag<result_type>();
     static constexpr std::array<type_ref, traits::arity> params = []<size_t... I>(std::index_sequence<I...>) {
         return std::array<type_ref, traits::arity>{type_tag<std::tuple_element_t<I, typename traits::params>>()...};
     }(std::make_index_sequence<traits::arity>{});
@@ -272,9 +288,9 @@ void set_result(forge_call* call, R&& r)
     }
 }
 
-inline void fail(forge_call* call, std::string_view msg)
+inline void fail(forge_call* call, std::string_view msg, int32_t code = FORGE_ERROR_FAILED)
 {
-    call->fail(call->ctx, msg.data(), msg.size());
+    call->fail(call->ctx, code, msg.data(), msg.size());
 }
 
 // The C entry point of F: unpacks the arguments, calls F (on the service's
@@ -286,7 +302,7 @@ void thunk(void* instance, forge_call* call) noexcept
     using traits = typename Info::traits;
     try {
         if (!Info::variadic && call->arg_count != traits::arity) {
-            fail(call, "wrong number of arguments");
+            fail(call, "wrong number of arguments", FORGE_ERROR_INVALID_ARGUMENT);
             return;
         }
         auto invoke = [&]<size_t... I>(std::index_sequence<I...>) -> decltype(auto) {
@@ -304,11 +320,20 @@ void thunk(void* instance, forge_call* call) noexcept
             }
         };
         constexpr auto seq = std::make_index_sequence<Info::variadic ? 0 : traits::arity>{};
-        if constexpr (Info::result == FORGE_TYPE_VOID) {
+        if constexpr (Info::expected) {
+            auto r = invoke(seq);
+            if (!r.has_value()) {
+                fail(call, r.error().message, r.error().code);
+            } else if constexpr (Info::result != FORGE_TYPE_VOID) {
+                set_result(call, *std::move(r));
+            }
+        } else if constexpr (Info::result == FORGE_TYPE_VOID) {
             invoke(seq);
         } else {
             set_result(call, invoke(seq));
         }
+    } catch (const error& e) {
+        fail(call, e.message, e.code);
     } catch (const std::exception& e) {
         fail(call, e.what());
     } catch (...) {
@@ -327,7 +352,7 @@ void add_method(const forge_registrar* r, int32_t id, std::string_view service, 
     const auto params = [&]<size_t... I>(std::index_sequence<I...>) {
         return std::array<type_ref, traits::arity>{type_ref_of<std::tuple_element_t<I, typename traits::params>>(r)...};
     }(std::make_index_sequence<traits::arity>{});
-    const type_ref result = type_ref_of<typename traits::result>(r);
+    const type_ref result = type_ref_of<typename Info::result_type>(r);
     const forge_signature sig{params.data(), param_names.data(), static_cast<uint32_t>(params.size()), result, flags};
     if (r->add_method(r->host, id, method_name.c_str(), &sig, fn) != 0) {
         throw std::runtime_error(std::format("cannot register method {}.{}", service, name));
@@ -815,8 +840,9 @@ void register_services(registrar& r)
 // (GCC 16 -Wshadow sees an expansion statement's variable as shadowing itself.)
 #define FORGE_BIND_ANNOTATED(registrar)                                                                                \
     do {                                                                                                               \
-        _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wshadow\"") static constexpr auto            \
-            forge_annotated_ = std::define_static_array(::forge::detail::annotated_services());                        \
+        _Pragma("GCC diagnostic push")                                                                                 \
+            _Pragma("GCC diagnostic ignored \"-Wshadow\"") static constexpr auto forge_annotated_ =                    \
+                std::define_static_array(::forge::detail::annotated_services());                                       \
         template for (constexpr std::meta::info forge_service_ : forge_annotated_)                                     \
         {                                                                                                              \
             ::forge::bind<forge_service_>(registrar);                                                                  \
@@ -831,8 +857,7 @@ void register_services(registrar& r)
 #define FORGE_LIBRARY()                                                                                                \
     extern "C" FORGE_EXPORT int32_t forge_library_init(const forge_registrar* forge_registrar_)                        \
     {                                                                                                                  \
-        return ::forge::run_library_init(forge_registrar_,                                                             \
-                                         [](::forge::registrar& r) { FORGE_BIND_ANNOTATED(r); });                      \
+        return ::forge::run_library_init(forge_registrar_, [](::forge::registrar& r) { FORGE_BIND_ANNOTATED(r); });    \
     }
 
 #else // FORGE_TOOLING_ONLY

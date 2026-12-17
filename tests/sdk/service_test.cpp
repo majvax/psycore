@@ -8,6 +8,7 @@
 #include <doctest/doctest.h>
 
 #include <cstring>
+#include <expected>
 #include <string>
 #include <vector>
 
@@ -156,9 +157,11 @@ TEST_CASE("services of plain functions have no object")
 {
     fake_host host;
     const forge_registrar r = host.registrar();
-    REQUIRE(forge::run_library_init(&r, [](forge::registrar& reg) {
-                reg.service("math").function<&square>("square", {"x"}, forge::any_thread).function<&join>("join");
-            })
+    REQUIRE(forge::run_library_init(
+                &r,
+                [](forge::registrar& reg) {
+                    reg.service("math").function<&square>("square", {"x"}, forge::any_thread).function<&join>("join");
+                })
             == 0);
     CHECK(host.instance("math") == nullptr);
     CHECK(host.find("math", "square").flags == FORGE_METHOD_ANY_THREAD);
@@ -171,12 +174,60 @@ TEST_CASE("a service's methods may come from its base classes")
 {
     fake_host host;
     const forge_registrar r = host.registrar();
-    REQUIRE(forge::run_library_init(&r, [](forge::registrar& reg) {
-                reg.service<derived_counter>("counter")
-                    .method<&derived_counter::bump>("bump") // declared in base_counter
-                    .method<&derived_counter::twice>("twice");
-            })
+    REQUIRE(forge::run_library_init(&r,
+                                    [](forge::registrar& reg) {
+                                        reg.service<derived_counter>("counter")
+                                            .method<&derived_counter::bump>("bump") // declared in base_counter
+                                            .method<&derived_counter::twice>("twice");
+                                    })
             == 0);
     CHECK(invoke(host, "counter", "bump", {}).value.as.i64 == 1);
     CHECK(invoke(host, "counter", "twice", {}).value.as.i64 == 4);
+}
+
+namespace {
+
+struct vault {
+    std::expected<int64_t, forge::error> open(int64_t pin) const
+    {
+        if (pin != 1234) {
+            return std::unexpected(forge::error(forge::errc::denied, "wrong pin"));
+        }
+        return 42;
+    }
+    std::expected<void, forge::error> lock() const { return {}; }
+    void burn() const { throw forge::error(forge::errc::user, "on fire"); }
+    void crash() const { throw std::runtime_error("crashed"); }
+};
+
+} // namespace
+
+TEST_CASE("std::expected results and forge::error carry a code")
+{
+    forge_test::fake_host host;
+    const forge_registrar abi = host.registrar();
+    forge::run_library_init(&abi, [](forge::registrar& r) {
+        r.service<vault>("vault")
+            .method<&vault::open>("open", {"pin"})
+            .method<&vault::lock>("lock")
+            .method<&vault::burn>("burn")
+            .method<&vault::crash>("crash");
+    });
+    CHECK(host.find("vault", "open").result == FORGE_TYPE_I64); // the value's type
+    CHECK(host.find("vault", "lock").result == FORGE_TYPE_VOID);
+
+    auto r = forge_test::invoke(host, "vault", "open", {forge::to_abi(int64_t{1234})});
+    CHECK_FALSE(r.failed);
+    CHECK(r.value.as.i64 == 42);
+    r = forge_test::invoke(host, "vault", "open", {forge::to_abi(int64_t{0})});
+    CHECK(r.failed);
+    CHECK(r.code == FORGE_ERROR_DENIED);
+    CHECK(r.error == "wrong pin");
+    CHECK_FALSE(forge_test::invoke(host, "vault", "lock", {}).failed);
+    r = forge_test::invoke(host, "vault", "burn", {});
+    CHECK(r.code == FORGE_ERROR_USER);
+    CHECK(r.error == "on fire");
+    r = forge_test::invoke(host, "vault", "crash", {});
+    CHECK(r.code == FORGE_ERROR_FAILED);
+    CHECK(r.error == "crashed");
 }

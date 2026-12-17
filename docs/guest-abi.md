@@ -33,7 +33,8 @@ Core wasm lowering:
 - then, if the result is not `void`, an `i32` pointer where the result is written:
   4 bytes for `i32`/`bool`, 8 for `i64`/`f64`, `{u32 ptr; u32 len}` for `str` and
   structured types (from `forge_alloc`);
-- the return value is an `i64` status: 0, or `ptr << 32 | len` of an error message (from `forge_alloc`).
+- the return value is an `i64` status: 0, or `ptr << 32 | len` of an error (from `forge_alloc`):
+  its code (`i32`, little-endian: `FORGE_ERROR_*` or a service's own), then its message.
 
 Variadic and event records are 16 bytes: `{u32 type; u32 0; u64 bits}`, with
 type 1 `i32`, 2 `i64`, 3 `f64` (bits), 4 `bool`, 5 `str` (`ptr | len << 32`).

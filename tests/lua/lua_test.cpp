@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -146,7 +147,8 @@ TEST_CASE("lua: wrong calls and service exceptions are Lua errors the plugin can
         local function err(fn, ...)
             local ok, e = pcall(fn, ...)
             assert(not ok)
-            return e
+            assert(getmetatable(e) == false, "a forge.error")
+            return tostring(e)
         end
         local plugin = {}
         function plugin.on_load()
@@ -165,7 +167,7 @@ TEST_CASE("lua: wrong calls and service exceptions are Lua errors the plugin can
     f.runtime.start();
     const std::string& t = f.state.taken;
     CAPTURE(t);
-    CHECK(t.contains("p.lua:10: boom")); // the service's exception, where the plugin called it
+    CHECK(t.contains("p.lua:11: boom")); // the service's exception, where the plugin called it
     CHECK(t.contains("probe.add takes 2 arguments, got 1"));
     CHECK(t.contains("bad argument #2 (b) to 'probe.add' (integer expected, got string)"));
     CHECK(t.contains("number has no integer representation"));
@@ -554,7 +556,7 @@ TEST_CASE("lua: wrong tables are errors that say where")
     lua_fixture f;
     f.runtime.registry().add_library("shop", register_lua_shop);
     f.runtime.load_plugin("lua", "p", R"lua(
-        local function try(o) local ok, err = pcall(shop.total, o); probe.take(err) end
+        local function try(o) local ok, err = pcall(shop.total, o); probe.take(tostring(err)) end
         return {
             missing  = function() try({ id = 1, items = { { name = "tea" } }, blob = "" }) end,
             typo     = function() try({ id = 1, items = {}, blob = "", nmae = 1 }) end,
@@ -584,13 +586,13 @@ TEST_CASE("lua: structured values are bounded")
     lua_fixture f(c);
     f.runtime.registry().add_library("shop", register_lua_shop);
     f.runtime.load_plugin("lua", "p", R"lua(
-        local function try(o) local ok, err = pcall(shop.total, o); probe.take(err) end
+        local function try(o) local ok, err = pcall(shop.total, o); probe.take(tostring(err)) end
         return {
             big  = function() try({ id = 1, items = {}, blob = string.rep("x", 300) }) end,
             many = function()
                 local items = {}
                 for i = 1, 100 do items[i] = { name = "n", qty = 1 } end
-                local ok, err = pcall(shop.first, items); probe.take(err)   -- list > item: within the depth
+                local ok, err = pcall(shop.first, items); probe.take(tostring(err))   -- list > item: within the depth
             end,
             deep = function() try({ id = 1, items = { { name = "a", qty = 1 } }, blob = "" }) end,
         }
@@ -601,6 +603,58 @@ TEST_CASE("lua: structured values are bounded")
     CHECK(f.state.taken.contains("value exceeds the limit (200 bytes)"));
     f.runtime.call("p", "deep"); // order > items > item
     CHECK(f.state.taken.ends_with("(items[1]: values nested deeper than 2)"));
+}
+
+namespace {
+
+struct lua_user {
+    int64_t id = 0;
+    std::string name;
+};
+
+struct lua_users {
+    std::expected<std::vector<lua_user>, forge::error> list(int32_t n) const
+    {
+        if (n < 0) {
+            return std::unexpected(forge::error(forge::errc::not_found, "no such page"));
+        }
+        return std::vector<lua_user>(static_cast<size_t>(n), lua_user{7, "ada"});
+    }
+    std::expected<void, forge::error> clear() const { return std::unexpected(forge::error(1001, "read only")); }
+};
+
+} // namespace
+
+TEST_CASE("lua: a std::expected is its value, or a raised forge.error with its code")
+{
+    lua_fixture f;
+    f.runtime.registry().add_library("users", [](forge::registrar& r) {
+        r.service<lua_users>("users").method<&lua_users::list>("list", {"n"}).method<&lua_users::clear>("clear");
+    });
+    f.runtime.load_plugin("lua", "p", R"lua(
+        local plugin = {}
+        function plugin.on_load()
+            local page = users.list(2)
+            probe.record(#page)
+            probe.record(page[2].id)
+            local ok, e = pcall(users.list, -1)
+            probe.record(e.code == forge.errors.not_found and 1 or 0)
+            probe.take(e.message .. "|" .. tostring(e))
+            ok, e = pcall(users.clear)
+            probe.record(e.code)
+            ok, e = pcall(users.list, "x")
+            probe.record(e.code == forge.errors.invalid_argument and 1 or 0)
+            ok, e = pcall(probe.fail)
+            probe.record(e.code == forge.errors.failed and 1 or 0)
+        end
+        function plugin.uncaught() users.list(-1) end
+        return plugin
+    )lua");
+    f.runtime.start();
+    CHECK(f.state.records == std::vector<int64_t>{2, 7, 1, 1001, 1, 1});
+    CHECK(f.state.taken == "no such page|no such page"); // called by pcall itself: no position
+    // Uncaught, it fails the hook with its text.
+    CHECK(f.failure("p", "uncaught").ends_with("p.lua:17: no such page"));
 }
 
 #else

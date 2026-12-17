@@ -241,10 +241,16 @@ FuncType lower(const Signature& sig)
     return FuncType::from_iters(params, std::vector{ValType::i64()});
 }
 
-// An error the plugin gets back from a method (Rust Err), not a trap.
-void return_error(GuestMemory& mem, Span<Val> out, std::string_view message)
+// An error the plugin gets back from a method (Rust Err), not a trap: its
+// code (4 bytes, little-endian), then its message.
+void return_error(GuestMemory& mem, Span<Val> out, int32_t code, std::string_view message)
 {
-    auto [ptr, len] = mem.give(message.empty() ? std::string_view("unknown error") : message);
+    std::string buffer(4, 0);
+    for (size_t i = 0; i < 4; ++i) {
+        buffer[i] = static_cast<char>((static_cast<uint32_t>(code) >> (8 * i)) & 0xFF);
+    }
+    buffer += message.empty() ? std::string_view("unknown error") : message;
+    auto [ptr, len] = mem.give(buffer);
     out[0] = Val(static_cast<int64_t>((uint64_t{ptr} << 32) | len));
 }
 
@@ -285,7 +291,7 @@ try {
     const call_result r =
         invoke(*guest.plugin, limits, service, method, args, guest.worker ? call_site::worker : call_site::main);
     if (!r.ok()) {
-        return_error(mem, out, r.error());
+        return_error(mem, out, r.error_code(), r.error());
         return std::monostate();
     }
 

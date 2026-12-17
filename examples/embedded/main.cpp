@@ -69,7 +69,8 @@ public:
     int64_t add(std::string_view player, int64_t points)
     {
         if (points < 0) {
-            throw std::invalid_argument("points must not be negative"); // an Err for the plugin
+            // An Err for the plugin, with a code it can check (forge_sdk::code::INVALID_ARGUMENT).
+            throw forge::error(forge::errc::invalid_argument, "points must not be negative");
         }
         auto it = app_.scores.find(player);
         if (it == app_.scores.end()) {

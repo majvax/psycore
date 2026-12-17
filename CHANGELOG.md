@@ -27,8 +27,20 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   `Method::import_name()` returns a reference to a string the registry sets.
 - Schema version 2: `records`, and types such as `list<point>`. Version 1
   documents are still read.
+- Errors carry a code. `forge_call::fail` takes one (`FORGE_ERROR_*`), and
+  `call_result::error_code()` returns it. Wasm error buffers start with it
+  (4 bytes), so the Rust SDK's `Error` is now `{ code, message }`
+  (`Error::new(msg)` instead of `Error(msg)`).
+- Lua: a failed service call raises a `forge.error` table (`code`, `message`,
+  `where`; `tostring(e)` is the old text) instead of a string.
 
 ### Added
+
+- `forge::error` (`<forge/error.hpp>`): a code (`errc::failed`, `denied`,
+  `invalid_argument`, `not_found`, or a service's own from `errc::user`) and
+  a message. Services return `std::expected<T, forge::error>` or throw one;
+  other exceptions are `failed`. Plugins see the code: `Error::code` in Rust
+  (`forge_sdk::code`), `err.code` and `forge.errors` in Lua.
 
 - Structured parameters and results: services take and return
   `std::vector<T>`, `std::optional<T>`, `std::vector<std::byte>` and record

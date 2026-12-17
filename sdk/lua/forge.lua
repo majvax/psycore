@@ -10,7 +10,22 @@
 ---@field worker boolean Whether this state is a worker's (see forge.spawn).
 ---@field version string Forge's version.
 ---@field services forge.services Every service this plugin may call, by name.
+---@field errors forge.errors The codes of forge.error values.
 forge = {}
+
+---What a failed service call raises (catch it with pcall): `tostring(e)` is
+---its position and message.
+---@class forge.error
+---@field code integer One of forge.errors, or a service's own (from forge.errors.user up).
+---@field message string What happened.
+---@field where string Where the plugin made the call ("plugin.lua:12: "), or "".
+
+---@class forge.errors
+---@field failed integer The service failed.
+---@field denied integer The plugin may not do this.
+---@field invalid_argument integer The call doesn't fit the method.
+---@field not_found integer What was asked for doesn't exist.
+---@field user integer The first code of a service's own.
 
 ---Delivers event `name` to `on_event` from now on. Not from a worker.
 ---@param name string

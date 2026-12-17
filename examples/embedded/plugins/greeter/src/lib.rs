@@ -22,7 +22,7 @@ impl Plugin for Greeter {
             console::print(("welcome ", player, ", you have ", score, " points"))?;
             // The host's errors are ordinary Rust errors.
             if let Err(e) = scores::add(player, -1) {
-                console::print(("refused as expected: ", e.to_string()))?;
+                console::print(("refused as expected (code ", e.code, "): ", e.message))?;
             }
             spawn("shout", player)?;
         } else if event.is("app.tick") {
@@ -41,7 +41,7 @@ impl Plugin for Greeter {
         } else if let Some(done) = event.worker() {
             let player = match done.result {
                 Ok(shouted) => shouted.to_lowercase(),
-                Err(e) => return Err(Error(format!("worker {} failed: {e}", done.task))),
+                Err(e) => return Err(Error::new(format!("worker {} failed: {e}", done.task))),
             };
             console::print(("worker ", done.task as i64, " shouted ", player.to_uppercase()))?;
             emit("greeter.welcomed", &(player.as_str(), scores::get(&player)?));
@@ -54,7 +54,7 @@ impl Plugin for Greeter {
     fn worker(job: &str, input: String) -> Result<String> {
         match job {
             "shout" => text::upper(&input),
-            _ => Err(Error(format!("unknown job {job}"))),
+            _ => Err(Error::new(format!("unknown job {job}"))),
         }
     }
 

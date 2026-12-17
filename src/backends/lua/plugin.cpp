@@ -62,6 +62,10 @@ struct state {
 
     std::string warning; // pieces of a warning being put together
 
+    // While non-zero, raise() raises a forge.error of this code (a service
+    // call's arguments being converted).
+    int32_t raise_code = 0;
+
     state() = default;
     state(const state&) = delete;
     state& operator=(const state&) = delete;
@@ -79,19 +83,73 @@ state& state_of(lua_State* L)
 
 // ---------------------------------------------------------------- errors
 
+// Registry field: the metatable of forge.error values.
+constexpr const char* error_key = "forge.error";
+
+// Raises a forge.error: a table { code, message, where } whose tostring is
+// "plugin.lua:12: message". What a failed service call raises.
+int raise_error(lua_State* L, int32_t code, std::string_view message)
+{
+    lua_createtable(L, 0, 3);
+    lua_pushinteger(L, code);
+    lua_setfield(L, -2, "code");
+    lua_pushlstring(L, message.data(), message.size());
+    lua_setfield(L, -2, "message");
+    luaL_where(L, 1);
+    lua_setfield(L, -2, "where");
+    lua_getfield(L, LUA_REGISTRYINDEX, error_key);
+    lua_setmetatable(L, -2);
+    return lua_error(L);
+}
+
 // Raises `message` as a Lua error, with the position of the calling Lua code
 // in front ("plugin.lua:12: ..."), like luaL_error but for any std::string.
 int raise(lua_State* L, std::string_view message)
 {
+    if (const int32_t code = state_of(L).raise_code; code != 0) {
+        return raise_error(L, code, message);
+    }
     luaL_where(L, 1);
     lua_pushlstring(L, message.data(), message.size());
     lua_concat(L, 2);
     return lua_error(L);
 }
 
+// "where" .. "message" of the forge.error at `idx`, read raw.
+std::string forge_error_text(lua_State* L, int idx)
+{
+    std::string out;
+    for (const char* key : {"where", "message"}) {
+        lua_pushstring(L, key);
+        lua_rawget(L, idx);
+        if (lua_type(L, -1) == LUA_TSTRING) {
+            size_t len = 0;
+            const char* s = lua_tolstring(L, -1, &len);
+            out.append(s, len);
+        }
+        lua_pop(L, 1);
+    }
+    return out;
+}
+
+bool is_forge_error(lua_State* L, int idx)
+{
+    if (lua_type(L, idx) != LUA_TTABLE || lua_checkstack(L, 2) == 0 || lua_getmetatable(L, idx) == 0) {
+        return false;
+    }
+    lua_getfield(L, LUA_REGISTRYINDEX, error_key);
+    const bool same = lua_rawequal(L, -1, -2) != 0;
+    lua_pop(L, 2);
+    return same;
+}
+
 // The text of an error object, without running any of its metamethods.
 std::string error_text(lua_State* L, int idx)
 {
+    idx = lua_absindex(L, idx);
+    if (is_forge_error(L, idx)) {
+        return forge_error_text(L, idx);
+    }
     if (lua_type(L, idx) == LUA_TSTRING || lua_type(L, idx) == LUA_TNUMBER) {
         size_t len = 0;
         const char* s = lua_tolstring(L, idx, &len);
@@ -702,6 +760,16 @@ int call_method(lua_State* L)
     const int first = lua_rawequal(L, 1, lua_upvalueindex(3)) != 0 ? 2 : 1;
     std::vector<forge_value> args;
     std::deque<std::string> storage; // encoded arguments
+    // Errors converting the arguments are forge.errors (invalid_argument).
+    struct code_scope {
+        state& s;
+        int32_t previous;
+        code_scope(state& st, int32_t code) : s(st), previous(st.raise_code) { s.raise_code = code; }
+        ~code_scope() { s.raise_code = previous; }
+        code_scope(const code_scope&) = delete;
+        code_scope& operator=(const code_scope&) = delete;
+    };
+    std::optional<code_scope> converting(std::in_place, s, FORGE_ERROR_INVALID_ARGUMENT);
     if (sig.variadic()) {
         args = to_values(L, first, limits, where);
     } else {
@@ -717,11 +785,13 @@ int call_method(lua_State* L)
         }
     }
 
+    converting.reset();
+
     // The kernel checks and makes the call; this only moves values in and out.
     const call_result r =
         invoke(*s.plugin, limits, service, method, args, s.worker ? call_site::worker : call_site::main);
     if (!r.ok()) {
-        return raise(L, r.error());
+        return raise_error(L, r.error_code(), r.error());
     }
     if (sig.result == FORGE_TYPE_VOID) {
         return 0;
@@ -729,8 +799,16 @@ int call_method(lua_State* L)
     if (encoded_type(sig.result)) {
         const forge_value v = r.value();
         wire::reader reader(std::string_view(v.as.str.data, v.as.str.len), 1024);
-        push_decoded(L, *method.types, reader, sig.result); // codec_error: raised by guarded
-        reader.finish();
+        std::string why;
+        try {
+            push_decoded(L, *method.types, reader, sig.result);
+            reader.finish();
+        } catch (const codec_error& e) {
+            why = std::format("{}: invalid result: {}", where, e.what());
+        }
+        if (!why.empty()) {
+            return raise_error(L, FORGE_ERROR_FAILED, why); // outside the catch
+        }
         return 1;
     }
     push_value(L, r.value());
@@ -931,6 +1009,13 @@ void warn(void* ud, const char* message, int tocont) noexcept
     }
 }
 
+int forge_error_tostring(lua_State* L)
+{
+    const std::string text = is_forge_error(L, 1) ? forge_error_text(L, 1) : std::string("forge.error");
+    lua_pushlstring(L, text.data(), text.size());
+    return 1;
+}
+
 void open_libraries(lua_State* L, state& s)
 {
     static const std::array<luaL_Reg, 6> libraries{{
@@ -982,8 +1067,31 @@ void open_libraries(lua_State* L, state& s)
         {"log", &guarded<forge_log>},
         {nullptr, nullptr},
     }};
-    lua_createtable(L, 0, static_cast<int>(functions.size()) + 4);
+    // forge.error values: tostring gives "where" .. "message"; the metatable
+    // is locked.
+    luaL_newmetatable(L, error_key);
+    lua_pushcfunction(L, &guarded<forge_error_tostring>);
+    lua_setfield(L, -2, "__tostring");
+    lua_pushboolean(L, 0);
+    lua_setfield(L, -2, "__metatable");
+    lua_pop(L, 1);
+
+    lua_createtable(L, 0, static_cast<int>(functions.size()) + 5);
     luaL_setfuncs(L, functions.data(), 0);
+    // forge.errors: the codes of forge.error values.
+    static constexpr std::array<std::pair<const char*, int32_t>, 5> codes{{
+        {"failed", FORGE_ERROR_FAILED},
+        {"denied", FORGE_ERROR_DENIED},
+        {"invalid_argument", FORGE_ERROR_INVALID_ARGUMENT},
+        {"not_found", FORGE_ERROR_NOT_FOUND},
+        {"user", FORGE_ERROR_USER},
+    }};
+    lua_createtable(L, 0, static_cast<int>(codes.size()));
+    for (const auto& [name, code] : codes) {
+        lua_pushinteger(L, code);
+        lua_setfield(L, -2, name);
+    }
+    lua_setfield(L, -2, "errors");
     lua_pushstring(L, s.plugin->name().c_str());
     lua_setfield(L, -2, "name");
     lua_pushboolean(L, s.worker ? 1 : 0);

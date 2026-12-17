@@ -141,6 +141,7 @@ TEST_CASE("structured: the kernel refuses invalid encoded arguments")
     // Not encoded at all.
     auto r = f.call(0, {forge::to_abi(std::string_view("order"))});
     CHECK(r.error() == "shop.total: argument 1 (o) is a str, expected a order");
+    CHECK(r.error_code() == FORGE_ERROR_INVALID_ARGUMENT);
 
     // Truncated, trailing bytes, an invalid UTF-8 name.
     std::string o = forge::encode(order{1, {{"tea", 2}}, std::nullopt});

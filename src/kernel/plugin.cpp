@@ -134,24 +134,26 @@ call_result invoke(const plugin& caller, const Limits& limits, const Service& se
                    std::span<const forge_value> args, call_site site)
 {
     call_result out;
-    const auto fail = [&](std::string why) {
+    const auto fail = [&](std::string why, int32_t code = FORGE_ERROR_FAILED) {
         out.ok_ = false;
+        out.code_ = code;
         out.error_ = std::format("{}.{}: {}", service.name, method.name, why);
         return std::move(out);
     };
     try {
         if (site == call_site::worker && !method.any_thread()) {
-            return fail("can only be called from the main thread, not from a worker");
+            return fail("can only be called from the main thread, not from a worker", FORGE_ERROR_DENIED);
         }
         if (std::string why = check_args(limits, method, args); !why.empty()) {
-            return fail(std::move(why));
+            return fail(std::move(why), FORGE_ERROR_INVALID_ARGUMENT);
         }
 
         struct state {
             call_result* out;
             bool failed = false;
+            int32_t code = FORGE_ERROR_FAILED;
             std::string error;
-        } st{&out, false, {}};
+        } st{&out, false, FORGE_ERROR_FAILED, {}};
         forge_call call{
             caller.name().c_str(),
             args.data(),
@@ -159,9 +161,10 @@ call_result invoke(const plugin& caller, const Limits& limits, const Service& se
             {},
             &st,
             [](void* ctx, const char* data, size_t len) { static_cast<state*>(ctx)->out->str_.assign(data, len); },
-            [](void* ctx, const char* msg, size_t len) {
+            [](void* ctx, int32_t code, const char* msg, size_t len) {
                 auto& s = *static_cast<state*>(ctx);
                 s.failed = true;
+                s.code = code != 0 ? code : FORGE_ERROR_FAILED;
                 s.error.assign(msg, len);
             },
         };
@@ -170,6 +173,7 @@ call_result invoke(const plugin& caller, const Limits& limits, const Service& se
         if (st.failed) {
             // A service's own message, as it wrote it.
             out.ok_ = false;
+            out.code_ = st.code;
             out.error_ = st.error.empty() ? "unknown error" : std::move(st.error);
             return out;
         }

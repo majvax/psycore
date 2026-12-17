@@ -128,6 +128,8 @@ public:
     [[nodiscard]] bool ok() const { return ok_; }
     // Why it failed (when !ok()).
     [[nodiscard]] const std::string& error() const { return error_; }
+    // Its FORGE_ERROR_* code (or the service's own; when !ok()).
+    [[nodiscard]] int32_t error_code() const { return code_; }
     // The result (when ok()): of the method's result type, FORGE_TYPE_VOID for
     // none. A string or an encoded value (FORGE_TYPE_ENCODED, for structured
     // results) points into this call_result.
@@ -137,6 +139,7 @@ private:
     friend call_result invoke(const plugin&, const Limits&, const Service&, const Method&, std::span<const forge_value>,
                               call_site);
     bool ok_ = false;
+    int32_t code_ = 0;
     forge_value value_{FORGE_TYPE_VOID, {}};
     std::string str_, error_;
 };

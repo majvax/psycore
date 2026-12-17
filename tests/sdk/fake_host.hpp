@@ -110,6 +110,7 @@ struct call_result {
     forge_value value{};
     std::string str;
     std::string error;
+    int32_t code = 0;
     bool failed = false;
 };
 
@@ -123,9 +124,10 @@ inline call_result invoke(const fake_host& host, std::string_view s, std::string
         {},
         &out,
         [](void* ctx, const char* data, size_t len) { static_cast<call_result*>(ctx)->str.assign(data, len); },
-        [](void* ctx, const char* msg, size_t len) {
+        [](void* ctx, int32_t code, const char* msg, size_t len) {
             auto& r = *static_cast<call_result*>(ctx);
             r.failed = true;
+            r.code = code;
             r.error.assign(msg, len);
         }};
     host.find(s, m).fn(host.instance(s), &call);

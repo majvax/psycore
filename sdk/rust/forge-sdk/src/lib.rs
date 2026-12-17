@@ -49,13 +49,53 @@ pub mod services {
 
 // ------------------------------------------------------------------ errors
 
-/// An error from a service call, or one a plugin reports to the host.
+/// An error from a service call, or one a plugin reports to the host: a code
+/// (see [`code`]) and a message.
+///
+/// ```ignore
+/// match users::get(7) {
+///     Err(e) if e.code == code::NOT_FOUND => { /* ... */ }
+///     r => { r?; }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error(pub String);
+pub struct Error {
+    /// What kind of failure: one of [`code`], or a service's own (from
+    /// [`code::USER`] up).
+    pub code: i32,
+    /// What happened.
+    pub message: String,
+}
+
+/// Error codes ([`Error::code`]): `FORGE_ERROR_*` in the host's C ABI.
+pub mod code {
+    /// The service failed (an exception...).
+    pub const FAILED: i32 = 1;
+    /// The plugin may not do this.
+    pub const DENIED: i32 = 2;
+    /// The call doesn't fit the method.
+    pub const INVALID_ARGUMENT: i32 = 3;
+    /// What was asked for doesn't exist.
+    pub const NOT_FOUND: i32 = 4;
+    /// The first code of a service's own.
+    pub const USER: i32 = 1000;
+}
+
+impl Error {
+    /// A failure ([`code::FAILED`]) with this message.
+    pub fn new(message: impl Into<String>) -> Self {
+        Error { code: code::FAILED, message: message.into() }
+    }
+
+    /// An error with this code and message.
+    pub fn with_code(code: i32, message: impl Into<String>) -> Self {
+        Error { code, message: message.into() }
+    }
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -63,13 +103,13 @@ impl std::error::Error for Error {}
 
 impl From<&str> for Error {
     fn from(s: &str) -> Self {
-        Error(s.to_owned())
+        Error::new(s)
     }
 }
 
 impl From<String> for Error {
     fn from(s: String) -> Self {
-        Error(s)
+        Error::new(s)
     }
 }
 
@@ -264,7 +304,7 @@ impl Event {
 pub fn subscribe(name: &str) -> Result<i32> {
     let id = unsafe { __private::sys::subscribe(name.as_ptr(), name.len()) };
     if id < 0 {
-        return Err(Error(format!("cannot subscribe to {name}")));
+        return Err(Error::new(format!("cannot subscribe to {name}")));
     }
     __private::name_event(id, name);
     Ok(id)
@@ -289,7 +329,7 @@ pub fn emit<A: Args + ?Sized>(name: &str, args: &A) {
 pub fn spawn(job: &str, input: &str) -> Result<u64> {
     let id = unsafe { __private::sys::spawn(job.as_ptr(), job.len(), input.as_ptr(), input.len()) };
     if id < 0 {
-        return Err(Error(format!("cannot spawn {job}")));
+        return Err(Error::new(format!("cannot spawn {job}")));
     }
     Ok(id as u64)
 }
@@ -314,7 +354,7 @@ pub trait Plugin: Default + 'static {
     /// Runs on a worker (see [`spawn`]), in an instance of its own: no `self`,
     /// and only services callable from any thread.
     fn worker(job: &str, _input: String) -> Result<String> {
-        Err(Error(format!("no worker for {job}")))
+        Err(Error::new(format!("no worker for {job}")))
     }
 }
 
@@ -395,7 +435,7 @@ pub mod codec {
     }
 
     fn invalid(what: &str) -> Error {
-        Error(format!("invalid encoded value: {what}"))
+        Error::new(format!("invalid encoded value: {what}"))
     }
 
     fn length(out: &mut Vec<u8>, n: usize) {
@@ -737,7 +777,16 @@ pub mod __private {
     pub unsafe fn check(status: u64) -> Result<()> {
         match status {
             0 => Ok(()),
-            s => Err(Error(unsafe { take_string([(s >> 32) as u32, s as u32]) })),
+            s => {
+                // The error's code (4 bytes, little-endian), then its message.
+                let (ptr, len) = ((s >> 32) as u32, s as u32);
+                let bytes = if len == 0 { Vec::new() } else { unsafe { take_bytes(ptr, len) } };
+                let (code, message) = match bytes.split_first_chunk::<4>() {
+                    Some((code, message)) => (i32::from_le_bytes(*code), message),
+                    None => (crate::code::FAILED, &bytes[..]),
+                };
+                Err(Error::with_code(code, String::from_utf8_lossy(message).into_owned()))
+            }
         }
     }
 
@@ -782,7 +831,7 @@ pub mod __private {
     }
 
     fn report(e: Error, status: i32) -> i32 {
-        unsafe { sys::error(e.0.as_ptr(), e.0.len()) };
+        unsafe { sys::error(e.message.as_ptr(), e.message.len()) };
         status
     }
 }
@@ -790,7 +839,7 @@ pub mod __private {
 /// Everything a plugin usually needs.
 pub mod prelude {
     pub use crate::{
-        Args, Error, Event, IntoValue, Plugin, Result, Value, emit, export_plugin, spawn, subscribe, unsubscribe,
+        Args, Error, Event, IntoValue, Plugin, Result, Value, code, emit, export_plugin, spawn, subscribe, unsubscribe,
     };
 }
 
