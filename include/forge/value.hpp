@@ -1,5 +1,5 @@
 // C++ view of the values that cross the Forge ABI. Shared by the host and by
-// the service SDK; C++20, no dependency but <forge/abi.h>.
+// the service SDK; no dependency but <forge/abi.h>.
 #pragma once
 
 #include <forge/abi.h>

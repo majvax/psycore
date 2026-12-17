@@ -1,10 +1,12 @@
-// forge-bindgen: typed Rust bindings for the services of Forge libraries.
+// forge-bindgen: typed Rust bindings (or Lua definitions) for the services of Forge libraries.
 //
-//   forge-bindgen [-o out.rs] <library|directory>...
+//   forge-bindgen [--lua] [-o out.rs|out.lua] <library|directory>...
 //
 // Library authors can ship the generated .rs next to their library; plugin
 // authors can generate it themselves from any library. Point the plugin build
 // at the result with FORGE_BINDINGS (a path list of .rs files or directories).
+// With --lua it writes definitions of the services for lua-language-server
+// instead (see docs/lua.md).
 //
 // Libraries are loaded and initialized to read their signatures, so their
 // services are constructed (and destroyed) once: only run it on libraries you
@@ -30,7 +32,7 @@ namespace {
 
 void usage(std::FILE* to)
 {
-    std::println(to, "usage: forge-bindgen [-o out.rs] <library|directory>...\n"
+    std::println(to, "usage: forge-bindgen [--lua] [-o out.rs|out.lua] <library|directory>...\n"
                      "       forge-bindgen --version");
 }
 
@@ -39,6 +41,7 @@ void usage(std::FILE* to)
 int main(int argc, char** argv)
 {
     std::optional<std::filesystem::path> output;
+    bool lua = false;
     std::vector<std::filesystem::path> inputs;
 
     const std::span<char*> args(argv + 1, static_cast<size_t>(argc - 1));
@@ -52,7 +55,9 @@ int main(int argc, char** argv)
             std::println("forge-bindgen {} (ABI {})", FORGE_VERSION_STRING, FORGE_ABI_VERSION);
             return 0;
         }
-        if (arg == "-o") {
+        if (arg == "--lua") {
+            lua = true;
+        } else if (arg == "-o") {
             if (++i == args.size()) {
                 usage(stderr);
                 return 2;
@@ -81,10 +86,14 @@ int main(int argc, char** argv)
             }
         }
         if (!output) {
-            std::print("{}", forge::rust_bindings(registry));
+            std::print("{}", lua ? forge::lua_definitions(registry) : forge::rust_bindings(registry));
             return 0;
         }
-        forge::write_rust_bindings(registry, *output);
+        if (lua) {
+            forge::write_lua_definitions(registry, *output);
+        } else {
+            forge::write_rust_bindings(registry, *output);
+        }
     } catch (const std::exception& e) {
         std::println(stderr, "forge-bindgen: {}", e.what());
         return 1;

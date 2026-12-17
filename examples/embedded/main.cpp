@@ -1,11 +1,12 @@
 // Embedded services: the whole plugin API lives in the application.
 //
-// No shared libraries, no reflection: the application registers its own
-// objects as services with the C++20 builder API, and plugins call them in a
-// sandbox. Builds with any C++20 compiler, and with FORGE_SHARED_LIBRARIES=OFF.
+// No shared libraries: the application binds its own objects as services
+// (forge::bind: every public method, by reflection), and plugins in Rust and
+// Lua call them in a sandbox. Builds with FORGE_SHARED_LIBRARIES=OFF too.
 //
 //   forge-example-embedded [plugin_dir]       run
-//   forge-example-embedded --bindings <out.rs>   write the plugins' Rust bindings
+//   forge-example-embedded --rust-bindings <out.rs>     write the Rust plugins' bindings
+//   forge-example-embedded --lua-definitions <out.lua>   and the Lua plugins' definitions
 
 #include <forge/forge.hpp>
 
@@ -93,8 +94,9 @@ private:
     app_state& app_;
 };
 
-// Pure functions: safe from any thread, so plugin workers may call them.
-struct text_service {
+// Pure functions: safe from any thread (FORGE_ANY_THREAD), so plugin workers
+// may call them.
+struct FORGE_ANY_THREAD text_service {
     [[nodiscard]] std::string upper(std::string_view s) const
     {
         std::string out(s);
@@ -110,22 +112,21 @@ struct text_service {
 // All of the plugin API, in one place.
 void register_app(forge::registrar& r, app_state& app)
 {
-    r.service<console_service>("console", app) //
-        .method<&console_service::print>("print");
-    r.service<scores_service>("scores", app)
-        .method<&scores_service::add>("add", {"player", "points"})
-        .method<&scores_service::get>("get", {"player"})
-        .method<&scores_service::leader>("leader");
-    r.service<text_service>("text") //
-        .method<&text_service::upper>("upper", {"s"}, forge::any_thread);
+    forge::bind<console_service>(r, "console", app);
+    forge::bind<scores_service>(r, "scores", app);
+    forge::bind<text_service>(r, "text");
 }
 
-int write_bindings(const std::filesystem::path& out)
+int write_bindings(const std::filesystem::path& out, bool lua)
 {
     app_state app;
     forge::Registry registry;
     registry.add_library("app", [&](forge::registrar& r) { register_app(r, app); });
-    forge::write_rust_bindings(registry, out);
+    if (lua) {
+        forge::write_lua_definitions(registry, out);
+    } else {
+        forge::write_rust_bindings(registry, out);
+    }
     return 0;
 }
 
@@ -134,8 +135,9 @@ int write_bindings(const std::filesystem::path& out)
 int main(int argc, char** argv)
 {
     const std::span<char*> args(argv + 1, static_cast<size_t>(argc - 1));
-    if (args.size() == 2 && std::string_view(args[0]) == "--bindings") {
-        return write_bindings(args[1]);
+    const std::string_view command = !args.empty() ? std::string_view(args[0]) : "";
+    if (args.size() == 2 && (command == "--rust-bindings" || command == "--lua-definitions")) {
+        return write_bindings(args[1], command == "--lua-definitions");
     }
     const std::filesystem::path plugin_dir = !args.empty() ? args[0] : FORGE_EXAMPLE_PLUGIN_DIR;
 
@@ -160,6 +162,14 @@ int main(int argc, char** argv)
         return 0;
     });
 
+    // ...whatever language they are written in (announcer.lua).
+    int announced = 0;
+    auto on_announce = runtime.events().subscribe("announcer.announced", [&](const forge::args& a) {
+        std::println("[host] announced {}", a.get<std::string_view>(0));
+        ++announced;
+        return 0;
+    });
+
     std::println("[host] loading plugins from {}", plugin_dir.string());
     runtime.load_plugins(plugin_dir);
     runtime.start();
@@ -174,13 +184,14 @@ int main(int argc, char** argv)
 
     // Workers' results come back as events: pump until they are in.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (welcomed < 3 && std::chrono::steady_clock::now() < deadline) {
+    const int expected_announcements = runtime.supports("lua") ? 3 : 0;
+    while ((welcomed < 3 || announced < expected_announcements) && std::chrono::steady_clock::now() < deadline) {
         runtime.pump();
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
     runtime.stop();
-    std::println("[host] leader: {}, {} console lines, {} welcomes", scores_service(app).leader(), app.console_lines,
-                 welcomed);
-    return welcomed == 3 ? 0 : 1;
+    std::println("[host] leader: {}, {} console lines, {} welcomes, {} announcements", scores_service(app).leader(),
+                 app.console_lines, welcomed, announced);
+    return welcomed == 3 && announced == expected_announcements ? 0 : 1;
 }

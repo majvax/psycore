@@ -1,4 +1,5 @@
-// Internal: a sandboxed plugin, and the guest ABI between the host and WASM.
+// Internal: a sandboxed WebAssembly plugin, and the guest ABI between the host
+// and WASM (the plugins of backend.cpp; the Rust SDK is sdk/rust/forge-sdk).
 //
 // Every library method is a typed import `<service>` / `<method>(<params>)-><result>`
 // (e.g. `logger` / `count()->i64`); wasmtime rejects a plugin whose imports
@@ -32,9 +33,7 @@
 // Methods not marked FORGE_METHOD_ANY_THREAD fail when a worker calls them.
 #pragma once
 
-#include <forge/config.hpp>
-#include <forge/events.hpp>
-#include <forge/registry.hpp>
+#include <forge/backend.hpp>
 
 #include <wasmtime.hh>
 
@@ -51,33 +50,29 @@
 
 namespace forge::detail {
 
-class Plugin;
+class wasm_plugin;
 
-// What plugins need from the runtime.
-class host {
+// What wasm plugins need from the runtime besides the common host.
+// What the stores of wasm plugins need from their backend (backend.cpp): the
+// engine, and the limits and budgets it gives them.
+class wasm_engine {
 public:
-    host() = default;
-    host(const host&) = delete;
-    host& operator=(const host&) = delete;
-    virtual ~host() = default;
+    wasm_engine() = default;
+    wasm_engine(const wasm_engine&) = delete;
+    wasm_engine& operator=(const wasm_engine&) = delete;
+    virtual ~wasm_engine() = default;
 
     virtual wasmtime::Engine& engine() = 0;
-    virtual const Registry& registry() const = 0;
-    virtual Events& events() = 0;
-    virtual const Config& config() const = 0;
-    virtual const log_sink& log() const = 0;
     // Gives a store its budget for one call from the host (fuel, deadline).
     virtual void arm(wasmtime::Store::Context cx) const = 0;
     // Limits of a new store (memory, tables...).
     virtual void limit(wasmtime::Store& store) const = 0;
-    // A task for `plugin`'s workers; its id. Throws if there are no workers.
-    virtual int64_t spawn(Plugin& plugin, std::string job, std::string input) = 0;
 };
 
 // One instance of a plugin's module: its main one, or one of its workers'.
 // Kept in its store's data, so the imports find it from their Caller.
 struct Guest {
-    Plugin* plugin = nullptr;
+    wasm_plugin* plugin = nullptr;
     bool worker = false;
     std::optional<wasmtime::Memory> memory;
     std::optional<wasmtime::TypedFunc<std::tuple<int32_t>, int32_t>> alloc; // forge_alloc
@@ -91,35 +86,31 @@ struct Guest {
     std::string result; // forge.result (a worker's)
 };
 
-class Plugin final : public subscriber {
+class wasm_plugin final : public plugin {
 public:
-    Plugin(host& h, std::string name, const wasmtime::Module& module);
-    ~Plugin() override;
-    Plugin(const Plugin&) = delete;
-    Plugin& operator=(const Plugin&) = delete;
+    wasm_plugin(plugin_host& h, wasm_engine& engine, std::string name, const wasmtime::Module& module);
+    ~wasm_plugin() override;
+    wasm_plugin(const wasm_plugin&) = delete;
+    wasm_plugin& operator=(const wasm_plugin&) = delete;
 
-    [[nodiscard]] const std::string& name() const { return name_; }
-
-    // Calls `forge_<hook>` and returns its result, or nothing if the plugin
-    // doesn't export it. Throws plugin_error on trap.
-    std::optional<int32_t> call(std::string_view hook);
+    [[nodiscard]] std::string_view type() const override { return "wasm"; }
+    std::optional<int32_t> call(std::string_view hook) override;
+    [[nodiscard]] const std::string& last_error() const override { return guest_.error; }
 
     // Calls forge_on_event; 0 if the plugin has none, or it failed (logged).
     int32_t deliver(int32_t event, std::span<const forge_value> args) override;
     [[nodiscard]] bool busy() const override { return depth_ > 0; }
 
-    [[nodiscard]] const std::string& last_error() const { return guest_.error; }
-
-    struct worker_instance;
-    // A new instance for a worker thread. Thread-safe.
-    std::unique_ptr<worker_instance> make_worker();
-    [[nodiscard]] bool has_worker() const { return has_worker_; }
+    [[nodiscard]] bool has_worker() const override { return has_worker_; }
+    std::unique_ptr<plugin_worker> make_worker() override;
 
 private:
+    class worker_instance;
+
     void define_imports(wasmtime::Linker& linker, bool worker);
 
-    host& host_;
-    std::string name_;
+    plugin_host& host_;
+    wasm_engine& engine_;
     wasmtime::Module module_;
     wasmtime::Store store_;
     Guest guest_;
@@ -134,15 +125,6 @@ private:
     int depth_ = 0;
     std::optional<wasmtime::Linker> worker_linker_; // instantiated on worker threads, one at a time
     std::mutex worker_linker_mutex_;
-};
-
-struct Plugin::worker_instance {
-    wasmtime::Store store;
-    Guest guest;
-    std::optional<wasmtime::Instance> instance;
-    std::optional<wasmtime::TypedFunc<std::tuple<int32_t, int32_t, int32_t, int32_t>, int32_t>> run;
-
-    explicit worker_instance(wasmtime::Engine& engine) : store(engine) { }
 };
 
 } // namespace forge::detail

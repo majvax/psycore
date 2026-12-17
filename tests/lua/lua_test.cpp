@@ -1,0 +1,490 @@
+// Lua plugins end to end: services, hooks, the sandbox and its limits, events
+// and workers. The same runtime as the wasm plugins in wasm/wasm_test.cpp.
+
+#include <forge/runtime.hpp>
+#include <forge/version.hpp>
+
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if FORGE_WITH_LUA
+
+namespace {
+
+struct lua_state {
+    std::vector<int64_t> records;
+    std::string taken;
+    std::vector<std::string> log;
+    forge::Runtime* runtime = nullptr;
+};
+
+struct lua_probe {
+    lua_state* s;
+    explicit lua_probe(lua_state* state) : s(state) { }
+
+    int64_t add(int64_t a, int64_t b) const { return a + b; }
+    int32_t twice(int32_t x) const { return 2 * x; }
+    double half(double x) const { return x / 2; }
+    bool even(int64_t x) const { return x % 2 == 0; }
+    std::string echo(std::string_view text) const { return std::string(text) + "!"; }
+    void record(int64_t v) { s->records.push_back(v); }
+    void take(std::string_view text) { s->taken = text; }
+    int32_t count(const forge::args& a) const { return static_cast<int32_t>(a.size()); }
+    std::string kinds(const forge::args& a) const
+    {
+        std::string out;
+        for (const forge::value& v : a) {
+            out += std::to_string(v.index());
+        }
+        return out;
+    }
+    int64_t fail() const { throw std::runtime_error("boom"); }
+    int32_t reenter() const { return s->runtime->call("re", "ping").value_or(-1); }
+};
+
+void register_lua_probe(forge::registrar& r, lua_state& state)
+{
+    r.service<lua_probe>("probe", &state)
+        .method<&lua_probe::add>("add", {"a", "b"})
+        .method<&lua_probe::twice>("twice", {"x"}, forge::any_thread)
+        .method<&lua_probe::half>("half", {"x"})
+        .method<&lua_probe::even>("even", {"x"})
+        .method<&lua_probe::echo>("echo", {"text"})
+        .method<&lua_probe::record>("record", {"v"})
+        .method<&lua_probe::take>("take", {"text"})
+        .method<&lua_probe::count>("count")
+        .method<&lua_probe::kinds>("kinds")
+        .method<&lua_probe::fail>("fail")
+        .method<&lua_probe::reenter>("reenter");
+}
+
+struct lua_fixture {
+    std::shared_ptr<std::mutex> log_mutex = std::make_shared<std::mutex>();
+    lua_state state;
+    forge::Runtime runtime;
+
+    explicit lua_fixture(forge::Config config = quiet()) : runtime(with_log(std::move(config)))
+    {
+        state.runtime = &runtime;
+        runtime.registry().add_library("probe", [this](forge::registrar& r) { register_lua_probe(r, state); });
+    }
+
+    static forge::Config quiet()
+    {
+        forge::Config c;
+        c.limits.call_timeout = std::chrono::seconds(5);
+        return c;
+    }
+
+    forge::Config with_log(forge::Config c)
+    {
+        c.log = [this](forge::log_level, std::string_view message) {
+            const std::scoped_lock lock(*log_mutex);
+            state.log.emplace_back(message);
+        };
+        return c;
+    }
+
+    bool logged(std::string_view text)
+    {
+        const std::scoped_lock lock(*log_mutex);
+        return std::ranges::any_of(state.log, [&](const std::string& l) { return l.contains(text); });
+    }
+
+    // The message of the plugin_error a hook throws.
+    std::string failure(std::string_view plugin, std::string_view hook)
+    {
+        try {
+            runtime.call(plugin, hook);
+        } catch (const forge::plugin_error& e) {
+            return e.what();
+        }
+        return "(no error)";
+    }
+};
+
+} // namespace
+
+TEST_CASE("lua: plugins call services with scalars, strings and variadic arguments")
+{
+    lua_fixture f;
+    f.runtime.load_plugin("lua", "p", R"lua(
+        local probe = require "probe"
+        local plugin = {}
+        function plugin.on_load()
+            probe.record(probe.add(40, 2))
+            probe.record(probe.twice(21))
+            probe.record(probe.count(1, "two", true, 4.5))
+            probe:record(7)                                   -- colon calls work too
+            forge.services.probe.record(probe.even(4) and 1 or 0)
+            probe.take(probe.echo("hello") .. probe.kinds(1, 2.5, false, "s") .. probe.half(3))
+        end
+        return plugin
+    )lua");
+    CHECK(f.runtime.plugin_type("p") == "lua");
+    f.runtime.start();
+    CHECK(f.state.records == std::vector<int64_t>{42, 42, 4, 7, 1});
+    CHECK(f.state.taken
+          == "hello!1234"
+             "1.5"); // kinds: i64=1, f64=2, bool=3, str=4
+}
+
+TEST_CASE("lua: wrong calls and service exceptions are Lua errors the plugin can catch")
+{
+    lua_fixture f;
+    f.runtime.load_plugin("lua", "p", R"lua(
+        local function err(fn, ...)
+            local ok, e = pcall(fn, ...)
+            assert(not ok)
+            return e
+        end
+        local plugin = {}
+        function plugin.on_load()
+            probe.take(table.concat({
+                err(function() probe.fail() end),
+                err(probe.add, 1),
+                err(probe.add, 1, "2"),
+                err(probe.add, 1, 2.5),
+                err(probe.twice, 1 << 40),
+                err(probe.even, true),
+                err(probe.count, {}),
+            }, "|"))
+        end
+        return plugin
+    )lua");
+    f.runtime.start();
+    const std::string& t = f.state.taken;
+    CAPTURE(t);
+    CHECK(t.contains("p.lua:10: boom")); // the service's exception, where the plugin called it
+    CHECK(t.contains("probe.add takes 2 arguments, got 1"));
+    CHECK(t.contains("bad argument #2 (b) to 'probe.add' (integer expected, got string)"));
+    CHECK(t.contains("number has no integer representation"));
+    CHECK(t.contains("integer out of the i32 range"));
+    CHECK(t.contains("bad argument #1 (x) to 'probe.even' (integer expected, got boolean)"));
+    CHECK(t.contains("number, boolean or string expected, got table"));
+}
+
+TEST_CASE("lua: hooks return success, failure with a message, or an integer")
+{
+    lua_fixture f;
+    f.runtime.load_plugin("lua", "p", R"lua(
+        return {
+            nothing = function() end,
+            yes = function() return true end,
+            no = function() return false, "not today" end,
+            seven = function() return 7 end,
+            raises = function() error("broken") end,
+            odd = function() return {} end,
+            notafunction = 3,
+        }
+    )lua");
+    CHECK(f.runtime.call("p", "nothing") == 0);
+    CHECK(f.runtime.call("p", "yes") == 0);
+    CHECK(f.runtime.call("p", "no") == 1);
+    CHECK(f.runtime.call("p", "seven") == 7);
+    CHECK_FALSE(f.runtime.call("p", "missing").has_value());
+    CHECK(f.failure("p", "raises").contains("p.lua:7: broken"));
+    CHECK(f.failure("p", "odd").contains("returned a table"));
+    CHECK(f.failure("p", "notafunction").contains("is a number, not a function"));
+    CHECK_THROWS_AS(f.runtime.call("p", "not a hook"), forge::plugin_error);
+
+    // broadcast logs the failure with its message.
+    CHECK(f.runtime.broadcast("no") == 1);
+    CHECK(f.logged("Plugin p: no failed: not today"));
+}
+
+TEST_CASE("lua: the sandbox has no files, processes, native code, bytecode or debug hooks")
+{
+    lua_fixture f;
+    f.runtime.load_plugin("lua", "p", R"lua(
+        local missing = {}
+        for _, name in ipairs({"io", "os", "debug", "package", "dofile", "loadfile"}) do
+            if _G[name] ~= nil then missing[#missing + 1] = name end
+        end
+        assert(string.dump == nil, "string.dump")
+        assert(not pcall(require, "io"), "require io")
+        assert(not pcall(require, "nope"), "require nope")
+        assert(require("string") == string)
+        assert(require("forge") == forge)
+        -- load compiles text, never bytecode
+        assert(load("return 1 + 1")() == 2)
+        local f, e = load("\27Lua...", "x", "b")
+        assert(f == nil and e:find("attempt to load a binary chunk"), e)
+        -- deterministic random numbers
+        local a = math.random(1, 1000000)
+        math.randomseed(0)
+        assert(math.random(1, 1000000) == a)
+        assert(forge.name == "p" and forge.worker == false)
+        return { ok = function() return #missing == 0, table.concat(missing, ",") end }
+    )lua");
+    CHECK(f.runtime.call("p", "ok") == 0);
+
+    // Precompiled chunks are refused outright.
+    CHECK_THROWS_AS(f.runtime.load_plugin("lua", "bytecode", "\x1bLua\x54\x00"), forge::plugin_error);
+}
+
+TEST_CASE("lua: load errors are reported, and nothing is left behind")
+{
+    lua_fixture f;
+    try {
+        f.runtime.load_plugin("lua", "syntax", "local x = = 1");
+        FAIL("loaded");
+    } catch (const forge::plugin_error& e) {
+        CHECK(std::string(e.what()).contains("syntax.lua:1:"));
+    }
+    CHECK_THROWS_AS(f.runtime.load_plugin("lua", "number", "return 42"), forge::plugin_error);
+    // It subscribed, then failed: no event reaches it any more.
+    CHECK_THROWS_AS(f.runtime.load_plugin("lua", "half", "forge.subscribe('t.x') error('no')"), forge::plugin_error);
+    CHECK_FALSE(f.runtime.events().wanted("t.x"));
+    CHECK(f.runtime.plugins().empty());
+
+    // A BOM and a #! line are fine.
+    f.runtime.load_plugin("lua", "script", "\xEF\xBB\xBF#!/usr/bin/env lua\nreturn { ping = function() return 5 end }");
+    CHECK(f.runtime.call("script", "ping") == 5);
+}
+
+TEST_CASE("lua: time and fuel budgets cannot be caught by the plugin")
+{
+    forge::Config config = lua_fixture::quiet();
+    config.limits.call_timeout = std::chrono::milliseconds(50);
+    lua_fixture f(config);
+    f.runtime.load_plugin("lua", "p", R"lua(
+        return {
+            spin = function() while true do end end,
+            stubborn = function()
+                while true do pcall(function() while true do end end) end
+            end,
+            coroutines = function()
+                while true do
+                    coroutine.resume(coroutine.create(function() while true do end end))
+                end
+            end,
+            ping = function() return 5 end,
+        }
+    )lua");
+    for (const char* hook : {"spin", "stubborn", "coroutines"}) {
+        CAPTURE(hook);
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(f.failure("p", hook).contains("time limit exceeded"));
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
+        CHECK(f.runtime.call("p", "ping") == 5); // a fresh budget
+    }
+    // The top level is bounded too.
+    CHECK_THROWS_AS(f.runtime.load_plugin("lua", "stuck", "while true do end"), forge::plugin_error);
+
+    forge::Config fueled = lua_fixture::quiet();
+    fueled.limits.call_timeout.reset();
+    fueled.limits.fuel_per_call = 100'000;
+    lua_fixture g(fueled);
+    g.runtime.load_plugin("lua", "p", R"lua(
+        return {
+            spin = function() while true do end end,
+            short = function() local n = 0 for i = 1, 1000 do n = n + i end return 0 end,
+        }
+    )lua");
+    CHECK(g.failure("p", "spin").contains("out of fuel"));
+    CHECK(g.runtime.call("p", "short") == 0);
+}
+
+TEST_CASE("lua: pattern matching, which runs in C, is bounded too")
+{
+    forge::Config config = lua_fixture::quiet();
+    config.limits.call_timeout = std::chrono::milliseconds(50);
+    lua_fixture f(config);
+    // Exponential backtracking: hours of work in a single string.find call.
+    f.runtime.load_plugin("lua", "p", R"lua(
+        local subject = ("a"):rep(100000)
+        return {
+            find = function() string.find(subject, ".-.-.-.-b") end,
+            gsub = function() subject:gsub(".-.-.-b", "") end,
+            gmatch = function() for _ in subject:gmatch(".-.-.-b") do end end,
+            caught = function() while true do pcall(string.find, subject, ".-.-.-.-b") end end,
+            fine = function() return select(2, ("x y z"):gsub("%a", "%0%0")) end,
+        }
+    )lua");
+    for (const char* hook : {"find", "gsub", "gmatch", "caught"}) {
+        CAPTURE(hook);
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(f.failure("p", hook).contains("time limit exceeded"));
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
+    }
+    CHECK(f.runtime.call("p", "fine") == 3);
+
+    forge::Config fueled = lua_fixture::quiet();
+    fueled.limits.call_timeout.reset();
+    fueled.limits.fuel_per_call = 1'000'000;
+    lua_fixture g(fueled);
+    g.runtime.load_plugin("lua", "p", R"lua(
+        return { find = function() string.find(("a"):rep(100000), ".-.-.-.-b") end }
+    )lua");
+    CHECK(g.failure("p", "find").contains("out of fuel"));
+}
+
+TEST_CASE("lua: memory is limited per plugin")
+{
+    forge::Config config = lua_fixture::quiet();
+    config.limits.max_memory_bytes = 4u << 20;
+    lua_fixture f(config);
+    f.runtime.load_plugin("lua", "p", R"lua(
+        return {
+            big = function() local s = string.rep("x", 16 * 1024 * 1024) end,
+            caught = function() return pcall(string.rep, "x", 16 * 1024 * 1024) and 1 or 0 end,
+            grow = function() local t = {} while true do t[#t + 1] = {} end end,
+            small = function() local s = string.rep("x", 1024 * 1024) return #s == 1024 * 1024 end,
+        }
+    )lua");
+    CHECK(f.failure("p", "big").contains("out of memory"));
+    CHECK(f.runtime.call("p", "caught") == 0); // pcall sees "not enough memory"
+    CHECK(f.failure("p", "grow").contains("out of memory"));
+    CHECK(f.runtime.call("p", "small") == 0); // the garbage is collected, the plugin goes on
+}
+
+TEST_CASE("lua: events go both ways")
+{
+    lua_fixture f;
+    f.runtime.load_plugin("lua", "p", R"lua(
+        local plugin = {}
+        function plugin.on_load() forge.subscribe("t.ping") end
+        function plugin.on_event(name, n, text)
+            assert(name == "t.ping")
+            forge.emit("t.pong", n, text .. "?", 1.5, false)
+            return 40 + n
+        end
+        return plugin
+    )lua");
+    f.runtime.start();
+
+    std::string pong;
+    auto sub = f.runtime.events().subscribe("t.pong", [&](const forge::args& a) {
+        pong = std::format("{} {} {} {}", a[0], a[1], a[2], a[3]);
+        return 0;
+    });
+    CHECK(f.runtime.events().wanted("t.ping"));
+    CHECK(f.runtime.events().send("t.ping", int64_t{2}, "hi") == 42);
+    f.runtime.pump();
+    CHECK(pong == "2 hi? 1.5 false");
+}
+
+TEST_CASE("lua: print and forge.log go to the host's log")
+{
+    lua_fixture f;
+    f.runtime.load_plugin("lua", "p", R"lua(
+        print("hello", 1, true)
+        forge.log("warn", "careful")
+        assert(not pcall(forge.log, "loud", "x"))
+    )lua");
+    CHECK(f.logged("[p] hello\t1\ttrue"));
+    CHECK(f.logged("[p] careful"));
+}
+
+TEST_CASE("lua: workers run in their own state, with only any-thread services")
+{
+    forge::Config config = lua_fixture::quiet();
+    config.worker_threads = 1;
+    lua_fixture f(config);
+    f.runtime.load_plugin("lua", "w", R"lua(
+        local plugin = {}
+        function plugin.on_load()
+            forge.spawn("x") -- the input defaults to ""
+        end
+        function plugin.worker(job, input)
+            assert(forge.worker)
+            local refused = not pcall(probe.record, 1)          -- main thread only
+            return job .. ":" .. input .. ":" .. probe.twice(21) .. ":" .. tostring(refused)
+        end
+        function plugin.on_event(name, task, job, ok, output)
+            if name == "forge.worker" then probe.take(output) end
+        end
+        return plugin
+    )lua");
+    f.runtime.start();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (f.state.taken.empty() && std::chrono::steady_clock::now() < deadline) {
+        f.runtime.pump();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(f.state.taken == "x::42:true");
+    CHECK(f.state.records.empty());
+}
+
+TEST_CASE("lua: plugins only see the services they may use")
+{
+    forge::Config config = lua_fixture::quiet();
+    config.allow_service = [](std::string_view plugin, std::string_view) { return plugin != "denied"; };
+    lua_fixture f(config);
+    f.runtime.load_plugin("lua", "denied", R"lua(
+        assert(probe == nil and forge.services.probe == nil)
+        assert(not pcall(require, "probe"))
+    )lua");
+    f.runtime.load_plugin("lua", "allowed", "assert(probe ~= nil)");
+    CHECK(f.runtime.plugins() == std::vector<std::string>{"denied", "allowed"});
+}
+
+TEST_CASE("lua: a plugin is never re-entered")
+{
+    lua_fixture f;
+    f.runtime.load_plugin("lua", "re", R"lua(
+        return {
+            go = function() return pcall(probe.reenter) and 0 or 1 end,
+            ping = function() return 5 end,
+        }
+    )lua");
+    CHECK(f.runtime.call("re", "go") == 1);
+    CHECK(f.runtime.call("re", "ping") == 5);
+}
+
+TEST_CASE("lua: load_plugins loads .lua files next to .wasm ones")
+{
+    lua_fixture f;
+    const auto dir = std::filesystem::current_path() / "lua_test_plugins";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / "a.lua") << "return { ping = function() return 1 end }";
+    std::ofstream(dir / "b.lua") << "this is not lua";
+    std::ofstream(dir / "c.txt") << "ignored";
+    CHECK(f.runtime.load_plugins(dir) == 1);
+    CHECK(f.runtime.call("a", "ping") == 1);
+    CHECK(f.logged("cannot load plugin b"));
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("lua: finalizers, which no budget could stop, are refused")
+{
+    forge::Config config = lua_fixture::quiet();
+    config.limits.call_timeout = std::chrono::milliseconds(50);
+    lua_fixture f(config);
+    f.runtime.load_plugin("lua", "p", R"lua(
+        local ok, e = pcall(setmetatable, {}, { __gc = function() while true do end end })
+        assert(not ok and e:find("__gc metamethods are not available"), e)
+        -- Other metatables are fine, and a __gc added later finalizes nothing.
+        local mt = { __index = function(_, k) return k .. "!" end }
+        local t = setmetatable({}, mt)
+        assert(t.x == "x!")
+        mt.__gc = function() while true do end end
+        t = nil
+        collectgarbage()
+        -- to-be-closed variables run with the budget on
+        return { close = function() local x <close> = setmetatable({}, { __close = function() while true do end end }) end }
+    )lua");
+    CHECK(f.failure("p", "close").contains("time limit exceeded"));
+}
+
+#else
+
+TEST_CASE("lua: unavailable in this build")
+{
+    forge::Runtime runtime;
+    CHECK_FALSE(runtime.supports("lua"));
+    CHECK_THROWS_AS(runtime.load_plugin("lua", "p", "return {}"), forge::plugin_error);
+}
+
+#endif

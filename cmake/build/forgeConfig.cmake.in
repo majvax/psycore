@@ -1,16 +1,22 @@
 @PACKAGE_INIT@
 
-# forge @PROJECT_VERSION@: a sandboxed WebAssembly plugin system for C++.
+# forge @PROJECT_VERSION@: a sandboxed plugin system for C++ (WebAssembly and Lua plugins).
+# Needs a C++ compiler with C++26 static reflection (GCC 16), which forge::sdk turns on.
 #
 #   find_package(forge 0.1 REQUIRED)
 #   target_link_libraries(app PRIVATE forge::forge)     # the runtime
 #   target_link_libraries(svc PRIVATE forge::sdk)       # a service library
 #
-# Also defines forge_add_library(), forge_add_plugin(), forge_add_bindings()
-# (see Forge.cmake) and FORGE_RUST_SDK_DIR (the forge-sdk crate).
+# Also defines forge_add_library(), forge_add_rust_plugin(), forge_add_lua_plugin()...
+# (see Forge.cmake), FORGE_RUST_SDK_DIR (the forge-sdk crate) and FORGE_LUA_SDK_DIR
+# (LuaLS definitions of the Lua plugin API).
 
 set(FORGE_SHARED_LIBRARIES @FORGE_SHARED_LIBRARIES@)
+set(FORGE_BACKEND_WASM @FORGE_BACKEND_WASM@)
+set(FORGE_BACKEND_LUA @FORGE_BACKEND_LUA@)
+set(FORGE_LUA ${FORGE_BACKEND_LUA}) # deprecated name
 set(FORGE_RUST_SDK_DIR "@PACKAGE_CMAKE_INSTALL_DATADIR@/forge/rust/forge-sdk")
+set(FORGE_LUA_SDK_DIR "@PACKAGE_CMAKE_INSTALL_DATADIR@/forge/lua")
 
 if(NOT TARGET forge::wasmtime AND NOT "@FORGE_WASMTIME_INSTALLED_LIBRARY@" STREQUAL "")
     add_library(forge::wasmtime STATIC IMPORTED)

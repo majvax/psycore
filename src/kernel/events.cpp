@@ -1,13 +1,15 @@
 #include <forge/events.hpp>
 
-#include "log_util.hpp"
+#include "kernel/log_util.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <deque>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -53,7 +55,9 @@ struct Events::impl {
         int32_t event;
         detail::subscriber* target; // null: the subscribers
         std::vector<forge_value> values;
-        std::deque<std::string> strings; // the values' strings point here (stable addresses)
+        // The values' strings point here. One buffer that moving a queued never
+        // moves, and no copy: when the queue grows, its values stay valid.
+        std::unique_ptr<char[]> strings;
     };
 
     // Most events waiting for a pump: beyond, posts are dropped (and logged),
@@ -213,13 +217,25 @@ void Events::post_to(detail::subscriber* target, int32_t event, std::span<const 
     if (event < 0 || event >= max_events) {
         return;
     }
-    impl::queued q{event, target, {args.begin(), args.end()}, {}};
-    for (forge_value& v : q.values) {
+    impl::queued q{event, target, {args.begin(), args.end()}, nullptr};
+    size_t bytes = 0;
+    for (const forge_value& v : q.values) {
         if (v.type == FORGE_TYPE_STR) {
-            const std::string& s = q.strings.emplace_back(v.as.str.data, v.as.str.len);
-            v.as.str = {s.data(), s.size()};
+            bytes += v.as.str.len;
         }
     }
+    if (bytes > 0) {
+        q.strings = std::make_unique_for_overwrite<char[]>(bytes);
+        char* next = q.strings.get();
+        for (forge_value& v : q.values) {
+            if (v.type == FORGE_TYPE_STR && v.as.str.len > 0) {
+                std::memcpy(next, v.as.str.data, v.as.str.len);
+                v.as.str.data = next;
+                next += v.as.str.len;
+            }
+        }
+    }
+    static_assert(std::is_nothrow_move_constructible_v<impl::queued>, "the queue must move its events, never copy");
     {
         const std::scoped_lock lock(impl_->queue_mutex);
         if (impl_->queue.size() >= impl::max_queued) {

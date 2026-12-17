@@ -71,7 +71,7 @@ else()
     target_link_libraries(forge_wasmtime INTERFACE wasmtime)
 endif()
 
-# The static library file, for install (see ForgeInstall.cmake).
+# The static library file, for install (see cmake/build/install.cmake).
 get_target_property(forge_wasmtime_links forge_wasmtime INTERFACE_LINK_LIBRARIES)
 if(TARGET wasmtime)
     get_target_property(forge_wasmtime_links wasmtime INTERFACE_LINK_LIBRARIES)

@@ -1,8 +1,8 @@
-#include "plugin.hpp"
+#include "backends/wasm/plugin.hpp"
 
 #include <forge/runtime.hpp>
 
-#include "log_util.hpp"
+#include "kernel/log_util.hpp"
 
 #include <bit>
 #include <climits>
@@ -248,12 +248,6 @@ Result<std::monostate, Trap> dispatch(Caller caller, const Limits& limits, const
 try {
     Guest& guest = guest_of(caller.context());
     GuestMemory mem(caller.context(), guest);
-    if (guest.worker && !method.any_thread()) {
-        return_error(
-            mem, out,
-            std::format("{}.{} can only be called from the main thread, not from a worker", service.name, method.name));
-        return std::monostate();
-    }
     const Signature& sig = method.signature;
 
     std::vector<forge_value> args;
@@ -280,45 +274,25 @@ try {
         args.push_back(v);
     }
 
-    struct State {
-        std::string str, error;
-        bool failed = false;
-    } state;
-
-    forge_call call{
-        guest.plugin->name().c_str(),
-        args.data(),
-        args.size(),
-        {},
-        &state,
-        [](void* ctx, const char* data, size_t len) { static_cast<State*>(ctx)->str.assign(data, len); },
-        [](void* ctx, const char* msg, size_t len) {
-            auto& s = *static_cast<State*>(ctx);
-            s.failed = true;
-            s.error.assign(msg, len);
-        },
-    };
-    method.fn(service.instance.get(), &call);
-
-    if (state.failed) {
-        return_error(mem, out, state.error);
+    // The kernel checks and makes the call; this only moves values in and out.
+    const call_result r =
+        invoke(*guest.plugin, limits, service, method, args, guest.worker ? call_site::worker : call_site::main);
+    if (!r.ok()) {
+        return_error(mem, out, r.error());
         return std::monostate();
     }
 
     if (sig.result != FORGE_TYPE_VOID) {
         const auto result = static_cast<uint32_t>(in[i].i32());
-        if (sig.result != FORGE_TYPE_STR && call.result.type != sig.result) {
-            return_error(mem, out, std::format("{}.{} returned a value of the wrong type", service.name, method.name));
-            return std::monostate();
-        }
+        const forge_value v = r.value();
         switch (sig.result) {
-        case FORGE_TYPE_I32: mem.write(result, call.result.as.i32); break;
-        case FORGE_TYPE_I64: mem.write(result, call.result.as.i64); break;
-        case FORGE_TYPE_F64: mem.write(result, call.result.as.f64); break;
-        case FORGE_TYPE_BOOL: mem.write<int32_t>(result, call.result.as.b ? 1 : 0); break;
+        case FORGE_TYPE_I32: mem.write(result, v.as.i32); break;
+        case FORGE_TYPE_I64: mem.write(result, v.as.i64); break;
+        case FORGE_TYPE_F64: mem.write(result, v.as.f64); break;
+        case FORGE_TYPE_BOOL: mem.write<int32_t>(result, v.as.b ? 1 : 0); break;
         case FORGE_TYPE_STR: {
             mem.bytes(result, 8); // before allocating: a bad pointer must not leak a buffer
-            auto [ptr, len] = mem.give(state.str);
+            auto [ptr, len] = mem.give(std::string_view(v.as.str.data, v.as.str.len));
             mem.write(result, ptr);
             mem.write(result + 4, len);
             break;
@@ -366,33 +340,11 @@ void bind_guest(Store::Context cx, Instance& instance, Guest& guest)
     }
 }
 
-// Calls into a guest count as running for busy(): events sent meanwhile skip it.
-struct running {
-    int& depth;
-    explicit running(int& d) : depth(d) { ++depth; }
-    ~running() { --depth; }
-    running(const running&) = delete;
-    running& operator=(const running&) = delete;
-};
-
-bool valid_hook(std::string_view hook)
-{
-    if (hook.empty() || hook.size() > 64) {
-        return false;
-    }
-    for (char c : hook) {
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
-            return false;
-        }
-    }
-    return true;
-}
-
 } // namespace
 
 // ---------------------------------------------------------------- imports
 
-void Plugin::define_imports(Linker& linker, bool worker)
+void wasm_plugin::define_imports(Linker& linker, bool worker)
 {
     const Limits& limits = host_.config().limits;
 
@@ -482,75 +434,128 @@ void Plugin::define_imports(Linker& linker, bool worker)
 
 // ---------------------------------------------------------------- plugin
 
-Plugin::Plugin(host& h, std::string name, const Module& module)
-    : host_(h)
-    , name_(std::move(name))
+wasm_plugin::wasm_plugin(plugin_host& h, wasm_engine& engine, std::string name, const Module& module)
+    : plugin(std::move(name))
+    , host_(h)
+    , engine_(engine)
     , module_(module)
-    , store_(h.engine())
+    , store_(engine.engine())
+    , allowed_(h.allowed_services(this->name()))
 {
     guest_.plugin = this;
     store_.context().set_data(&guest_);
-    host_.limit(store_);
+    engine_.limit(store_);
 
-    const Config& config = host_.config();
-    for (const Service& service : host_.registry().services()) {
-        if (!config.allow_service || config.allow_service(name_, service.name)) {
-            allowed_.push_back(&service);
+    try {
+        Linker linker(engine_.engine());
+        define_imports(linker, false);
+        // Fails here if an import is missing, denied or has the wrong signature.
+        engine_.arm(store_.context()); // its start function runs now
+        const running run(depth_);
+        instance_ = expect(linker.instantiate(store_, module_));
+        bind_guest(store_.context(), *instance_, guest_);
+        if (auto ext = instance_->get(store_, "forge_on_event")) {
+            if (auto* f = std::get_if<Func>(&*ext)) {
+                on_event_.emplace(expect(f->typed<std::tuple<int32_t, int32_t, int32_t, int32_t>, int32_t>(store_)));
+            }
         }
-    }
-
-    Linker linker(host_.engine());
-    define_imports(linker, false);
-    // Fails here if an import is missing, denied or has the wrong signature.
-    host_.arm(store_.context()); // its start function runs now
-    const running run(depth_);
-    instance_ = expect(linker.instantiate(store_, module_));
-    bind_guest(store_.context(), *instance_, guest_);
-    if (auto ext = instance_->get(store_, "forge_on_event")) {
-        if (auto* f = std::get_if<Func>(&*ext)) {
-            on_event_.emplace(expect(f->typed<std::tuple<int32_t, int32_t, int32_t, int32_t>, int32_t>(store_)));
+        if (auto ext = instance_->get(store_, "forge_worker")) {
+            has_worker_ = std::holds_alternative<Func>(*ext);
         }
-    }
-    if (auto ext = instance_->get(store_, "forge_worker")) {
-        has_worker_ = std::holds_alternative<Func>(*ext);
+    } catch (...) {
+        host_.events().forget(this); // its start function may have subscribed before it failed
+        throw;
     }
 }
 
-Plugin::~Plugin() = default;
+wasm_plugin::~wasm_plugin() = default;
 
-std::unique_ptr<Plugin::worker_instance> Plugin::make_worker()
+// ---------------------------------------------------------------- workers
+
+class wasm_plugin::worker_instance final : public plugin_worker {
+public:
+    worker_instance(wasm_engine& e, wasm_plugin& p) : engine_(e), store_(e.engine())
+    {
+        guest_.plugin = &p;
+        guest_.worker = true;
+        store_.context().set_data(&guest_);
+        engine_.limit(store_);
+    }
+
+    void instantiate(Linker& linker, const Module& module)
+    {
+        engine_.arm(store_.context());
+        instance_ = expect(linker.instantiate(store_, module));
+    }
+
+    void bind()
+    {
+        bind_guest(store_.context(), *instance_, guest_);
+        auto ext = instance_->get(store_, "forge_worker");
+        auto* f = ext ? std::get_if<Func>(&*ext) : nullptr;
+        if (f == nullptr) {
+            throw plugin_error("no forge_worker");
+        }
+        run_ = expect(f->typed<std::tuple<int32_t, int32_t, int32_t, int32_t>, int32_t>(store_));
+    }
+
+    outcome run(const std::string& job, const std::string& input) override
+    {
+        guest_.error.clear();
+        guest_.result.clear();
+        engine_.arm(store_.context());
+        if (!guest_.alloc || !guest_.memory) {
+            return {false, "plugin exports no memory or forge_alloc", false};
+        }
+        GuestMemory mem(store_.context(), guest_);
+        try {
+            // Two strings at once: never the scratch block.
+            const auto [job_ptr, job_len] = mem.give_allocated(job);
+            const auto [input_ptr, input_len] = mem.give_allocated(input);
+            auto r = run_->call(store_, {static_cast<int32_t>(job_ptr), static_cast<int32_t>(job_len),
+                                         static_cast<int32_t>(input_ptr), static_cast<int32_t>(input_len)});
+            if (!r) {
+                return {false, r.err().message(), false}; // trapped: a fresh instance next time
+            }
+            if (r.ok() != 0) {
+                return {false, guest_.error.empty() ? "unknown error" : guest_.error, true};
+            }
+            return {true, std::move(guest_.result), true};
+        } catch (Trap& trap) {
+            return {false, trap.message(), false};
+        }
+    }
+
+private:
+    wasm_engine& engine_;
+    Store store_;
+    Guest guest_;
+    std::optional<Instance> instance_;
+    std::optional<TypedFunc<std::tuple<int32_t, int32_t, int32_t, int32_t>, int32_t>> run_;
+};
+
+std::unique_ptr<plugin_worker> wasm_plugin::make_worker()
 {
-    auto w = std::make_unique<worker_instance>(host_.engine());
-    w->guest.plugin = this;
-    w->guest.worker = true;
-    w->store.context().set_data(&w->guest);
-    host_.limit(w->store);
+    auto w = std::make_unique<worker_instance>(engine_, *this);
     {
         const std::scoped_lock lock(worker_linker_mutex_);
         if (!worker_linker_) {
-            worker_linker_.emplace(host_.engine());
+            worker_linker_.emplace(engine_.engine());
             define_imports(*worker_linker_, true);
         }
-        host_.arm(w->store.context());
-        w->instance = expect(worker_linker_->instantiate(w->store, module_));
+        w->instantiate(*worker_linker_, module_);
     }
-    bind_guest(w->store.context(), *w->instance, w->guest);
-    auto ext = w->instance->get(w->store, "forge_worker");
-    auto* f = ext ? std::get_if<Func>(&*ext) : nullptr;
-    if (f == nullptr) {
-        throw plugin_error("no forge_worker");
-    }
-    w->run = expect(f->typed<std::tuple<int32_t, int32_t, int32_t, int32_t>, int32_t>(w->store));
+    w->bind();
     return w;
 }
 
-std::optional<int32_t> Plugin::call(std::string_view hook)
+std::optional<int32_t> wasm_plugin::call(std::string_view hook)
 {
     if (!valid_hook(hook)) {
         throw plugin_error(std::format("invalid hook name '{}'", hook));
     }
     if (busy()) {
-        throw plugin_error(std::format("{}: re-entrant call to forge_{}", name_, hook));
+        throw plugin_error(std::format("{}: re-entrant call to forge_{}", name(), hook));
     }
     auto [it, fresh] = hooks_.try_emplace(std::string(hook));
     if (fresh) {
@@ -571,7 +576,7 @@ std::optional<int32_t> Plugin::call(std::string_view hook)
     }
 
     guest_.error.clear();
-    host_.arm(store_.context());
+    engine_.arm(store_.context());
     const running run(depth_);
     auto result = it->second->call(store_, {});
     if (!result) {
@@ -580,13 +585,13 @@ std::optional<int32_t> Plugin::call(std::string_view hook)
     return result.ok();
 }
 
-int32_t Plugin::deliver(int32_t event, std::span<const forge_value> args)
+int32_t wasm_plugin::deliver(int32_t event, std::span<const forge_value> args)
 {
     if (!on_event_ || busy()) {
         return 0;
     }
     guest_.error.clear();
-    host_.arm(store_.context());
+    engine_.arm(store_.context());
     const running run(depth_);
     try {
         GuestMemory mem(store_.context(), guest_);
@@ -597,15 +602,15 @@ int32_t Plugin::deliver(int32_t event, std::span<const forge_value> args)
             throw plugin_error(result.err().message());
         }
         if (result.ok() == INT32_MIN) {
-            log(host_.log(), log_level::error, "Plugin {}: event failed: {}", name_,
+            log(host_.log(), log_level::error, "Plugin {}: event failed: {}", name(),
                 guest_.error.empty() ? "unknown error" : guest_.error);
             return 0;
         }
         return result.ok();
     } catch (Trap& trap) {
-        log(host_.log(), log_level::error, "Plugin {}: event: {}", name_, trap.message());
+        log(host_.log(), log_level::error, "Plugin {}: event: {}", name(), trap.message());
     } catch (const std::exception& e) {
-        log(host_.log(), log_level::error, "Plugin {}: event: {}", name_, e.what());
+        log(host_.log(), log_level::error, "Plugin {}: event: {}", name(), e.what());
     }
     return 0;
 }

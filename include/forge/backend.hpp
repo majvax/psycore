@@ -1,0 +1,163 @@
+// Backends: how Forge runs plugins written in a given language. The runtime
+// comes with the backends this build enabled (FORGE_BACKEND_WASM,
+// FORGE_BACKEND_LUA); Runtime::add_backend adds your own.
+//
+// A backend loads plugins. A plugin is sandboxed code that calls the
+// registry's services, gets events, exposes hooks (on_load, on_unload,
+// anything the host calls) and may run jobs on workers. Backends never decide
+// whether a service call is allowed: they turn their language's values into
+// forge_values and back, and hand every call to forge::invoke, which applies
+// the rules (threads, types, limits) the same way for every language.
+#pragma once
+
+#include <forge/config.hpp>
+#include <forge/events.hpp>
+#include <forge/registry.hpp>
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace forge {
+
+// Bumped on any incompatible change to the classes below.
+inline constexpr uint32_t backend_api_version = 1;
+
+// A plugin could not be loaded, or one of its calls failed.
+class plugin_error : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class plugin;
+
+// What plugins get from the runtime.
+class plugin_host {
+public:
+    plugin_host() = default;
+    plugin_host(const plugin_host&) = delete;
+    plugin_host& operator=(const plugin_host&) = delete;
+    virtual ~plugin_host() = default;
+
+    [[nodiscard]] virtual const Registry& registry() const = 0;
+    virtual Events& events() = 0;
+    [[nodiscard]] virtual const Config& config() const = 0;
+    [[nodiscard]] virtual const log_sink& log() const = 0;
+    // A task for `p`'s workers; its id. Throws if there are no workers.
+    virtual int64_t spawn(plugin& p, std::string job, std::string input) = 0;
+    // The id of "forge.worker", the event a worker's end is posted as.
+    [[nodiscard]] virtual int32_t worker_event() const = 0;
+
+    // The services plugin `name` may call (Config::allow_service).
+    [[nodiscard]] std::vector<const Service*> allowed_services(std::string_view name) const;
+};
+
+// One worker's instance of a plugin, made and used on one worker thread.
+class plugin_worker {
+public:
+    plugin_worker() = default;
+    plugin_worker(const plugin_worker&) = delete;
+    plugin_worker& operator=(const plugin_worker&) = delete;
+    virtual ~plugin_worker() = default;
+
+    struct outcome {
+        bool ok = false;
+        std::string output; // the result, or why it failed
+        bool reusable = true; // false: it trapped, the next task needs a fresh instance
+    };
+    virtual outcome run(const std::string& job, const std::string& input) = 0;
+};
+
+class plugin : public detail::subscriber {
+public:
+    explicit plugin(std::string name) : name_(std::move(name)) { }
+
+    [[nodiscard]] const std::string& name() const { return name_; }
+    // Its backend's type: "wasm", "lua".
+    [[nodiscard]] virtual std::string_view type() const = 0;
+
+    // Calls hook `hook` and returns its result (0: success), or nothing if
+    // the plugin has no such hook. Throws plugin_error if it traps (or raises
+    // an error in its language).
+    virtual std::optional<int32_t> call(std::string_view hook) = 0;
+    // Why the last hook failed (a non-zero result).
+    [[nodiscard]] virtual const std::string& last_error() const = 0;
+
+    [[nodiscard]] virtual bool has_worker() const = 0;
+    // A new instance for the calling worker thread. Thread-safe.
+    virtual std::unique_ptr<plugin_worker> make_worker() = 0;
+
+private:
+    std::string name_;
+};
+
+// A language: loads the plugins written in it. The runtime owns its
+// backends, and destroys them after their plugins.
+class backend {
+public:
+    backend() = default;
+    backend(const backend&) = delete;
+    backend& operator=(const backend&) = delete;
+    virtual ~backend() = default;
+
+    // "wasm", "lua": plugin::type() of its plugins. [a-z0-9_]+, unique in a runtime.
+    [[nodiscard]] virtual std::string_view type() const = 0;
+    // The extension of its plugin files: ".wasm", ".lua".
+    [[nodiscard]] virtual std::string_view extension() const = 0;
+    // Plugin `name`, from its bytes (size already checked), for `host`.
+    // Throws (plugin_error or another exception) if it cannot be loaded.
+    virtual std::unique_ptr<plugin> load(plugin_host& host, std::string name, std::span<const uint8_t> bytes) = 0;
+};
+
+// ---------------------------------------------------------------- the call path
+
+// Where a call comes from.
+enum class call_site : uint8_t {
+    main, // the plugin's main instance, on the main thread
+    worker, // one of its workers: only any_thread methods may be called
+};
+
+// The outcome of a service call.
+class call_result {
+public:
+    [[nodiscard]] bool ok() const { return ok_; }
+    // Why it failed (when !ok()).
+    [[nodiscard]] const std::string& error() const { return error_; }
+    // The result (when ok()): of the method's result type, FORGE_TYPE_VOID for
+    // none. A string points into this call_result.
+    [[nodiscard]] forge_value value() const;
+
+private:
+    friend call_result invoke(const plugin&, const Limits&, const Service&, const Method&, std::span<const forge_value>,
+                              call_site);
+    bool ok_ = false;
+    forge_value value_{FORGE_TYPE_VOID, {}};
+    std::string str_, error_;
+};
+
+// Calls `method` of `service` for plugin `caller`: checks the call site,
+// the arguments against the method's signature and `limits`, calls it, and
+// checks its result. Never throws: every failure is in the result.
+[[nodiscard]] call_result invoke(const plugin& caller, const Limits& limits, const Service& service,
+                                 const Method& method, std::span<const forge_value> args, call_site site);
+
+// ---------------------------------------------------------------- helpers
+
+// Hooks are identifiers: [A-Za-z0-9_]{1,64}.
+[[nodiscard]] bool valid_hook(std::string_view hook);
+
+// Calls into a plugin count as running for busy(): events sent meanwhile skip it.
+struct running {
+    int& depth;
+    explicit running(int& d) : depth(d) { ++depth; }
+    ~running() { --depth; }
+    running(const running&) = delete;
+    running& operator=(const running&) = delete;
+};
+
+} // namespace forge

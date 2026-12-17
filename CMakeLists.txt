@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(forge
     VERSION 0.1.0
-    DESCRIPTION "A sandboxed WebAssembly plugin system for C++ applications"
+    DESCRIPTION "A sandboxed plugin system for C++ applications: WebAssembly and Lua plugins"
     HOMEPAGE_URL "https://github.com/majvax/psycore"
     LANGUAGES CXX
 )
@@ -12,10 +12,18 @@ project(forge
 # Everything is configurable from the cache (cmake -D..., CMakePresets.json, or
 # set() before add_subdirectory / FetchContent_MakeAvailable / CPMAddPackage).
 
-option(FORGE_BUILD_RUNTIME "Build the plugin runtime (forge::forge; needs wasmtime and cargo)" ON)
+option(FORGE_BUILD_RUNTIME "Build the plugin runtime (forge::forge)" ON)
 option(FORGE_SHARED_LIBRARIES "Let the runtime load services from shared libraries (.dll/.so/.dylib). \
 OFF: services can only be linked into the application, and no native code is ever loaded at run time" ON)
-option(FORGE_BUILD_BINDGEN "Build forge-bindgen (Rust bindings from shared libraries)" ${FORGE_SHARED_LIBRARIES})
+# Backends: the plugin languages the runtime comes with. Any can be off
+# (Runtime::add_backend adds your own); a runtime with none still builds.
+option(FORGE_BACKEND_WASM "WebAssembly plugins (.wasm), each in its own wasmtime sandbox (needs cargo, or FORGE_WASMTIME_ROOT)" ON)
+if(DEFINED FORGE_LUA AND NOT DEFINED CACHE{FORGE_BACKEND_LUA})
+    message(DEPRECATION "forge: FORGE_LUA is now FORGE_BACKEND_LUA")
+    set(FORGE_BACKEND_LUA ${FORGE_LUA} CACHE BOOL "")
+endif()
+option(FORGE_BACKEND_LUA "Lua plugins (.lua), each in its own sandboxed Lua 5.4 state" ON)
+option(FORGE_BUILD_BINDGEN "Build forge-bindgen (Rust bindings and Lua definitions from shared libraries)" ${FORGE_SHARED_LIBRARIES})
 option(FORGE_BUILD_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
 option(FORGE_BUILD_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
 option(FORGE_INSTALL "Generate install rules and a CMake package" ${PROJECT_IS_TOP_LEVEL})
@@ -23,28 +31,37 @@ option(FORGE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors (forge's own 
 option(FORGE_CLANG_TIDY "Run clang-tidy while compiling forge's own targets" OFF)
 option(FORGE_SANITIZERS "Build forge's own targets with AddressSanitizer and UBSan (GCC/Clang, not MinGW)" OFF)
 
-set(FORGE_LIBRARY_CXX "" CACHE STRING
-    "Reflection-capable C++ compiler for forge_add_library(... REFLECTION) when the project compiler has none")
-
 if(FORGE_BUILD_BINDGEN AND NOT FORGE_SHARED_LIBRARIES)
     message(FATAL_ERROR "FORGE_BUILD_BINDGEN needs FORGE_SHARED_LIBRARIES (it loads shared libraries)")
 endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(GNUInstallDirs)
-include(ForgeWarnings)
+include("${PROJECT_SOURCE_DIR}/cmake/build/warnings.cmake")
 
 if(PROJECT_IS_TOP_LEVEL)
     # build/<preset>/compile_commands.json for clangd (see .clangd).
     set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 endif()
 
+# Everything forge compiles needs C++26 static reflection: fail now, clearly,
+# rather than on the first service. (Headers only: nothing is compiled.)
+include(Forge)
+if(FORGE_BUILD_RUNTIME)
+    forge_check_reflection(FORGE_CXX_HAS_REFLECTION)
+    if(NOT FORGE_CXX_HAS_REFLECTION)
+        message(FATAL_ERROR "forge needs a C++ compiler with C++26 static reflection (GCC 16: -std=c++26 "
+                            "-freflection); ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} has none")
+    endif()
+endif()
+
 # ---------------------------------------------------------------- headers
 #
 # forge::abi  the C ABI (C99), for native libraries in any language.
-# forge::sdk  the C++ service SDK (C++20; C++26 reflection optional).
+# forge::sdk  the C++ service SDK. C++26 with static reflection, which it passes
+#             on to whatever links it (GCC 16: -std=c++26 -freflection).
 
-configure_file(cmake/version.hpp.in "${PROJECT_BINARY_DIR}/include/forge/version.hpp" @ONLY)
+configure_file(cmake/build/version.hpp.in "${PROJECT_BINARY_DIR}/include/forge/version.hpp" @ONLY)
 
 add_library(forge_abi INTERFACE)
 add_library(forge::abi ALIAS forge_abi)
@@ -58,37 +75,55 @@ set_target_properties(forge_abi PROPERTIES EXPORT_NAME abi)
 add_library(forge_sdk INTERFACE)
 add_library(forge::sdk ALIAS forge_sdk)
 target_link_libraries(forge_sdk INTERFACE forge::abi)
-target_compile_features(forge_sdk INTERFACE cxx_std_20)
+target_compile_features(forge_sdk INTERFACE cxx_std_26)
+target_compile_options(forge_sdk INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:-freflection>")
 set_target_properties(forge_sdk PROPERTIES EXPORT_NAME sdk)
 
 # ---------------------------------------------------------------- runtime
 
 if(FORGE_BUILD_RUNTIME)
-    include(ForgeDependencies)
-
     add_library(forge STATIC
-        src/bindgen.cpp
-        src/events.cpp
-        src/log.cpp
-        src/plugin.cpp
-        src/registry.cpp
-        src/runtime.cpp
+        # The kernel: the runtime, whatever the plugins' language.
+        src/kernel/events.cpp
+        src/kernel/log.cpp
+        src/kernel/plugin.cpp
+        src/kernel/registry.cpp
+        src/kernel/runtime.cpp
+        # Bindings for plugin authors.
+        src/bindgen/lua.cpp
+        src/bindgen/rust.cpp
+        src/bindgen/write.cpp
     )
     add_library(forge::forge ALIAS forge)
+    if(FORGE_BACKEND_WASM)
+        include("${PROJECT_SOURCE_DIR}/cmake/build/wasmtime.cmake")
+        target_sources(forge PRIVATE src/backends/wasm/backend.cpp src/backends/wasm/plugin.cpp)
+        target_link_libraries(forge PRIVATE "$<BUILD_INTERFACE:forge_wasmtime>" "$<INSTALL_INTERFACE:forge::wasmtime>")
+    endif()
+    if(FORGE_BACKEND_LUA)
+        include("${PROJECT_SOURCE_DIR}/cmake/build/lua.cmake")
+        target_sources(forge PRIVATE src/backends/lua/plugin.cpp src/backends/lua/vm/vm.cpp)
+        # Lua's headers are the runtime's business only, never part of its interface;
+        # SYSTEM: its macros are not held to forge's warnings where they expand.
+        target_include_directories(forge SYSTEM PRIVATE "$<BUILD_INTERFACE:${FORGE_LUA_INCLUDE_DIR}>")
+        # Lua's own sources are not held to forge's warnings or linters.
+        if(MSVC)
+            set_property(SOURCE src/backends/lua/vm/vm.cpp TARGET_DIRECTORY forge APPEND PROPERTY COMPILE_OPTIONS /w)
+        else()
+            set_property(SOURCE src/backends/lua/vm/vm.cpp TARGET_DIRECTORY forge APPEND PROPERTY COMPILE_OPTIONS -w)
+        endif()
+        set_property(SOURCE src/backends/lua/vm/vm.cpp TARGET_DIRECTORY forge PROPERTY SKIP_LINTING ON)
+    endif()
     if(FORGE_SHARED_LIBRARIES)
         if(WIN32)
-            target_sources(forge PRIVATE src/platform/shared_library_windows.cpp)
+            target_sources(forge PRIVATE src/kernel/platform/shared_library_windows.cpp)
         else()
-            target_sources(forge PRIVATE src/platform/shared_library_posix.cpp)
+            target_sources(forge PRIVATE src/kernel/platform/shared_library_posix.cpp)
             target_link_libraries(forge PRIVATE ${CMAKE_DL_LIBS})
         endif()
     endif()
-    target_link_libraries(forge
-        PUBLIC forge::sdk
-        PRIVATE "$<BUILD_INTERFACE:forge_wasmtime>" "$<INSTALL_INTERFACE:forge::wasmtime>"
-    )
+    target_link_libraries(forge PUBLIC forge::sdk)
     target_include_directories(forge PRIVATE src)
-    target_compile_features(forge PUBLIC cxx_std_20)
     set_target_properties(forge PROPERTIES
         EXPORT_NAME forge
         POSITION_INDEPENDENT_CODE ON
@@ -102,7 +137,6 @@ if(FORGE_BUILD_RUNTIME AND FORGE_BUILD_BINDGEN)
     add_executable(forge-bindgen tools/forge-bindgen/main.cpp)
     add_executable(forge::bindgen ALIAS forge-bindgen)
     target_link_libraries(forge-bindgen PRIVATE forge::forge)
-    target_compile_features(forge-bindgen PRIVATE cxx_std_23) # <print>
     set_target_properties(forge-bindgen PROPERTIES EXPORT_NAME bindgen)
     if(MINGW)
         # Self-contained: no libstdc++/libgcc/libwinpthread DLLs to ship or find.
@@ -111,8 +145,6 @@ if(FORGE_BUILD_RUNTIME AND FORGE_BUILD_BINDGEN)
     forge_target_defaults(forge-bindgen)
 endif()
 
-# forge_add_library(), forge_add_plugin(), forge_add_bindings().
-include(Forge)
 
 # ---------------------------------------------------------------- formatting
 #
@@ -157,5 +189,5 @@ endif()
 # ---------------------------------------------------------------- install
 
 if(FORGE_INSTALL)
-    include(ForgeInstall)
+    include("${PROJECT_SOURCE_DIR}/cmake/build/install.cmake")
 endif()

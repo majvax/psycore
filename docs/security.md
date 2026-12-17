@@ -7,14 +7,14 @@
 | The host application | yes | it embeds Forge |
 | Services registered in-process (`Registry::add_library`) | yes | your code |
 | Shared libraries (`Registry::load_library`) | **yes** | native code runs with the host's privileges; Forge cannot contain it |
-| Plugins (`.wasm`) | **no** | everything below is about containing them |
+| Plugins (`.wasm`, `.lua`) | **no** | everything below is about containing them |
 | Plugin bytes and compiled-code cache | see below | |
 
 ## What contains a plugin
 
 **Memory isolation.** Each plugin instance has its own wasmtime store and linear
 memory. Pointers coming from a plugin are offsets into that memory. Every host
-access goes through a bounds-checked copy (`GuestMemory` in `src/plugin.cpp`),
+access goes through a bounds-checked copy (`GuestMemory` in `src/backends/wasm/plugin.cpp`),
 and an out-of-bounds pointer traps the call. Memory returned by the plugin's own
 `forge_alloc` is checked the same way. Workers are separate instances with separate memory.
 
@@ -61,6 +61,38 @@ receives.
 **Re-entrancy.** A plugin is never entered while it is already running. Events
 sent meanwhile skip it, and `Runtime::call` on it throws.
 
+## Lua plugins
+
+Lua plugins (`FORGE_BACKEND_LUA`, see [lua.md](lua.md)) get the same capabilities
+(the allowed services and the `forge` functions) and the same failure handling
+and re-entrancy rules. They are contained differently:
+
+| | Enforced by |
+| --- | --- |
+| memory (`max_memory_bytes`) | the Lua state's allocator, which refuses allocations over the limit |
+| time (`call_timeout`) and fuel (`fuel_per_call`) | a count hook every 1000 VM instructions; the pattern matcher (`string.find`, `match`, `gmatch`, `gsub`), which runs in C, charges the same budget at each step. Once spent, every instruction raises, so `pcall` cannot swallow it |
+| strings and variadic arguments | checked before copying, as for wasm |
+
+- **Only the safe standard libraries.** `io`, `os`, `package` and `debug` are not
+  compiled in. `dofile`, `loadfile` and `string.dump` are removed, and `load`
+  refuses bytecode (malformed bytecode can corrupt the Lua VM). `require` only
+  finds services and `forge`.
+- **No finalizers.** Lua runs `__gc` metamethods with hooks disabled, where no
+  budget could stop an endless loop, so `setmetatable` refuses tables that
+  have one.
+- **No randomness from the host.** `math.random` is seeded with 0.
+- **Separate states.** Each plugin, and each worker, has its own `lua_State`;
+  values never cross between them except as copies of service arguments,
+  results and events.
+- **Lua is compiled as C++ into the runtime**, in `namespace forge::lua`: Lua
+  errors are C++ exceptions, and nothing clashes with a Lua the host links.
+
+Limitation: a single call to a built-in function runs to completion before the
+budget is checked again. Apart from pattern matching, these functions do work
+bounded by the size of their input (`table.sort`, `table.concat`,
+`string.rep`...), and the input is bounded by the memory limit. Lower
+`max_memory_bytes` if that matters to you.
+
 ## Things to get right as an integrator
 
 - **Shared libraries.** Load them only from directories that untrusted users
@@ -73,7 +105,7 @@ sent meanwhile skip it, and `Runtime::call` on it throws.
   point it at a directory that only the host can write.
 - **Plugin provenance.** Forge contains plugins but doesn't authenticate
   them. If you download plugins, verify signatures or hashes yourself before
-  `load_plugin(name, bytes)`.
+  `load_plugin(type, name, bytes)`.
 - **Service design.** Thread-safety matters only for methods marked
   `any_thread` (workers may call them concurrently). Everything else runs on the
   main thread. Don't hand plugins capabilities you wouldn't hand a stranger.

@@ -53,6 +53,15 @@
             }
         },
         {
+            "name": "kernel-only",
+            "displayName": "No backends: the kernel alone (no wasmtime, no Lua)",
+            "inherits": "ci",
+            "cacheVariables": {
+                "FORGE_BACKEND_WASM": "OFF",
+                "FORGE_BACKEND_LUA": "OFF"
+            }
+        },
+        {
             "name": "tidy",
             "displayName": "clang-tidy while compiling",
             "inherits": "dev",
@@ -74,6 +83,7 @@
         { "name": "release", "configurePreset": "release" },
         { "name": "ci", "configurePreset": "ci" },
         { "name": "embedded-only", "configurePreset": "embedded-only" },
+        { "name": "kernel-only", "configurePreset": "kernel-only" },
         { "name": "tidy", "configurePreset": "tidy" },
         { "name": "asan", "configurePreset": "asan" }
     ],
@@ -87,6 +97,7 @@
         { "name": "dev", "inherits": "base", "configurePreset": "dev" },
         { "name": "ci", "inherits": "base", "configurePreset": "ci" },
         { "name": "embedded-only", "inherits": "base", "configurePreset": "embedded-only" },
+        { "name": "kernel-only", "inherits": "base", "configurePreset": "kernel-only" },
         { "name": "asan", "inherits": "base", "configurePreset": "asan" }
     ],
     "workflowPresets": [
@@ -96,6 +107,22 @@
                 { "type": "configure", "name": "ci" },
                 { "type": "build", "name": "ci" },
                 { "type": "test", "name": "ci" }
+            ]
+        },
+        {
+            "name": "embedded-only",
+            "steps": [
+                { "type": "configure", "name": "embedded-only" },
+                { "type": "build", "name": "embedded-only" },
+                { "type": "test", "name": "embedded-only" }
+            ]
+        },
+        {
+            "name": "kernel-only",
+            "steps": [
+                { "type": "configure", "name": "kernel-only" },
+                { "type": "build", "name": "kernel-only" },
+                { "type": "test", "name": "kernel-only" }
             ]
         }
     ]

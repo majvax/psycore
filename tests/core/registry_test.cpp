@@ -1,6 +1,5 @@
-// The registry and the bindings generator.
+// The registry: libraries of services, in-process or shared.
 
-#include <forge/bindgen.hpp>
 #include <forge/registry.hpp>
 #include <forge/version.hpp>
 
@@ -92,20 +91,4 @@ TEST_CASE("shared libraries follow the build option")
     CHECK(forge::Registry::supports_shared_libraries() == (FORGE_WITH_SHARED_LIBRARIES != 0));
     CHECK_THROWS_AS(registry.load_library("does-not-exist" + std::string(forge::Registry::shared_library_extension())),
                     forge::registry_error);
-}
-
-TEST_CASE("Rust bindings")
-{
-    forge::Registry registry;
-    registry.add_library("app", register_counter);
-    const std::string rs = forge::rust_bindings(registry);
-
-    CHECK(rs.find("pub mod counter {") != std::string::npos);
-    CHECK(rs.find("#[link(wasm_import_module = \"counter\")]") != std::string::npos);
-    CHECK(rs.find("#[link_name = \"bump(i64)->i64\"]") != std::string::npos);
-    CHECK(rs.find("pub fn bump(by: i64) -> Result<i64>") != std::string::npos);
-    CHECK(rs.find("pub fn name() -> Result<String>") != std::string::npos);
-    CHECK(rs.find("pub fn log(args: impl Args) -> Result<()>") != std::string::npos);
-    // Keywords: raw identifiers, or renamed when they cannot be raw.
-    CHECK(rs.find("pub fn r#type(self_: bool) -> Result<bool>") != std::string::npos);
 }

@@ -3,13 +3,24 @@ CPMAddPackage(NAME doctest GITHUB_REPOSITORY doctest/doctest VERSION 2.4.12 SYST
 
 add_executable(forge-tests
     main.cpp
-    service_test.cpp
-    registry_test.cpp
-    runtime_test.cpp
+    # The service SDK on its own: the builder, reflection (a fake host, no runtime).
+    sdk/service_test.cpp
+    sdk/reflection_test.cpp
+    # The kernel, whatever the plugins' language: registry, events, bindings,
+    # backends (a fake one, written in the test).
+    core/registry_test.cpp
+    core/events_test.cpp
+    core/bindgen_test.cpp
+    core/backend_test.cpp
+    # Plugins end to end: Lua (and WebAssembly below).
+    lua/lua_test.cpp
 )
-# wasmtime directly too: the tests write their plugins in the text format (wat2wasm).
-target_link_libraries(forge-tests PRIVATE forge::forge forge_wasmtime doctest::doctest)
-target_compile_features(forge-tests PRIVATE cxx_std_23)
+target_link_libraries(forge-tests PRIVATE forge::forge doctest::doctest)
+if(FORGE_BACKEND_WASM)
+    # wasmtime directly too: the wasm tests write their plugins in the text format (wat2wasm).
+    target_sources(forge-tests PRIVATE wasm/wasm_test.cpp)
+    target_link_libraries(forge-tests PRIVATE forge_wasmtime)
+endif()
 forge_target_defaults(forge-tests)
 
 add_test(NAME forge-tests COMMAND forge-tests --no-version)

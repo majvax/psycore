@@ -1,11 +1,12 @@
+// Rust bindings of a registry's services: modules for the forge-sdk crate.
 #include <forge/bindgen.hpp>
+
+#include "bindgen/write.hpp"
 
 #include <algorithm>
 #include <array>
 #include <format>
-#include <fstream>
 #include <iterator>
-#include <sstream>
 #include <stdexcept>
 #include <string_view>
 
@@ -154,21 +155,7 @@ std::string rust_bindings(const Registry& registry)
 
 void write_rust_bindings(const Registry& registry, const std::filesystem::path& path)
 {
-    const std::string code = rust_bindings(registry);
-    if (std::ifstream existing(path, std::ios::binary); existing) {
-        std::ostringstream current;
-        current << existing.rdbuf();
-        if (current.str() == code) {
-            return; // unchanged: keep its timestamp
-        }
-    }
-    if (path.has_parent_path()) {
-        std::filesystem::create_directories(path.parent_path());
-    }
-    std::ofstream file(path, std::ios::binary);
-    if (!(file << code)) {
-        throw std::runtime_error("cannot write " + path.string());
-    }
+    detail::write_if_changed(rust_bindings(registry), path);
 }
 
 } // namespace forge

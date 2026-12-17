@@ -1,26 +1,30 @@
 // The plugin runtime: owns the events, the service registry and the sandboxed
-// WASM plugins, in the order they must be destroyed.
+// plugins (WebAssembly and Lua, as this build enabled them, or your own
+// backends: see forge/backend.hpp), in the order they must be destroyed.
 //
 //     forge::Runtime runtime(config);
 //     runtime.registry().add_library("app", register_app);   // your services
-//     runtime.load_plugins("plugins");                       // *.wasm, sandboxed
-//     runtime.start();                                       // forge_on_load
+//     runtime.load_plugins("plugins");                       // *.wasm and *.lua, sandboxed
+//     runtime.start();                                       // on_load hooks
 //     while (running) {
 //         runtime.events().send("app.tick", dt);
 //         runtime.pump();                                    // posted events, workers' results
 //     }
-//     runtime.stop();                                        // forge_on_unload
+//     runtime.stop();                                        // on_unload hooks
 //
-// Each plugin runs in its own wasmtime store: its own memory, which the host
-// only touches through bounds-checked copies, with the limits of Config. It can
-// call nothing but the services in the registry (those Config::allow_service
-// grants it) and a few "forge" imports (errors, events, workers): no files, no
-// network, no clock, unless a service provides them.
+// Each wasm plugin runs in its own wasmtime store: its own memory, which the
+// host only touches through bounds-checked copies, with the limits of Config.
+// Each Lua plugin runs in its own Lua state, with the safe standard libraries
+// only, under the same limits (see docs/lua.md). Either can call nothing but
+// the services in the registry (those Config::allow_service grants it) and a
+// few "forge" functions (errors, events, workers): no files, no network, no
+// clock, unless a service provides them.
 //
 // A plugin that traps, runs out of fuel or time, or fails a hook is reported
 // through the log and the call's result; it never takes the host down.
 #pragma once
 
+#include <forge/backend.hpp>
 #include <forge/config.hpp>
 #include <forge/events.hpp>
 #include <forge/registry.hpp>
@@ -31,18 +35,11 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace forge {
-
-// A plugin could not be loaded, or one of its calls failed.
-class plugin_error : public std::runtime_error {
-public:
-    using std::runtime_error::runtime_error;
-};
 
 class Runtime {
 public:
@@ -55,27 +52,56 @@ public:
     [[nodiscard]] Events& events();
     [[nodiscard]] const Config& config() const;
 
-    // Loads (compiles, links, instantiates) a plugin; its name is the file's
-    // stem. Seals the registry. Throws plugin_error; the runtime is unchanged then.
-    void load_plugin(const std::filesystem::path& path);
-    // The same from bytes (an embedded resource, a download you verified...).
-    void load_plugin(std::string_view name, std::span<const uint8_t> wasm);
+    // Adds a backend: plugins of its type (and files with its extension) can
+    // be loaded from now on. The runtime comes with those of this build
+    // (FORGE_BACKEND_WASM, FORGE_BACKEND_LUA). Throws plugin_error if one of
+    // that type or extension is already there.
+    void add_backend(std::unique_ptr<backend> b);
+    // Whether a backend of type `type` ("wasm", "lua"...) is there.
+    [[nodiscard]] bool supports(std::string_view type) const;
+    // The types of the backends, in the order they were added.
+    [[nodiscard]] std::vector<std::string> backend_types() const;
 
-    // Loads every .wasm in `dir` in name order, for which `filter(name)` is
-    // true (all if null). A plugin that fails is logged and skipped. Returns
-    // how many were loaded.
+    // Loads a plugin from a file, by the backend of its extension (.wasm: a
+    // WebAssembly module, compiled, linked, instantiated; .lua: a Lua script,
+    // see docs/lua.md). Its name is the file's stem. Seals the registry.
+    // Throws plugin_error; the runtime is unchanged then.
+    void load_plugin(const std::filesystem::path& path);
+    // A plugin of type `type` from bytes (an embedded resource, a download
+    // you verified...): a .wasm module, a Lua source (text only: bytecode is
+    // refused)... Throws plugin_error, also when !supports(type).
+    void load_plugin(std::string_view type, std::string_view name, std::span<const uint8_t> bytes);
+    // The same from text (a Lua source).
+    void load_plugin(std::string_view type, std::string_view name, std::string_view source);
+
+    // Loads every plugin file in `dir` (those with a backend's extension) in
+    // name order, for which `filter(name)` is true (all if null). A plugin
+    // that fails is logged and skipped. Returns how many were loaded.
     size_t load_plugins(const std::filesystem::path& dir, const std::function<bool(std::string_view)>& filter = {});
+
+    // Unloads a plugin: its on_unload hook if the runtime was started, then
+    // it is gone (its subscriptions, its pending worker tasks and their
+    // results). Throws plugin_error if there is no such plugin or it is
+    // running (unloading itself from a hook).
+    void unload_plugin(std::string_view name);
+    // Unloads a plugin loaded from a file and loads that file again, then
+    // calls its on_load if the runtime was started. If the new version fails
+    // to load, the plugin is gone and plugin_error is thrown.
+    void reload_plugin(std::string_view name);
 
     // Calls forge_on_load on every plugin, in load order; then forge_on_unload
     // in reverse order. Failures are logged.
     void start();
     void stop();
 
-    // Calls the export `forge_<hook>() -> i32` of every plugin that has it.
-    // Failures (non-zero result, trap) are logged. Returns how many failed.
+    // Calls hook `hook` of every plugin that has it: the export
+    // `forge_<hook>() -> i32` of a wasm plugin, the function `<hook>` of the
+    // table a Lua plugin returns. Failures (non-zero result, trap, Lua error)
+    // are logged. Returns how many failed.
     size_t broadcast(std::string_view hook);
-    // Calls `forge_<hook>() -> i32` of one plugin: its result, or nullopt if it
-    // has no such export. Throws plugin_error if it traps or the plugin is unknown.
+    // Calls hook `hook` of one plugin: its result (0: success), or nullopt if
+    // it has no such hook. Throws plugin_error if it traps (or raises a Lua
+    // error), or the plugin is unknown.
     std::optional<int32_t> call(std::string_view plugin, std::string_view hook);
 
     // Delivers posted events and workers' results. Call it from your loop.
@@ -83,6 +109,8 @@ public:
 
     [[nodiscard]] std::vector<std::string> plugins() const;
     [[nodiscard]] bool has_plugin(std::string_view name) const;
+    // Its backend's type: "wasm", "lua"... Throws plugin_error if there is no such plugin.
+    [[nodiscard]] std::string_view plugin_type(std::string_view name) const;
 
 private:
     struct impl;

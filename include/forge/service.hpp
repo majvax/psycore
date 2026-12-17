@@ -1,40 +1,45 @@
-// Forge service SDK: expose C++ objects to WASM plugins as typed services.
+// Forge service SDK: expose C++ classes and functions to plugins (WebAssembly
+// or Lua) as typed services. Needs C++26 static reflection (GCC 16:
+// -std=c++26 -freflection; linking forge::sdk passes them on).
 //
-// A service is an object whose methods plugins call. It can live in a shared
-// library loaded by the host, or in the host application itself: the code is
-// the same, only the entry point differs.
+// A service is a named set of methods plugins call: the public methods of an
+// object, or the functions of a namespace. It lives in the host application, or
+// in a shared library the host loads: the code is the same, only the entry
+// point differs.
 //
-// Two ways to describe a service:
+// Reflection writes the bindings: every public method (or function), with its
+// parameters' names.
 //
-// 1. Explicitly, with any C++20 compiler (MSVC, Clang, GCC):
+//     struct FORGE_SERVICE logger_t {            // service "logger" (trailing _t dropped)
+//         void log(const forge::args& args);     // variadic method "log"
+//         FORGE_ANY_THREAD int64_t count() const;// callable from plugin workers too
+//         FORGE_IGNORE void flush(FILE*);        // not exported
+//     };
+//     namespace FORGE_SERVICE FORGE_ANY_THREAD text {   // service "text": its functions
+//         std::string upper(std::string_view s);
+//     }
 //
-//        struct calculator {
-//            int64_t add(int64_t a, int64_t b) { return a + b; }
-//            std::string greet(std::string_view who) const;
-//        };
+//     FORGE_LIBRARY()                            // a shared library: registers every FORGE_SERVICE
 //
-//        void register_math(forge::registrar& r)
-//        {
-//            r.service<calculator>("calc")
-//                .method<&calculator::add>("add", {"a", "b"})
-//                .method<&calculator::greet>("greet", {"who"}, forge::any_thread);
-//        }
-//        FORGE_LIBRARY_ENTRY(register_math)   // in a shared library, or:
-//        registry.add_library("math", register_math);  // in the host itself
+//     // In the host: one at a time, with a name and constructor arguments...
+//     registry.add_library("app", [&](forge::registrar& r) {
+//         forge::bind<scores>(r, "scores", app_state);   // every public method, on a scores(app_state)
+//         forge::bind<^^text>(r);                        // every function of namespace text
+//         FORGE_BIND_ANNOTATED(r);                       // ...or every FORGE_SERVICE declared so far
+//     });
 //
-// 2. With C++26 static reflection (P2996, P3394; e.g. GCC 16 -freflection),
-//    every public method is found for you:
+// For finer control (other names, a subset of the methods), the registrar
+// also takes methods one by one:
 //
-//        struct FORGE_SERVICE logger_t {            // service "logger" (trailing _t dropped)
-//            void log(const forge::args& args);     // variadic method "log"
-//            FORGE_ANY_THREAD int64_t count() const;// callable from plugin workers too
-//        };
-//        FORGE_LIBRARY()                            // registers every FORGE_SERVICE above
+//     r.service<scores>("scores", app_state)
+//         .method<&scores::add>("add", {"player", "points"})
+//         .method<&scores::leader>("leader", {}, forge::any_thread);
+//     r.service("math").function<&square_root>("sqrt", {"x"});  // plain functions: no object
 //
 // Parameter and return types: int32_t, int64_t, double, bool, std::string_view,
 // std::string (and void results), or a single `const forge::args&` parameter
 // for variadic methods. Exceptions thrown by a method become errors returned
-// to the plugin (Rust `Err`); they never cross the ABI.
+// to the plugin (Rust `Err`, a Lua error); they never cross the ABI.
 //
 // Events call plugins back (see forge_events in <forge/abi.h>):
 //
@@ -42,9 +47,9 @@
 //     saved.post(id);                             // any thread, delivered on the host's next pump
 //     if (key.wanted()) handled = key.send(code) != 0; // now, main thread
 //
-// Without reflection (other compilers, clangd), FORGE_SERVICE, FORGE_ANY_THREAD
-// expand to nothing and FORGE_LIBRARY() is unavailable; the rest of the API
-// remains, so tooling can still parse reflection-based sources.
+// Editors whose compiler has no reflection yet (clangd) define
+// FORGE_TOOLING_ONLY: the annotations expand to nothing and registration is
+// left out, so sources still parse (see the end of this file).
 #pragma once
 
 #include <forge/abi.h>
@@ -58,6 +63,7 @@
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -66,12 +72,14 @@
 #include <utility>
 #include <vector>
 
-#if defined(__cpp_impl_reflection) && !defined(FORGE_NO_REFLECTION)
+#if defined(__cpp_impl_reflection)
 #define FORGE_HAS_REFLECTION 1
 #include <meta>
 #include <ranges>
+#elif defined(FORGE_TOOLING_ONLY)
+#define FORGE_HAS_REFLECTION 0 // editors and analyzers only: see the end of this file
 #else
-#define FORGE_HAS_REFLECTION 0
+#error "forge needs C++26 static reflection (GCC 16: -std=c++26 -freflection; forge::sdk passes them on)"
 #endif
 
 namespace forge {
@@ -107,18 +115,18 @@ consteval uint8_t type_tag()
     }
 }
 
-// What a method looks like, from its pointer: a member function, or a free
-// function taking the service object first (`R f(C&, P...)`).
-template <class F>
-struct fn_traits;
-
 template <class C, class R, class... P>
 struct fn_base {
-    using cls = C;
+    using cls = C; // the object it is called on; void for a plain function
     using result = R;
     using params = std::tuple<P...>;
     static constexpr size_t arity = sizeof...(P);
 };
+
+// What a method looks like, from its pointer: a member function, or a free
+// function taking the service object first (`R f(C&, P...)`).
+template <class F>
+struct fn_traits;
 
 template <class R, class C, class... P>
 struct fn_traits<R (C::*)(P...)> : fn_base<C, R, P...> { };
@@ -133,10 +141,20 @@ struct fn_traits<R (*)(C&, P...)> : fn_base<C, R, P...> { };
 template <class R, class C, class... P>
 struct fn_traits<R (*)(C&, P...) noexcept> : fn_base<C, R, P...> { };
 
-template <auto F>
-struct method_info {
-    using traits = fn_traits<decltype(F)>;
+// A plain function: no object (`R f(P...)`).
+template <class F>
+struct free_fn_traits;
+
+template <class R, class... P>
+struct free_fn_traits<R (*)(P...)> : fn_base<void, R, P...> { };
+template <class R, class... P>
+struct free_fn_traits<R (*)(P...) noexcept> : fn_base<void, R, P...> { };
+
+template <auto F, class Traits>
+struct callable_info {
+    using traits = Traits;
     using cls = std::remove_const_t<typename traits::cls>;
+    static constexpr bool bound = !std::is_void_v<cls>;
 
     static constexpr uint8_t result = type_tag<typename traits::result>();
     static constexpr std::array<uint8_t, traits::arity> params = []<size_t... I>(std::index_sequence<I...>) {
@@ -154,6 +172,13 @@ struct method_info {
         return true;
     }();
 };
+
+// A method called on the service's object.
+template <auto F>
+using method_info = callable_info<F, fn_traits<decltype(F)>>;
+// A plain function (a service without object, or a namespace's).
+template <auto F>
+using function_info = callable_info<F, free_fn_traits<decltype(F)>>;
 
 // Argument `v` (already checked by the host to be of P's type) as a P.
 template <class P>
@@ -193,30 +218,34 @@ inline void fail(forge_call* call, std::string_view msg)
     call->fail(call->ctx, msg.data(), msg.size());
 }
 
-// The C entry point of method F: unpacks the arguments, calls F, packs its
-// result; exceptions become call->fail.
-template <auto F>
+// The C entry point of F: unpacks the arguments, calls F (on the service's
+// object, a Self, when it has one), packs its result; exceptions become
+// call->fail. Self may derive from the class F belongs to.
+template <auto F, class Info = method_info<F>, class Self = typename Info::cls>
 void thunk(void* instance, forge_call* call) noexcept
 {
-    using info = method_info<F>;
-    using traits = typename info::traits;
+    using traits = typename Info::traits;
     try {
-        auto& self = *static_cast<typename traits::cls*>(instance);
-        if (!info::variadic && call->arg_count != traits::arity) {
+        if (!Info::variadic && call->arg_count != traits::arity) {
             fail(call, "wrong number of arguments");
             return;
         }
         auto invoke = [&]<size_t... I>(std::index_sequence<I...>) -> decltype(auto) {
-            if constexpr (info::variadic) {
-                return std::invoke(F, self,
-                                   forge::args(call->caller ? call->caller : "", {call->args, call->arg_count}));
+            auto run = [&](auto&&... args) -> decltype(auto) {
+                if constexpr (Info::bound) {
+                    return std::invoke(F, *static_cast<Self*>(instance), std::forward<decltype(args)>(args)...);
+                } else {
+                    return std::invoke(F, std::forward<decltype(args)>(args)...);
+                }
+            };
+            if constexpr (Info::variadic) {
+                return run(forge::args(call->caller ? call->caller : "", {call->args, call->arg_count}));
             } else {
-                return std::invoke(F, self,
-                                   from_abi<std::tuple_element_t<I, typename traits::params>>(call->args[I])...);
+                return run(from_abi<std::tuple_element_t<I, typename traits::params>>(call->args[I])...);
             }
         };
-        constexpr auto seq = std::make_index_sequence<info::variadic ? 0 : traits::arity>{};
-        if constexpr (info::result == FORGE_TYPE_VOID) {
+        constexpr auto seq = std::make_index_sequence<Info::variadic ? 0 : traits::arity>{};
+        if constexpr (Info::result == FORGE_TYPE_VOID) {
             invoke(seq);
         } else {
             set_result(call, invoke(seq));
@@ -226,6 +255,48 @@ void thunk(void* instance, forge_call* call) noexcept
     } catch (...) {
         fail(call, "unknown exception");
     }
+}
+
+// Registers one method of service `id` with the host. Throws on refusal.
+template <class Info>
+void add_method(const forge_registrar* r, int32_t id, std::string_view service, std::string_view name,
+                std::span<const char* const> param_names, uint32_t flags, forge_method_fn fn)
+{
+    const std::string method_name(name);
+    const forge_signature sig{Info::params.data(), param_names.data(), static_cast<uint32_t>(Info::params.size()),
+                              Info::result, flags};
+    if (r->add_method(r->host, id, method_name.c_str(), &sig, fn) != 0) {
+        throw std::runtime_error(std::format("cannot register method {}.{}", service, name));
+    }
+}
+
+// `count` parameter names: `given`, then argN for the missing ones.
+inline std::vector<std::string> param_names_or_default(size_t count, std::initializer_list<std::string_view> given)
+{
+    std::vector<std::string> names;
+    names.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        names.push_back(i < given.size() ? std::string(*(given.begin() + i)) : std::format("arg{}", i));
+    }
+    return names;
+}
+
+// Registers F (described by Info) with the names in `param_names`.
+template <auto F, class Info, class Self>
+void add_described(const forge_registrar* r, int32_t id, std::string_view service, std::string_view name,
+                   std::initializer_list<std::string_view> param_names, uint32_t flags)
+{
+    static_assert(Info::valid_result, "unsupported forge result type: use void, int32_t, int64_t, double, "
+                                      "bool, std::string or std::string_view");
+    static_assert(Info::valid_params, "unsupported forge parameter type: use int32_t, int64_t, double, bool, "
+                                      "std::string_view, std::string, or a single const forge::args&");
+    const std::vector<std::string> names = param_names_or_default(Info::params.size(), param_names);
+    std::vector<const char*> ptrs;
+    ptrs.reserve(names.size());
+    for (const std::string& n : names) {
+        ptrs.push_back(n.c_str());
+    }
+    add_method<Info>(r, id, service, name, ptrs, flags, &thunk<F, Info, Self>);
 }
 
 // The host's events, set when the library is initialized. One per binary: each
@@ -238,44 +309,39 @@ inline const forge_events*& events()
 
 } // namespace detail
 
-// A service being registered: add its methods.
+// A service being registered: add its methods. T is the service's object, or
+// void for a service made of plain functions.
 template <class T>
 class service_ref {
 public:
     service_ref(const forge_registrar* r, int32_t id, std::string_view name) : r_(r), id_(id), name_(name) { }
 
-    // Exports method F (a member function pointer, or `R f(T&, P...)`) as
-    // `name`. `param_names` name its parameters in generated bindings
-    // (missing ones are argN). `flags`: forge::any_thread, or 0.
+    // Exports method F (a member function pointer of T or of a base of T, or
+    // `R f(T&, P...)`) as `name`. `param_names` name its parameters in
+    // generated bindings (missing ones are argN). `flags`: forge::any_thread, or 0.
     template <auto F>
     service_ref& method(std::string_view name, std::initializer_list<std::string_view> param_names = {},
                         uint32_t flags = 0)
     {
+        static_assert(!std::is_void_v<T>, "this service has no object: export plain functions with function<&f>()");
         using info = detail::method_info<F>;
-        static_assert(std::is_same_v<typename info::cls, T>, "the method belongs to another class");
-        static_assert(info::valid_result, "unsupported forge result type: use void, int32_t, int64_t, double, "
-                                          "bool, std::string or std::string_view");
-        static_assert(info::valid_params, "unsupported forge parameter type: use int32_t, int64_t, double, bool, "
-                                          "std::string_view, std::string, or a single const forge::args&");
+        static_assert(std::is_same_v<typename info::cls, T> || std::is_base_of_v<typename info::cls, T>,
+                      "the method belongs to another class");
+        detail::add_described<F, info, T>(r_, id_, name_, name, param_names, flags);
+        return *this;
+    }
 
-        std::vector<std::string> names;
-        for (size_t i = 0; i < info::params.size(); ++i) {
-            names.push_back(i < param_names.size() ? std::string(*(param_names.begin() + i)) : std::format("arg{}", i));
-        }
-        std::vector<const char*> name_ptrs;
-        for (const std::string& n : names) {
-            name_ptrs.push_back(n.c_str());
-        }
-        const std::string method_name(name);
-        const forge_signature sig{info::params.data(), name_ptrs.data(), static_cast<uint32_t>(info::params.size()),
-                                  info::result, flags};
-        if (r_->add_method(r_->host, id_, method_name.c_str(), &sig, &detail::thunk<F>) != 0) {
-            throw std::runtime_error(std::format("cannot register method {}.{}", name_, name));
-        }
+    // Exports plain function F (`R f(P...)`, no object) as `name`.
+    template <auto F>
+    service_ref& function(std::string_view name, std::initializer_list<std::string_view> param_names = {},
+                          uint32_t flags = 0)
+    {
+        detail::add_described<F, detail::function_info<F>, void>(r_, id_, name_, name, param_names, flags);
         return *this;
     }
 
     [[nodiscard]] int32_t id() const { return id_; }
+    [[nodiscard]] const std::string& name() const { return name_; }
 
 private:
     const forge_registrar* r_;
@@ -295,18 +361,27 @@ public:
     }
 
     // Registers a T made from `ctor_args` as service `name`; the host owns it
-    // from now on and destroys it when the library is unloaded.
-    template <class T, class... A>
+    // from now on and destroys it when the library is unloaded. Without T
+    // (`service("math")`), a service of plain functions, with no object.
+    template <class T = void, class... A>
     service_ref<T> service(std::string_view name, A&&... ctor_args)
     {
-        auto instance = std::make_unique<T>(std::forward<A>(ctor_args)...);
         const std::string service_name(name);
-        const int32_t id =
-            r_->add_service(r_->host, service_name.c_str(), instance.get(), [](void* p) { delete static_cast<T*>(p); });
+        int32_t id = -1;
+        if constexpr (std::is_void_v<T>) {
+            static_assert(sizeof...(A) == 0, "a service without an object has no constructor arguments");
+            id = r_->add_service(r_->host, service_name.c_str(), nullptr, [](void*) { });
+        } else {
+            auto instance = std::make_unique<T>(std::forward<A>(ctor_args)...);
+            id = r_->add_service(r_->host, service_name.c_str(), instance.get(),
+                                 [](void* p) { delete static_cast<T*>(p); });
+            if (id >= 0) {
+                static_cast<void>(instance.release()); // owned by the host now
+            }
+        }
         if (id < 0) {
             throw std::runtime_error(std::format("cannot register service {} (name taken or invalid)", name));
         }
-        static_cast<void>(instance.release()); // owned by the host now
         return service_ref<T>(r_, id, name);
     }
 
@@ -405,12 +480,17 @@ inline void set_event_waker(void (*wake)(void*), void* ctx)
 
 namespace forge {
 
-// Annotation marking a class as a service: `struct FORGE_SERVICE logger_t { ... };`
+// Annotation marking a class or a namespace as a service:
+// `struct FORGE_SERVICE logger_t { ... };`, `namespace FORGE_SERVICE text { ... }`.
 struct service_tag { };
 inline constexpr service_tag service_annotation{};
-// Annotation marking a method safe to call from any thread.
+// Annotation marking a method safe to call from any thread; on a class or a
+// namespace, all of its methods.
 struct any_thread_tag { };
 inline constexpr any_thread_tag any_thread_annotation{};
+// Annotation keeping a public method (or a namespace's function) out of the service.
+struct ignore_tag { };
+inline constexpr ignore_tag ignore_annotation{};
 
 } // namespace forge
 
@@ -418,6 +498,7 @@ inline constexpr any_thread_tag any_thread_annotation{};
 
 #define FORGE_SERVICE [[= ::forge::service_annotation]]
 #define FORGE_ANY_THREAD [[= ::forge::any_thread_annotation]]
+#define FORGE_IGNORE [[= ::forge::ignore_annotation]]
 
 namespace forge {
 
@@ -425,11 +506,16 @@ namespace detail {
 
 namespace meta = std::meta;
 
-// "logger_t" -> "logger"
-consteval const char* service_name(meta::info type)
+consteval bool annotated(meta::info entity, meta::info tag)
 {
-    std::string_view name = meta::identifier_of(type);
-    if (name.ends_with("_t")) {
+    return !meta::annotations_of_with_type(entity, tag).empty();
+}
+
+// "logger_t" -> "logger"; a namespace keeps its name.
+consteval const char* service_name(meta::info entity)
+{
+    std::string_view name = meta::identifier_of(entity);
+    if (!meta::is_namespace(entity) && name.ends_with("_t")) {
         name.remove_suffix(2);
     }
     return std::define_static_string(name);
@@ -446,61 +532,203 @@ consteval std::vector<const char*> param_names(meta::info fn)
     return out;
 }
 
-// Every public, non-static, non-special member function is exported.
+// What a reflected service can export: functions with a name, not deleted,
+// not marked FORGE_IGNORE.
+consteval bool exportable(meta::info m)
+{
+    return meta::is_function(m) && !meta::is_deleted(m) && !meta::is_operator_function(m)
+           && !meta::is_conversion_function(m) && !meta::is_literal_operator(m) && meta::has_identifier(m)
+           && !annotated(m, ^^ignore_tag);
+}
+
+// The public, non-static, non-special member functions of `type`, then those
+// of its public bases that none of its own members hides (as C++ name lookup).
+consteval void collect_methods(meta::info type, std::vector<meta::info>& out, std::vector<std::string_view>& hidden)
+{
+    const auto ctx = meta::access_context::unchecked();
+    std::vector<std::string_view> own;
+    for (meta::info m : meta::members_of(type, ctx)) {
+        if (!meta::is_function(m) || !meta::has_identifier(m) || meta::is_special_member_function(m)) {
+            continue;
+        }
+        const std::string_view name = meta::identifier_of(m);
+        own.push_back(name);
+        if (std::ranges::find(hidden, name) == hidden.end() && meta::is_public(m) && !meta::is_static_member(m)
+            && exportable(m)) {
+            out.push_back(m);
+        }
+    }
+    hidden.insert(hidden.end(), own.begin(), own.end());
+    for (meta::info base : meta::bases_of(type, ctx)) {
+        if (meta::is_public(base)) {
+            collect_methods(meta::type_of(base), out, hidden);
+        }
+    }
+}
+
 consteval std::vector<meta::info> exported_methods(meta::info type)
 {
     std::vector<meta::info> out;
-    for (meta::info m : meta::members_of(type, meta::access_context::unchecked())) {
-        if (meta::is_function(m) && meta::is_public(m) && !meta::is_static_member(m)
-            && !meta::is_special_member_function(m) && !meta::is_operator_function(m)
-            && !meta::is_conversion_function(m) && !meta::is_deleted(m)) {
+    std::vector<std::string_view> hidden;
+    collect_methods(type, out, hidden);
+    return out;
+}
+
+// The functions of namespace `ns` (not those of nested namespaces).
+consteval std::vector<meta::info> exported_functions(meta::info ns)
+{
+    std::vector<meta::info> out;
+    for (meta::info m : meta::members_of(ns, meta::access_context::unchecked())) {
+        if (exportable(m)) {
             out.push_back(m);
         }
     }
     return out;
 }
 
-// Every class in the global namespace annotated with forge::service.
-consteval std::vector<meta::info> annotated_services()
+consteval std::vector<meta::info> exported(meta::info entity)
 {
-    std::vector<meta::info> out;
-    for (meta::info m : meta::members_of(^^::, meta::access_context::unchecked())) {
-        if (meta::is_type(m) && !meta::is_type_alias(m) && meta::is_class_type(m)
-            && !meta::annotations_of_with_type(m, ^^service_tag).empty()) {
+    return meta::is_namespace(entity) ? exported_functions(entity) : exported_methods(entity);
+}
+
+// Why `members` cannot all be exported under their names: overloads (every
+// method needs its own name), or "" if they can.
+consteval std::string_view name_clash(meta::info entity, std::span<const meta::info> members)
+{
+    for (size_t i = 0; i < members.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            if (meta::identifier_of(members[i]) == meta::identifier_of(members[j])) {
+                return std::define_static_string(std::string("forge: ") + std::string(meta::display_string_of(entity))
+                                                 + " has two methods named '"
+                                                 + std::string(meta::identifier_of(members[i]))
+                                                 + "': overloads cannot be exported, rename one or mark it "
+                                                   "FORGE_IGNORE");
+            }
+        }
+    }
+    return "";
+}
+
+consteval std::string_view unsupported_message(meta::info m)
+{
+    return std::define_static_string(
+        std::string("forge: ") + std::string(meta::display_string_of(m))
+        + " has a parameter or result type plugins cannot use (int32_t, int64_t, double, bool, std::string, "
+          "std::string_view, void results, or a single const forge::args&); mark it FORGE_IGNORE to leave it out");
+}
+
+// Registers member M (a method of Self, or a namespace's function).
+template <meta::info M, class Self>
+void add_reflected_member(const forge_registrar* r, int32_t id, std::string_view service, uint32_t inherited)
+{
+    using info = std::conditional_t<std::is_void_v<Self>, function_info<&[:M:]>, method_info<&[:M:]>>;
+    static_assert(info::valid_result && info::valid_params, unsupported_message(M));
+    static constexpr auto names = std::define_static_array(param_names(M));
+    constexpr uint32_t flags = annotated(M, ^^any_thread_tag) ? any_thread : 0u;
+    static constexpr const char* name = std::define_static_string(meta::identifier_of(M));
+    add_method<info>(r, id, service, name, names, flags | inherited, &thunk<&[:M:], info, Self>);
+}
+
+// Registers the methods of Entity (class Self, or a namespace with Self void)
+// as those of service `id`.
+template <meta::info Entity, class Self>
+void add_reflected(const forge_registrar* r, int32_t id, std::string_view service)
+{
+    static constexpr auto members = std::define_static_array(exported(Entity));
+    static_assert(name_clash(Entity, members).empty(), name_clash(Entity, members));
+    constexpr uint32_t inherited = annotated(Entity, ^^any_thread_tag) ? any_thread : 0u;
+    template for (constexpr meta::info m : members)
+    {
+        add_reflected_member<m, Self>(r, id, service, inherited);
+    }
+}
+
+// Namespaces never searched for annotated services: the standard library's,
+// forge's and implementation-reserved ones. Unnamed namespaces are searched.
+consteval bool searched(meta::info ns)
+{
+    if (!meta::has_identifier(ns)) {
+        return true;
+    }
+    const std::string_view name = meta::identifier_of(ns);
+    return name != "std" && name != "forge" && !name.starts_with("__");
+}
+
+consteval void collect_annotated(meta::info scope, std::vector<meta::info>& out)
+{
+    for (meta::info m : meta::members_of(scope, meta::access_context::unchecked())) {
+        if (meta::is_namespace(m) && !meta::is_namespace_alias(m)) {
+            if (searched(m)) {
+                if (annotated(m, ^^service_tag)) {
+                    out.push_back(m);
+                }
+                collect_annotated(m, out);
+            }
+        } else if (meta::is_type(m) && !meta::is_type_alias(m) && meta::is_class_type(m)
+                   && annotated(m, ^^service_tag)) {
             out.push_back(m);
         }
     }
+}
+
+// Every class and namespace annotated FORGE_SERVICE, at any depth, declared
+// before the point this is evaluated at.
+consteval std::vector<meta::info> annotated_services()
+{
+    std::vector<meta::info> out;
+    collect_annotated(^^::, out);
     return out;
 }
 
 } // namespace detail
 
-// Registers T, with every public method, as a service: named `name`, or after
-// the class ("logger_t" -> "logger").
+// Registers service `name`, made of every public method of T (those declared
+// in T and those it inherits publicly, except FORGE_IGNORE ones), on a T made
+// from `ctor_args`. Methods annotated FORGE_ANY_THREAD, or all of them if T
+// is, can be called from plugin workers.
+template <class T, class... A>
+service_ref<T> bind(registrar& r, std::string_view name, A&&... ctor_args)
+{
+    static_assert(std::is_class_v<T>, "forge::bind<T>: T must be a class");
+    auto svc = r.service<T>(name, std::forward<A>(ctor_args)...);
+    detail::add_reflected<^^T, T>(r.abi(), svc.id(), svc.name());
+    return svc;
+}
+
+// The same, on a default-constructed T, named after the class ("logger_t" -> "logger").
+template <class T>
+service_ref<T> bind(registrar& r)
+{
+    static_assert(std::is_default_constructible_v<T>,
+                  "forge::bind<T>(r): T is not default constructible; pass its name and constructor arguments");
+    return bind<T>(r, detail::service_name(^^T));
+}
+
+// Registers a namespace (^^ns: every function in it, as a service without an
+// object) or a class (^^T: as bind<T>(r, name)), named `name` or after it.
+template <std::meta::info Entity>
+void bind(registrar& r, std::string_view name = detail::service_name(Entity))
+{
+    if constexpr (std::meta::is_namespace(Entity)) {
+        static_assert(!std::meta::is_namespace_alias(Entity), "forge::bind: give the namespace, not an alias of it");
+        static_assert(!detail::exported_functions(Entity).empty(), "forge::bind: the namespace has no function");
+        auto svc = r.service(name);
+        detail::add_reflected<Entity, void>(r.abi(), svc.id(), svc.name());
+    } else {
+        static_assert(std::meta::is_type(Entity) && std::meta::is_class_type(Entity),
+                      "forge::bind: give a namespace (^^ns) or a class (^^T)");
+        using T = typename[:Entity:];
+        static_assert(std::is_default_constructible_v<T>,
+                      "forge::bind<^^T>: T is not default constructible; use forge::bind<T>(r, name, args...)");
+        bind<T>(r, name);
+    }
+}
+
+// Registers T as a service with every public method (see bind).
 template <class T>
 void register_service(registrar& r, std::string_view name = detail::service_name(^^T))
 {
-    static_assert(std::is_default_constructible_v<T>, "forge services must be default constructible");
-    namespace meta = std::meta;
-    static constexpr auto methods = std::define_static_array(detail::exported_methods(^^T));
-
-    auto svc = r.service<T>(name);
-    template for (constexpr meta::info m : methods)
-    {
-        static constexpr auto names = std::define_static_array(detail::param_names(m));
-        constexpr uint32_t flags = meta::annotations_of_with_type(m, ^^any_thread_tag).empty() ? 0u : any_thread;
-        const forge_registrar* abi = r.abi();
-        using info = detail::method_info<&[:m:]>;
-        static_assert(info::valid_result && info::valid_params,
-                      "unsupported parameter or result type in a forge method");
-        std::vector<const char*> name_ptrs(names.begin(), names.end());
-        const forge_signature sig{info::params.data(), name_ptrs.data(), static_cast<uint32_t>(info::params.size()),
-                                  info::result, flags};
-        constexpr const char* method = std::define_static_string(meta::identifier_of(m));
-        if (abi->add_method(abi->host, svc.id(), method, &sig, &detail::thunk<&[:m:]>) != 0) {
-            throw std::runtime_error(std::format("cannot register method {}.{}", name, method));
-        }
-    }
+    bind<T>(r, name);
 }
 
 // Registers each of T... (see register_service).
@@ -512,34 +740,54 @@ void register_services(registrar& r)
 
 } // namespace forge
 
+// Registers, with `registrar` (a forge::registrar&), every class and namespace
+// annotated FORGE_SERVICE declared before this point, in any namespace (but
+// std and forge). For the host itself:
+//
+//     registry.add_library("app", [](forge::registrar& r) { FORGE_BIND_ANNOTATED(r); });
+// (GCC 16 -Wshadow sees an expansion statement's variable as shadowing itself.)
+#define FORGE_BIND_ANNOTATED(registrar)                                                                                \
+    do {                                                                                                               \
+        _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wshadow\"") static constexpr auto            \
+            forge_annotated_ = std::define_static_array(::forge::detail::annotated_services());                        \
+        template for (constexpr std::meta::info forge_service_ : forge_annotated_)                                     \
+        {                                                                                                              \
+            ::forge::bind<forge_service_>(registrar);                                                                  \
+        }                                                                                                              \
+        _Pragma("GCC diagnostic pop")                                                                                  \
+    } while (false)
+
 // Defines the exported entry point of a shared library, registering every
-// FORGE_SERVICE class declared (in the global namespace) before this line.
-// Put it at the end of a source file that includes the services' headers.
+// class and namespace annotated FORGE_SERVICE declared before this line (see
+// FORGE_BIND_ANNOTATED). Put it at the end of a source file that includes the
+// services' headers.
 #define FORGE_LIBRARY()                                                                                                \
     extern "C" FORGE_EXPORT int32_t forge_library_init(const forge_registrar* forge_registrar_)                        \
     {                                                                                                                  \
-        return ::forge::run_library_init(forge_registrar_, [](::forge::registrar& r) {                                 \
-            static constexpr auto services = std::define_static_array(::forge::detail::annotated_services());          \
-            template for (constexpr std::meta::info s : services)                                                      \
-            {                                                                                                          \
-                ::forge::register_service<typename[:s:]>(r);                                                           \
-            }                                                                                                          \
-        });                                                                                                            \
+        return ::forge::run_library_init(forge_registrar_,                                                             \
+                                         [](::forge::registrar& r) { FORGE_BIND_ANNOTATED(r); });                      \
     }
 
-#else
+#else // FORGE_TOOLING_ONLY
 
+// Editors and analyzers whose compiler has no reflection yet (clangd, see
+// .clangd): the file still parses, only the registration is left out.
 #define FORGE_SERVICE
 #define FORGE_ANY_THREAD
-
-#if defined(FORGE_TOOLING_ONLY)
-// Editors and analyzers without reflection (clangd, see .clangd): the file
-// still parses, only the registration is left out.
+#define FORGE_IGNORE
 #define FORGE_LIBRARY() extern "C" FORGE_EXPORT int32_t forge_library_init(const forge_registrar*);
-#else
-#define FORGE_LIBRARY()                                                                                                \
-    static_assert(false, "FORGE_LIBRARY() needs C++26 reflection (GCC 16: -std=c++26 -freflection); "                  \
-                         "register services with FORGE_LIBRARY_ENTRY and forge::registrar instead");
-#endif
+#define FORGE_BIND_ANNOTATED(registrar) static_cast<void>(registrar)
+
+namespace forge {
+// Declared only, so that calls still type-check (^^ns cannot be parsed).
+template <class T, class... A>
+service_ref<T> bind(registrar& r, std::string_view name, A&&... ctor_args);
+template <class T>
+service_ref<T> bind(registrar& r);
+template <class T>
+void register_service(registrar& r, std::string_view name = {});
+template <class... T>
+void register_services(registrar& r);
+} // namespace forge
 
 #endif // FORGE_HAS_REFLECTION

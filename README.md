@@ -1,11 +1,15 @@
 # Forge
 
-A sandboxed WebAssembly plugin system for C++ applications.
+A sandboxed plugin system for C++ applications: plugins in WebAssembly or Lua.
 
-Your application exposes **services** (plain C++ objects), and plugins compiled
-to WebAssembly call them through **typed imports**. Each plugin runs in its own
-[wasmtime](https://wasmtime.dev) sandbox: separate memory, bounded CPU time,
-memory and stack, and no access to anything you didn't expose to it.
+Your application exposes **services** (plain C++ classes and functions), and
+plugins call them through **typed imports**. Each WebAssembly plugin runs in its
+own [wasmtime](https://wasmtime.dev) sandbox: separate memory, bounded CPU time,
+memory and stack, and no access to anything you didn't expose to it. Lua plugins
+get the same services and limits, each in its own restricted Lua state.
+
+C++26 static reflection writes the bindings: every public method of a class,
+or every function of a namespace, becomes a service plugins can call.
 
 ```cpp
 struct scoreboard {
@@ -15,14 +19,14 @@ struct scoreboard {
 
 forge::Runtime runtime;
 runtime.registry().add_library("app", [&](forge::registrar& r) {
-    r.service<scoreboard>("scores")
-        .method<&scoreboard::add>("add", {"player", "points"})
-        .method<&scoreboard::leader>("leader");
+    forge::bind<scoreboard>(r, "scores");  // add(player, points), leader()
 });
-runtime.load_plugins("plugins");      // *.wasm, each in its own sandbox
-runtime.start();                      // forge_on_load
+runtime.load_plugins("plugins");           // *.wasm and *.lua, each in its own sandbox
+runtime.start();                           // their on_load hooks
 runtime.events().send("app.tick", int64_t{1});
 ```
+
+A Rust plugin, compiled to WebAssembly:
 
 ```rust
 use forge_sdk::prelude::*;
@@ -41,38 +45,62 @@ impl Plugin for MyPlugin {
 export_plugin!(MyPlugin);
 ```
 
+The same in Lua, as a plain `.lua` file:
+
+```lua
+local plugin = {}
+
+function plugin.on_load()
+    scores.add("ada", 10)             -- a Lua error if the host refuses it
+    forge.subscribe("app.tick")
+end
+
+return plugin
+```
+
 ## Features
 
-- **Services where you want them.** Register them from your own code (no shared
-  libraries at all), or load them from `.dll`/`.so`/`.dylib` files at run time.
-  Shared library support can be compiled out entirely (`FORGE_SHARED_LIBRARIES=OFF`).
+- **Plugins in Rust (WebAssembly) or Lua**, side by side, under the same
+  services, limits and permissions. Lua plugins need no build step; see
+  [docs/lua.md](docs/lua.md). Other languages that compile to WebAssembly can
+  follow the [guest ABI](docs/guest-abi.md).
+- **Bindings written by reflection.** `forge::bind<T>(r, "name", args...)`
+  binds a class, `forge::bind<^^ns>(r)` a namespace, and annotations do the rest:
+  `struct FORGE_SERVICE logger_t {...}`, `FORGE_ANY_THREAD`, `FORGE_IGNORE`. The
+  registrar also takes methods one by one, when you want other names.
+- **Services where you want them.** In your own application, or in
+  `.dll`/`.so`/`.dylib` files loaded at run time (`FORGE_LIBRARY()`). Shared
+  library support can be compiled out entirely (`FORGE_SHARED_LIBRARIES=OFF`).
 - **Typed from end to end.** Every method is imported as
-  `<service>.<method>(<params>)-><result>`: a plugin built against other
-  services, or other signatures, is refused when it loads. The Rust bindings are
-  generated from the host, so a wrong call doesn't compile.
+  `<service>.<method>(<params>)-><result>`: a wasm plugin built against other
+  services, or other signatures, is refused when it loads, and a Lua call with
+  the wrong arguments raises an error. Rust bindings and Lua editor definitions
+  are generated from the host, so a wrong call doesn't compile (Rust) or is
+  flagged by your editor (Lua).
 - **Secure by default.** See [Security](#security).
-- **Two ways to describe services.** Explicitly with member pointers, which works on
-  any C++20 compiler (MSVC, Clang, GCC). Or with C++26 static reflection
-  (`struct FORGE_SERVICE logger_t {...}`), where every public method is found for you.
 - **Events** in both directions: the host and libraries call plugins back, and
-  plugins notify the host and each other, with no polling.
+  plugins notify the host and each other, whatever their language.
 - **Workers.** Plugins run jobs on a thread pool, each in a separate instance.
-  Only methods marked `any_thread` can be called from there.
-- **A stable C ABI** (`forge/abi.h`, C99) between the host and native libraries,
-  so libraries can be built with another compiler, or in another language.
+  Only methods marked any-thread can be called from there.
+- **Backends of your own.** Each language is a backend (`FORGE_BACKEND_WASM`,
+  `FORGE_BACKEND_LUA`, either can be off). `Runtime::add_backend` adds yours
+  ([forge/backend.hpp](include/forge/backend.hpp)). Every backend's service calls
+  go through one kernel function (`forge::invoke`), so the rules are the same
+  in every language.
+- **Hot reload.** `unload_plugin` and `reload_plugin` replace one plugin
+  while the others keep running.
+- **A stable C ABI** (`forge/abi.h`, C99) between the host and native libraries.
 - **Tooling.** CMake presets, a CMake package with helper functions, clangd,
-  clang-format, clang-tidy, rust-analyzer, sanitizers, CI.
+  clang-format, clang-tidy, rust-analyzer, lua-language-server, sanitizers, CI.
 
 ## Requirements
 
 | To build | You need |
 | --- | --- |
-| the runtime (`forge::forge`) | CMake ≥ 3.25, a C++20 compiler, and either Rust (`cargo`, to build wasmtime) or a [prebuilt wasmtime C API](https://github.com/bytecodealliance/wasmtime/releases) (`FORGE_WASMTIME_ROOT`) |
-| services | `forge::sdk`: C++20, header-only. C++26 reflection (GCC 16 `-freflection`) only for `FORGE_SERVICE` |
+| anything | CMake ≥ 3.25 and a C++ compiler with C++26 static reflection: GCC 16 (`-std=c++26 -freflection`, which `forge::sdk` turns on for you) |
+| the runtime (`forge::forge`) | Rust (`cargo`, to build wasmtime), or a [prebuilt wasmtime C API](https://github.com/bytecodealliance/wasmtime/releases) (`FORGE_WASMTIME_ROOT`) |
+| Lua plugins | nothing more: Lua 5.4 is fetched and built into the runtime (`FORGE_BACKEND_LUA`) |
 | Rust plugins | Rust ≥ 1.85 with `rustup target add wasm32-unknown-unknown` |
-
-Plugins can be written in any language that compiles to WebAssembly and
-follows the [guest ABI](docs/guest-abi.md). The Rust SDK is provided.
 
 ## Using it in your project
 
@@ -84,19 +112,27 @@ FetchContent_MakeAvailable(forge)
 add_executable(app main.cpp)
 target_link_libraries(app PRIVATE forge::forge)
 
-# A Rust plugin using the services the app registers.
-forge_add_bindings(app_bindings COMMAND app --bindings DEPENDS app)
-forge_add_plugin(my_plugin MANIFEST plugins/my_plugin/Cargo.toml SERVICES app_bindings)
+# Rust plugins, built against the services the app binds.
+forge_add_rust_bindings(app_bindings COMMAND app --rust-bindings DEPENDS app)
+forge_add_rust_plugin(my_plugin MANIFEST plugins/my_plugin/Cargo.toml SERVICES app_bindings)
+
+# Lua plugins, and their editor definitions.
+forge_add_lua_definitions(app_definitions COMMAND app --lua-definitions DEPENDS app)
+forge_add_lua_plugin(my_script SOURCE plugins/my_script.lua)
 ```
 
-Or install it (`cmake --install build/release`) and use `find_package(forge 0.1 REQUIRED)`.
+Your app writes the bindings of its own services with `forge::write_rust_bindings`
+and `forge::write_lua_definitions` (see [examples/embedded](examples/embedded/main.cpp)).
+Or install Forge (`cmake --install build/release`) and use `find_package(forge 0.1 REQUIRED)`.
 The CMake functions are documented at the top of [cmake/Forge.cmake](cmake/Forge.cmake):
 
 | Function | Does |
 | --- | --- |
-| `forge_add_library(<t> SOURCES ... [REFLECTION] [LINK ...])` | a shared library of services, plus its Rust bindings |
-| `forge_add_bindings(<t> COMMAND ...)` | Rust bindings written by your app (`forge::write_rust_bindings`) for the services linked into it |
-| `forge_add_plugin(<t> MANIFEST Cargo.toml [SERVICES ...])` | a Rust plugin built to `.wasm` |
+| `forge_add_library(<t> SOURCES ... [LINK ...])` | a shared library of services, plus its Rust bindings and Lua definitions |
+| `forge_add_rust_bindings(<t> COMMAND ...)` | Rust bindings written by your app for the services linked into it |
+| `forge_add_rust_plugin(<t> MANIFEST Cargo.toml [SERVICES ...])` | a Rust plugin built to `.wasm` |
+| `forge_add_lua_definitions(<t> COMMAND ...)` | Lua definitions (for lua-language-server) written by your app |
+| `forge_add_lua_plugin(<t> SOURCE file.lua)` | a Lua plugin, copied to the plugin directory |
 
 ### Configuration
 
@@ -106,10 +142,11 @@ Build options (CMake cache variables):
 | --- | --- | --- |
 | `FORGE_BUILD_RUNTIME` | `ON` | the runtime; `OFF` installs only the ABI and SDK headers (for library authors) |
 | `FORGE_SHARED_LIBRARIES` | `ON` | let the runtime load native libraries; `OFF` removes that code |
+| `FORGE_BACKEND_WASM` | `ON` | WebAssembly plugins; `OFF` removes wasmtime (no Rust needed) |
+| `FORGE_BACKEND_LUA` | `ON` | Lua plugins; `OFF` removes Lua (`FORGE_LUA` is the old name) |
 | `FORGE_BUILD_BINDGEN` | = `FORGE_SHARED_LIBRARIES` | the `forge-bindgen` tool |
 | `FORGE_WASMTIME_ROOT` | | use a prebuilt wasmtime C API instead of building it |
 | `FORGE_WASMTIME_VERSION` | `49.0.2` | the wasmtime version built from source |
-| `FORGE_LIBRARY_CXX` | | a reflection-capable compiler for `REFLECTION` libraries when yours has none |
 | `FORGE_BUILD_EXAMPLES`, `FORGE_BUILD_TESTS`, `FORGE_INSTALL` | top-level only | |
 | `FORGE_WARNINGS_AS_ERRORS`, `FORGE_CLANG_TIDY`, `FORGE_SANITIZERS` | `OFF` | for forge's own targets |
 
@@ -134,11 +171,13 @@ The model: **plugins are untrusted; the host and its native libraries are
 trusted.** Forge contains what a plugin can do, not what a native library does.
 
 What a plugin gets:
-- Its own linear memory. The host reads and writes it only through bounds-checked
-  copies, and a bad pointer is a trap, never a host memory access.
+- Its own memory: a wasm linear memory, or a Lua state. The host reads and
+  writes wasm memory only through bounds-checked copies, and a bad pointer is a
+  trap, never a host memory access.
 - The services the host registered, filtered by `Config::allow_service`, and a
-  few `forge.*` imports (errors, events, workers). No WASI: no files, network,
-  clock or environment unless a service provides them.
+  few `forge` functions (errors, events, workers). No WASI, and only Lua's safe
+  standard libraries: no files, network, clock or environment unless a service
+  provides them.
 - Bounded resources. Memory, tables, stack, string and argument sizes are capped
   (`Config::limits`). Every call is interruptible by wall-clock timeout (5 s by
   default) or by fuel. Event queues are bounded.
@@ -162,34 +201,52 @@ More in [docs/security.md](docs/security.md).
 cmake --preset dev               # Debug, examples and tests, in build/dev
 cmake --build --preset dev
 ctest --preset dev
-build/dev/examples/embedded/forge-example-embedded
+build/dev/examples/embedded/forge-example-embedded   # Rust and Lua plugins
+build/dev/examples/lua/forge-example-lua             # Lua plugins only
 ```
 
-Other presets: `release`, `ci` (warnings as errors), `embedded-only`
+Other presets: `release`, `ci` (warnings as errors), `kernel-only` (no backend
+at all: no wasmtime, no Lua), `embedded-only`
 (`FORGE_SHARED_LIBRARIES=OFF`), `tidy` (clang-tidy), `asan` (sanitizers).
 `cmake --workflow --preset ci` configures, builds and tests in one go.
 
-Editors: clangd reads `build/dev/compile_commands.json` (see `.clangd`). With GCC,
-start clangd with `--query-driver=**/g++*,**/c++*` (set in `.vscode/settings.json`) so it
-uses GCC's headers and target rather than its own defaults.
-rust-analyzer finds the plugins' bindings through each example's
-`plugins/.cargo/config.toml`. VS Code settings and recommended extensions are in
-`.vscode/`. Format with `cmake --build --preset dev --target format`.
+Editors: clangd reads `build/dev/compile_commands.json` (see `.clangd`). Its
+Clang has no reflection yet, so `.clangd` defines `FORGE_TOOLING_ONLY`: sources
+still parse, without the registration. With GCC, start clangd with
+`--query-driver=**/g++*,**/c++*` (set in `.vscode/settings.json`) so it uses
+GCC's headers and target rather than its own defaults. rust-analyzer finds the
+plugins' bindings through each example's `plugins/.cargo/config.toml`, and
+lua-language-server the Lua definitions through `plugins/.luarc.json`. VS Code
+settings and recommended extensions are in `.vscode/`. Format with
+`cmake --build --preset dev --target format`.
 
 ## Layout
 
 ```
-include/forge/      public headers
-  abi.h             the C ABI between hosts and native libraries
-  service.hpp       the service SDK (builder API, reflection, events)
-  runtime.hpp       the runtime: plugins, registry, events
-  config.hpp        limits and options
-src/                the runtime's implementation
-sdk/rust/forge-sdk  the Rust plugin SDK
-tools/forge-bindgen Rust bindings from shared libraries
-cmake/              dependencies, the CMake package, Forge.cmake helpers
-examples/embedded   services in the application, no shared libraries
-examples/libraries  services in shared libraries, with C++26 reflection
-tests/              unit and end-to-end tests (plugins written in WAT)
-docs/               guest ABI, security
+include/forge/        public headers
+  service.hpp         the service SDK: reflection (bind, FORGE_SERVICE), the registrar, events
+  runtime.hpp         the runtime: plugins (load, unload, reload), registry, events
+  backend.hpp         the backend interface: add a plugin language of your own
+  config.hpp          limits and options
+  bindgen.hpp         Rust bindings and Lua definitions from a registry
+  abi.h               the C ABI between hosts and native libraries
+src/
+  kernel/             the runtime, whatever the plugins' language: registry,
+                      events, workers, the plugin and backend interfaces
+  backends/wasm/      WebAssembly plugins: the wasmtime engine, the guest ABI
+  backends/lua/       Lua plugins: the sandbox; vm/ compiles Lua 5.4 as C++
+  bindgen/            rust.cpp, lua.cpp: bindings for plugin authors
+sdk/
+  rust/forge-sdk      the Rust plugin SDK (a crate)
+  lua/forge.lua       the Lua plugin API, for lua-language-server
+tools/forge-bindgen   bindings from shared libraries
+cmake/
+  Forge.cmake, forge/ the helpers for your project (libraries, rust, lua)
+  build/              forge's own build: wasmtime, Lua sources, warnings, install
+examples/
+  embedded            services in the application; Rust and Lua plugins
+  libraries           services in shared libraries; Rust and Lua plugins
+  lua                 Lua plugins only: no Rust needed
+tests/                sdk/, core/, wasm/ (plugins in WAT), lua/
+docs/                 guest ABI (wasm), Lua plugins, security
 ```

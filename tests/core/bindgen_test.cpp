@@ -1,0 +1,87 @@
+// Bindings for plugin authors, generated from a registry: Rust modules for the
+// forge-sdk crate, and Lua definitions for lua-language-server.
+
+#include <forge/bindgen.hpp>
+#include <forge/registry.hpp>
+
+#include <doctest/doctest.h>
+
+#include <string>
+
+namespace {
+
+struct counter {
+    int64_t n = 0;
+    int64_t bump(int64_t by) { return n += by; }
+    std::string name() const { return "counter"; }
+    void log(const forge::args& /*args*/) { }
+    bool type(bool self) const { return self; } // Rust keywords as names
+};
+
+void register_counter(forge::registrar& r)
+{
+    r.service<counter>("counter")
+        .method<&counter::bump>("bump", {"by"})
+        .method<&counter::name>("name", {}, forge::any_thread)
+        .method<&counter::log>("log", {"args"})
+        .method<&counter::type>("type", {"self"});
+}
+
+} // namespace
+
+TEST_CASE("Rust bindings")
+{
+    forge::Registry registry;
+    registry.add_library("app", register_counter);
+    const std::string rs = forge::rust_bindings(registry);
+
+    CHECK(rs.find("pub mod counter {") != std::string::npos);
+    CHECK(rs.find("#[link(wasm_import_module = \"counter\")]") != std::string::npos);
+    CHECK(rs.find("#[link_name = \"bump(i64)->i64\"]") != std::string::npos);
+    CHECK(rs.find("pub fn bump(by: i64) -> Result<i64>") != std::string::npos);
+    CHECK(rs.find("pub fn name() -> Result<String>") != std::string::npos);
+    CHECK(rs.find("pub fn log(args: impl Args) -> Result<()>") != std::string::npos);
+    // Keywords: raw identifiers, or renamed when they cannot be raw.
+    CHECK(rs.find("pub fn r#type(self_: bool) -> Result<bool>") != std::string::npos);
+}
+
+namespace {
+
+struct lua_words {
+    int64_t until(int64_t end) const { return end; } // Lua keywords as names
+    double half(double x) const { return x / 2; }
+};
+
+void register_lua_words(forge::registrar& r)
+{
+    r.service<lua_words>("words")
+        .method<&lua_words::until>("until", {"end"})
+        .method<&lua_words::half>("half", {"x"}, forge::any_thread);
+    r.service<lua_words>("string").method<&lua_words::half>("half", {"x"}); // a standard library's name
+}
+
+} // namespace
+
+TEST_CASE("Lua definitions")
+{
+    forge::Registry registry;
+    registry.add_library("app", register_counter);
+    registry.add_library("lua", register_lua_words);
+    const std::string lua = forge::lua_definitions(registry);
+
+    CHECK(lua.starts_with("---@meta\n"));
+    CHECK(lua.find("---@class forge.services.counter\ncounter = {}") != std::string::npos);
+    CHECK(lua.find("---@param by integer\n---@return integer\nfunction counter.bump(by) end") != std::string::npos);
+    CHECK(lua.find("---@return string\nfunction counter.name() end") != std::string::npos);
+    CHECK(lua.find("---@param ... integer|number|boolean|string\nfunction counter.log(...) end") != std::string::npos);
+    CHECK(lua.find("---@param self boolean\n---@return boolean\nfunction counter.type(self) end") != std::string::npos);
+    CHECK(lua.find("---`words.half` (callable from workers)") != std::string::npos);
+    // Keywords: renamed parameters, bracketed methods.
+    CHECK(lua.find("---@param end_ integer\n---@return integer\nwords[\"until\"] = function(end_) end")
+          != std::string::npos);
+    // A service named like a standard library is no global: forge.services only.
+    CHECK(lua.find("local forge_service_string = {}") != std::string::npos);
+    CHECK(lua.find("function forge_service_string.half(x) end") != std::string::npos);
+    CHECK(lua.find("---@class forge.services\n---@field counter forge.services.counter\n") != std::string::npos);
+    CHECK(lua.find("---@field string forge.services.string\n") != std::string::npos);
+}

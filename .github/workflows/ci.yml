@@ -14,7 +14,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # GCC 16 has C++26 reflection: everything, examples/libraries included.
+  # Forge needs C++26 static reflection: GCC 16 (MSVC and Clang have none yet),
+  # on Linux and on Windows.
   linux-gcc:
     name: Linux GCC 16 (${{ matrix.preset }})
     runs-on: ubuntu-24.04
@@ -22,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        preset: [ci, embedded-only]
+        preset: [ci, embedded-only, kernel-only]
     steps:
       - uses: actions/checkout@v4
       - name: Tools
@@ -35,43 +36,50 @@ jobs:
           path: |
             .cpm-cache
             ~/.cargo/registry
-          key: cpm-${{ runner.os }}-gcc-${{ hashFiles('cmake/ForgeDependencies.cmake', 'tests/CMakeLists.txt', 'examples/**/CMakeLists.txt') }}
+          key: cpm-${{ runner.os }}-gcc-${{ hashFiles('cmake/build/wasmtime.cmake', 'cmake/build/lua.cmake', 'tests/CMakeLists.txt', 'examples/**/CMakeLists.txt') }}
       - name: Configure, build, test
         run: cmake --workflow --preset ${{ matrix.preset }}
 
-  # Compilers without reflection: the runtime, the builder API and the
-  # embedded example must still build and pass.
-  windows-msvc:
-    name: Windows MSVC
+  # Windows with GCC 16 (MSYS2 UCRT64), natively rather than cross-compiled
+  # from Linux: the tests and examples run, and the Windows-only code (DLL
+  # loading, MinGW linking, wasmtime for x86_64-pc-windows-gnu) is built.
+  windows-gcc:
+    name: Windows GCC 16 (MSYS2 UCRT64, ${{ matrix.preset }})
     runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [ci, embedded-only, kernel-only]
+    defaults:
+      run:
+        shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
-      - uses: ilammy/msvc-dev-cmd@v1
-      - uses: dtolnay/rust-toolchain@stable
+      # Rust's GNU toolchain: wasmtime is linked into a MinGW program.
+      - name: Rust (x86_64-pc-windows-gnu)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --target wasm32-unknown-unknown
+          rustup default stable-x86_64-pc-windows-gnu
+      - uses: msys2/setup-msys2@v2
         with:
-          targets: wasm32-unknown-unknown
+          msystem: UCRT64
+          update: true
+          path-type: inherit # cargo, from the step above
+          pacboy: >-
+            gcc:p
+            cmake:p
+            ninja:p
+      - name: Tools
+        run: gcc --version && cmake --version && cargo --version
       - uses: actions/cache@v4
         with:
-          path: .cpm-cache
-          key: cpm-${{ runner.os }}-msvc-${{ hashFiles('cmake/ForgeDependencies.cmake', 'tests/CMakeLists.txt') }}
+          path: |
+            .cpm-cache
+            ~/.cargo/registry
+          key: cpm-${{ runner.os }}-gcc-${{ hashFiles('cmake/build/wasmtime.cmake', 'cmake/build/lua.cmake', 'tests/CMakeLists.txt', 'examples/**/CMakeLists.txt') }}
       - name: Configure, build, test
-        run: cmake --workflow --preset ci
-
-  macos-clang:
-    name: macOS Clang
-    runs-on: macos-14
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - run: brew install ninja
-      - uses: actions/cache@v4
-        with:
-          path: .cpm-cache
-          key: cpm-${{ runner.os }}-clang-${{ hashFiles('cmake/ForgeDependencies.cmake', 'tests/CMakeLists.txt') }}
-      - name: Configure, build, test
-        run: cmake --workflow --preset ci
+        run: cmake --workflow --preset ${{ matrix.preset }}
 
   lint:
     name: Formatting and Rust lints

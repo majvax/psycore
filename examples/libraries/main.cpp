@@ -1,6 +1,6 @@
 // Services in shared libraries: the host loads native libraries (written with
 // C++26 reflection here, see log/ and store/), then sandboxed plugins that use
-// them.
+// them, in Rust (wasm) and Lua.
 //
 //   forge-example-libraries [library_dir] [plugin_dir]
 

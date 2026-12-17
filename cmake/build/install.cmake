@@ -41,10 +41,12 @@ if(TARGET forge)
 endif()
 
 install(FILES cmake/Forge.cmake DESTINATION "${FORGE_INSTALL_CMAKEDIR}" COMPONENT forge_development)
+install(DIRECTORY cmake/forge DESTINATION "${FORGE_INSTALL_CMAKEDIR}" COMPONENT forge_development)
+install(FILES sdk/lua/forge.lua DESTINATION "${CMAKE_INSTALL_DATADIR}/forge/lua" COMPONENT forge_development)
 install(DIRECTORY sdk/rust/forge-sdk DESTINATION "${CMAKE_INSTALL_DATADIR}/forge/rust" COMPONENT forge_development
         PATTERN "target" EXCLUDE PATTERN "Cargo.lock" EXCLUDE)
 
-configure_package_config_file(cmake/forgeConfig.cmake.in "${PROJECT_BINARY_DIR}/forgeConfig.cmake"
+configure_package_config_file(cmake/build/forgeConfig.cmake.in "${PROJECT_BINARY_DIR}/forgeConfig.cmake"
     INSTALL_DESTINATION "${FORGE_INSTALL_CMAKEDIR}"
     PATH_VARS CMAKE_INSTALL_LIBDIR CMAKE_INSTALL_DATADIR
 )

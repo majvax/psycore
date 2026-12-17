@@ -3,6 +3,8 @@
 
 #include <forge/service.hpp>
 
+#include "fake_host.hpp"
+
 #include <doctest/doctest.h>
 
 #include <cstring>
@@ -11,104 +13,8 @@
 
 namespace {
 
-struct fake_host {
-    struct method {
-        std::string name;
-        std::vector<uint8_t> params;
-        std::vector<std::string> names;
-        uint8_t result;
-        uint32_t flags;
-        forge_method_fn fn;
-    };
-    struct service {
-        std::string name;
-        void* instance;
-        void (*destroy)(void*);
-        std::vector<method> methods;
-    };
-    std::vector<service> services;
-
-    ~fake_host()
-    {
-        for (auto& s : services) {
-            s.destroy(s.instance);
-        }
-    }
-
-    forge_registrar registrar()
-    {
-        return {FORGE_ABI_VERSION, this, nullptr,
-                [](void* host, const char* name, void* instance, void (*destroy)(void*)) {
-                    auto& self = *static_cast<fake_host*>(host);
-                    for (const auto& s : self.services) {
-                        if (s.name == name) {
-                            return -1;
-                        }
-                    }
-                    self.services.push_back({name, instance, destroy, {}});
-                    return static_cast<int32_t>(self.services.size() - 1);
-                },
-                [](void* host, int32_t svc, const char* name, const forge_signature* sig, forge_method_fn fn) {
-                    auto& self = *static_cast<fake_host*>(host);
-                    method m{name, {sig->params, sig->params + sig->param_count}, {}, sig->result, sig->flags, fn};
-                    for (uint32_t i = 0; i < sig->param_count; ++i) {
-                        m.names.emplace_back(sig->param_names[i]);
-                    }
-                    self.services[static_cast<size_t>(svc)].methods.push_back(std::move(m));
-                    return 0;
-                }};
-    }
-
-    const method& find(std::string_view s, std::string_view m) const
-    {
-        for (const auto& svc : services) {
-            for (const auto& meth : svc.methods) {
-                if (svc.name == s && meth.name == m) {
-                    return meth;
-                }
-            }
-        }
-        throw std::runtime_error("no such method");
-    }
-
-    void* instance(std::string_view s) const
-    {
-        for (const auto& svc : services) {
-            if (svc.name == s) {
-                return svc.instance;
-            }
-        }
-        return nullptr;
-    }
-};
-
-// One call through a thunk, as a host makes it.
-struct call_result {
-    forge_value value{};
-    std::string str;
-    std::string error;
-    bool failed = false;
-};
-
-call_result invoke(const fake_host& host, std::string_view s, std::string_view m, std::vector<forge_value> args)
-{
-    call_result out;
-    forge_call call{
-        "tester",
-        args.data(),
-        args.size(),
-        {},
-        &out,
-        [](void* ctx, const char* data, size_t len) { static_cast<call_result*>(ctx)->str.assign(data, len); },
-        [](void* ctx, const char* msg, size_t len) {
-            auto& r = *static_cast<call_result*>(ctx);
-            r.failed = true;
-            r.error.assign(msg, len);
-        }};
-    host.find(s, m).fn(host.instance(s), &call);
-    out.value = call.result;
-    return out;
-}
+using forge_test::fake_host;
+using forge_test::invoke;
 
 struct calculator {
     int64_t base = 0;
@@ -217,4 +123,60 @@ TEST_CASE("values convert only without loss")
     CHECK_FALSE(forge::as<int32_t>(big).has_value());
     CHECK(forge::to_string(forge::value{std::string_view("x")}) == "x");
     CHECK(std::format("{}", forge::value{true}) == "true");
+}
+
+namespace {
+
+int64_t square(int64_t x)
+{
+    return x * x;
+}
+
+std::string join(const forge::args& a)
+{
+    std::string out;
+    for (const forge::value& v : a) {
+        out += forge::to_string(v);
+    }
+    return out;
+}
+
+struct base_counter {
+    int64_t n = 0;
+    int64_t bump() { return ++n; }
+};
+
+struct derived_counter : base_counter {
+    int64_t twice() { return 2 * bump(); }
+};
+
+} // namespace
+
+TEST_CASE("services of plain functions have no object")
+{
+    fake_host host;
+    const forge_registrar r = host.registrar();
+    REQUIRE(forge::run_library_init(&r, [](forge::registrar& reg) {
+                reg.service("math").function<&square>("square", {"x"}, forge::any_thread).function<&join>("join");
+            })
+            == 0);
+    CHECK(host.instance("math") == nullptr);
+    CHECK(host.find("math", "square").flags == FORGE_METHOD_ANY_THREAD);
+    CHECK(host.find("math", "square").names == std::vector<std::string>{"x"});
+    CHECK(invoke(host, "math", "square", {forge::to_abi(int64_t{7})}).value.as.i64 == 49);
+    CHECK(invoke(host, "math", "join", {forge::to_abi(1), forge::to_abi("a")}).str == "1a");
+}
+
+TEST_CASE("a service's methods may come from its base classes")
+{
+    fake_host host;
+    const forge_registrar r = host.registrar();
+    REQUIRE(forge::run_library_init(&r, [](forge::registrar& reg) {
+                reg.service<derived_counter>("counter")
+                    .method<&derived_counter::bump>("bump") // declared in base_counter
+                    .method<&derived_counter::twice>("twice");
+            })
+            == 0);
+    CHECK(invoke(host, "counter", "bump", {}).value.as.i64 == 1);
+    CHECK(invoke(host, "counter", "twice", {}).value.as.i64 == 4);
 }

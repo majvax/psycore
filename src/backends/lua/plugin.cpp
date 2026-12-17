@@ -1,0 +1,1018 @@
+#include <forge/runtime.hpp>
+#include <forge/version.hpp>
+
+#include "backends/lua/backend.hpp"
+#include "backends/lua/names.hpp"
+#include "backends/lua/vm/lua.hpp"
+#include "kernel/log_util.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <exception>
+#include <format>
+#include <limits>
+#include <optional>
+#include <string_view>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+// Lua's API macros (lua_pop, lua_pushcfunction...) expand to unqualified names.
+using namespace forge::lua; // NOLINT(google-build-using-namespace)
+
+namespace forge::detail {
+
+namespace {
+
+using steady = std::chrono::steady_clock;
+
+// VM instructions between two budget checks (fuel, deadline).
+constexpr int hook_step = 1000;
+// Registry field: the table of hooks the chunk returned.
+constexpr const char* hooks_key = "forge.hooks";
+
+class lua_plugin;
+
+// One Lua state: a plugin's main one, or one of its workers'. Found from any
+// of its threads (coroutines) through LUA_EXTRASPACE.
+struct state {
+    lua_plugin* plugin = nullptr;
+    bool worker = false;
+    bool loading = true; // running the chunk's top level
+    bool closing = false; // lua_close: finalizers may run, but reach nothing outside
+    lua_State* L = nullptr;
+
+    // Memory, counted by the allocator.
+    size_t used = 0;
+    size_t limit = 0;
+    bool refused = false; // the allocator refused memory during the current call
+
+    // The budget of the current call from the host.
+    std::optional<uint64_t> fuel;
+    std::optional<steady::time_point> deadline;
+    enum class stop : uint8_t { none, fuel, time } stopped = stop::none;
+
+    uint32_t match_steps = 0; // pattern matching steps since the budget was last charged
+
+    std::string warning; // pieces of a warning being put together
+
+    state() = default;
+    state(const state&) = delete;
+    state& operator=(const state&) = delete;
+    state(state&&) = delete;
+    state& operator=(state&&) = delete;
+    ~state() { close(); }
+
+    void close() noexcept;
+};
+
+state& state_of(lua_State* L)
+{
+    return **static_cast<state**>(lua_getextraspace(L));
+}
+
+// ---------------------------------------------------------------- errors
+
+// Raises `message` as a Lua error, with the position of the calling Lua code
+// in front ("plugin.lua:12: ..."), like luaL_error but for any std::string.
+int raise(lua_State* L, std::string_view message)
+{
+    luaL_where(L, 1);
+    lua_pushlstring(L, message.data(), message.size());
+    lua_concat(L, 2);
+    return lua_error(L);
+}
+
+// The text of an error object, without running any of its metamethods.
+std::string error_text(lua_State* L, int idx)
+{
+    if (lua_type(L, idx) == LUA_TSTRING || lua_type(L, idx) == LUA_TNUMBER) {
+        size_t len = 0;
+        const char* s = lua_tolstring(L, idx, &len);
+        return {s, len};
+    }
+    return std::format("(error object is a {} value)", luaL_typename(L, idx));
+}
+
+// A C function as Lua calls it: C++ exceptions become Lua errors. (Lua is
+// compiled as C++: its own errors are exceptions too, which pass through.)
+template <lua_CFunction F>
+int guarded(lua_State* L)
+{
+    try {
+        return F(L);
+    } catch (const std::exception& e) {
+        return raise(L, e.what());
+    }
+}
+
+// Runs body(L) in protected mode, on L's stack. Returns a Lua status; on
+// failure the error object is on the top of the stack.
+template <class F>
+int trampoline(lua_State* L)
+{
+    F& body = *static_cast<F*>(lua_touserdata(L, 1));
+    lua_settop(L, 0);
+    try {
+        body(L);
+    } catch (const std::exception& e) {
+        return raise(L, e.what());
+    }
+    return 0;
+}
+
+template <class F>
+int protect(lua_State* L, F&& body)
+{
+    using body_t = std::remove_reference_t<F>;
+    if (lua_checkstack(L, 2) == 0) {
+        return LUA_ERRMEM; // no error object
+    }
+    lua_pushcfunction(L, &trampoline<body_t>); // a light C function: no allocation
+    lua_pushlightuserdata(L, static_cast<void*>(&body));
+    return lua_pcall(L, 1, 0, 0);
+}
+
+// Never reached when every API call is protected; a last resort that leaves
+// the state through a C++ exception instead of abort().
+int panic(lua_State* L)
+{
+    throw plugin_error(std::format("unprotected Lua error: {}", error_text(L, -1)));
+}
+
+// ---------------------------------------------------------------- limits
+
+void* allocate(void* ud, void* ptr, size_t osize, size_t nsize) noexcept
+{
+    auto& s = *static_cast<state*>(ud);
+    const size_t old = ptr != nullptr ? osize : 0; // without a block, osize is the object's kind
+    if (nsize == 0) {
+        std::free(ptr); // NOLINT(cppcoreguidelines-no-malloc)
+        s.used -= std::min(s.used, old);
+        return nullptr;
+    }
+    if (nsize > old && nsize - old > s.limit - std::min(s.limit, s.used)) {
+        s.refused = true;
+        return nullptr; // over the limit: a memory error in Lua
+    }
+    void* p = std::realloc(ptr, nsize); // NOLINT(cppcoreguidelines-no-malloc)
+    if (p == nullptr) {
+        return nsize <= old ? ptr : nullptr; // Lua requires shrinking to succeed
+    }
+    s.used = s.used - std::min(s.used, old) + nsize;
+    return p;
+}
+
+void budget_hook(lua_State* L, lua_Debug* /*ar*/)
+{
+    state& s = state_of(L);
+    if (s.stopped == state::stop::none) {
+        if (s.fuel) {
+            if (*s.fuel <= hook_step) {
+                s.stopped = state::stop::fuel;
+            } else {
+                *s.fuel -= hook_step;
+            }
+        }
+        if (s.stopped == state::stop::none && s.deadline && steady::now() >= *s.deadline) {
+            s.stopped = state::stop::time;
+        }
+        if (s.stopped == state::stop::none) {
+            if (lua_gethookcount(L) != hook_step) {
+                lua_sethook(L, budget_hook, LUA_MASKCOUNT, hook_step); // back to normal (see below)
+            }
+            return;
+        }
+    }
+    // Spent. From now on this thread raises on every instruction, so a pcall
+    // can catch the error but run nothing after it: it reaches the host.
+    lua_sethook(L, budget_hook, LUA_MASKCOUNT, 1);
+    luaL_error(L, "%s", s.stopped == state::stop::fuel ? "out of fuel" : "time limit exceeded");
+}
+
+// Why a protected call failed; pops the error object (if any).
+std::string failure(state& s, int status)
+{
+    std::string message = status == LUA_ERRMEM && lua_gettop(s.L) == 0 ? "" : error_text(s.L, -1);
+    if (lua_gettop(s.L) > 0) {
+        lua_pop(s.L, 1);
+    }
+    switch (s.stopped) {
+    case state::stop::fuel: return "out of fuel (Limits::fuel_per_call)";
+    case state::stop::time: return "time limit exceeded (Limits::call_timeout)";
+    case state::stop::none: break;
+    }
+    // The auxiliary library's buffers (string.rep, table.concat...) raise a
+    // plain "not enough memory" error when the allocator refuses them.
+    if (status == LUA_ERRMEM || (s.refused && message.ends_with("not enough memory"))) {
+        return "out of memory (Limits::max_memory_bytes)";
+    }
+    return message.empty() ? "unknown error" : message;
+}
+
+// ---------------------------------------------------------------- values
+
+std::string_view lua_type_of(uint8_t type)
+{
+    switch (type) {
+    case FORGE_TYPE_I32:
+    case FORGE_TYPE_I64: return "integer";
+    case FORGE_TYPE_F64: return "number";
+    case FORGE_TYPE_BOOL: return "boolean";
+    case FORGE_TYPE_STR: return "string";
+    default: return "value";
+    }
+}
+
+void push_value(lua_State* L, const forge_value& v)
+{
+    switch (v.type) {
+    case FORGE_TYPE_I32: lua_pushinteger(L, v.as.i32); break;
+    case FORGE_TYPE_I64: lua_pushinteger(L, v.as.i64); break;
+    case FORGE_TYPE_F64: lua_pushnumber(L, v.as.f64); break;
+    case FORGE_TYPE_BOOL: lua_pushboolean(L, v.as.b ? 1 : 0); break;
+    case FORGE_TYPE_STR: lua_pushlstring(L, v.as.str.data, v.as.str.len); break;
+    default: lua_pushnil(L); break;
+    }
+}
+
+class lua_plugin final : public plugin {
+public:
+    lua_plugin(plugin_host& h, std::string name, std::string_view source);
+    ~lua_plugin() override;
+    lua_plugin(const lua_plugin&) = delete;
+    lua_plugin& operator=(const lua_plugin&) = delete;
+    lua_plugin(lua_plugin&&) = delete;
+    lua_plugin& operator=(lua_plugin&&) = delete;
+
+    [[nodiscard]] std::string_view type() const override { return "lua"; }
+    std::optional<int32_t> call(std::string_view hook) override;
+    [[nodiscard]] const std::string& last_error() const override { return error_; }
+    int32_t deliver(int32_t event, std::span<const forge_value> args) override;
+    [[nodiscard]] bool busy() const override { return depth_ > 0; }
+    [[nodiscard]] bool has_worker() const override { return has_worker_; }
+    std::unique_ptr<plugin_worker> make_worker() override;
+
+    // For the Lua side.
+    [[nodiscard]] plugin_host& owner() const { return host_; }
+    [[nodiscard]] const Limits& limits() const { return host_.config().limits; }
+    [[nodiscard]] const std::vector<const Service*>& allowed() const { return allowed_; }
+    void subscribed(int32_t id, std::string name) { names_.try_emplace(id, std::move(name)); }
+
+    // A new state running the chunk. Throws plugin_error.
+    std::unique_ptr<state> open(bool worker);
+
+private:
+    plugin_host& host_;
+    std::string source_;
+    std::vector<const Service*> allowed_;
+    std::unique_ptr<state> main_;
+    std::unordered_map<int32_t, std::string> names_; // events it subscribed to, by id
+    std::string error_;
+    int depth_ = 0;
+    bool has_worker_ = false;
+};
+
+// Gives a state its budget for one call from the host.
+void arm(state& s) noexcept
+{
+    const Limits& l = s.plugin->limits();
+    s.stopped = state::stop::none;
+    s.refused = false;
+    s.fuel = l.fuel_per_call;
+    s.deadline.reset();
+    if (l.call_timeout) {
+        s.deadline = steady::now() + *l.call_timeout;
+    }
+    if (s.L != nullptr && (s.fuel || s.deadline)) {
+        lua_sethook(s.L, budget_hook, LUA_MASKCOUNT, hook_step);
+    }
+}
+
+// Before a call from the host, near its memory limit: a full collection, so
+// that the garbage of earlier calls does not make this one fail (the core
+// collects before giving up an allocation, the auxiliary library's buffers do
+// not). No Lua code runs: plugins have no finalizers.
+void relieve(state& s) noexcept
+{
+    if (s.L == nullptr || s.used < s.limit / 4 * 3) {
+        return;
+    }
+    if (protect(s.L, [](lua_State* L) { lua_gc(L, LUA_GCCOLLECT); }) != LUA_OK && lua_gettop(s.L) > 0) {
+        lua_pop(s.L, 1);
+    }
+}
+
+// Before a call from the host.
+void prepare(state& s) noexcept
+{
+    relieve(s);
+    arm(s);
+}
+
+void state::close() noexcept
+{
+    if (L == nullptr) {
+        return;
+    }
+    closing = true;
+    arm(*this); // pending to-be-closed variables (__close) are bounded too
+    try {
+        lua_close(L);
+    } catch (...) { // NOLINT(bugprone-empty-catch): the state is gone either way
+    }
+    L = nullptr;
+}
+
+// Strings handed to the host, checked against Limits::max_string_bytes.
+std::string_view host_string(lua_State* L, int idx, const Limits& limits)
+{
+    size_t len = 0;
+    const char* s = lua_tolstring(L, idx, &len);
+    if (len > limits.max_string_bytes) {
+        raise(L, std::format("string of {} bytes exceeds the limit ({})", len, limits.max_string_bytes));
+    }
+    return {s, len};
+}
+
+// Argument `idx` (number `n` for messages) as a value of `type`.
+forge_value to_param(lua_State* L, int idx, int n, uint8_t type, const Limits& limits, std::string_view where,
+                     std::string_view param)
+{
+    auto bad = [&](std::string_view why) {
+        raise(L, std::format("bad argument #{} ({}) to '{}' ({})", n, param, where, why));
+    };
+    const int t = lua_type(L, idx);
+    auto expected = [&] { bad(std::format("{} expected, got {}", lua_type_of(type), lua_typename(L, t))); };
+    forge_value v{type, {}};
+    switch (type) {
+    case FORGE_TYPE_I32:
+    case FORGE_TYPE_I64: {
+        if (t != LUA_TNUMBER) {
+            expected();
+        }
+        int ok = 0;
+        const lua_Integer i = lua_tointegerx(L, idx, &ok);
+        if (ok == 0) {
+            bad("number has no integer representation");
+        }
+        if (type == FORGE_TYPE_I64) {
+            v.as.i64 = i;
+        } else {
+            if (i < std::numeric_limits<int32_t>::min() || i > std::numeric_limits<int32_t>::max()) {
+                bad("integer out of the i32 range");
+            }
+            v.as.i32 = static_cast<int32_t>(i);
+        }
+        break;
+    }
+    case FORGE_TYPE_F64:
+        if (t != LUA_TNUMBER) {
+            expected();
+        }
+        v.as.f64 = lua_tonumber(L, idx);
+        break;
+    case FORGE_TYPE_BOOL:
+        if (t != LUA_TBOOLEAN) {
+            expected();
+        }
+        v.as.b = lua_toboolean(L, idx) != 0;
+        break;
+    case FORGE_TYPE_STR: {
+        if (t != LUA_TSTRING) {
+            expected();
+        }
+        const std::string_view s = host_string(L, idx, limits);
+        v.as.str = {s.data(), s.size()};
+        break;
+    }
+    default: bad("unsupported parameter type"); break;
+    }
+    return v;
+}
+
+// A variadic argument (or an event's): integer -> i64, float -> f64, boolean, string.
+forge_value to_any(lua_State* L, int idx, int n, const Limits& limits, std::string_view where)
+{
+    forge_value v{};
+    switch (lua_type(L, idx)) {
+    case LUA_TNUMBER:
+        if (lua_isinteger(L, idx) != 0) {
+            v.type = FORGE_TYPE_I64;
+            v.as.i64 = lua_tointeger(L, idx);
+        } else {
+            v.type = FORGE_TYPE_F64;
+            v.as.f64 = lua_tonumber(L, idx);
+        }
+        break;
+    case LUA_TBOOLEAN:
+        v.type = FORGE_TYPE_BOOL;
+        v.as.b = lua_toboolean(L, idx) != 0;
+        break;
+    case LUA_TSTRING: {
+        v.type = FORGE_TYPE_STR;
+        const std::string_view s = host_string(L, idx, limits);
+        v.as.str = {s.data(), s.size()};
+        break;
+    }
+    default:
+        raise(L, std::format("bad argument #{} to '{}' (number, boolean or string expected, got {})", n, where,
+                             luaL_typename(L, idx)));
+    }
+    return v;
+}
+
+// Arguments first..top as variadic values.
+std::vector<forge_value> to_values(lua_State* L, int first, const Limits& limits, std::string_view where)
+{
+    const int count = lua_gettop(L) - first + 1;
+    if (count > 0 && static_cast<uint32_t>(count) > limits.max_variadic_args) {
+        raise(L, std::format("{}: {} arguments exceed the limit ({})", where, count, limits.max_variadic_args));
+    }
+    std::vector<forge_value> values;
+    values.reserve(static_cast<size_t>(std::max(count, 0)));
+    for (int i = 0; i < count; ++i) {
+        values.push_back(to_any(L, first + i, i + 1, limits, where));
+    }
+    return values;
+}
+
+// Refuses anything reaching outside the state while it is being closed.
+state& usable(lua_State* L, std::string_view what)
+{
+    state& s = state_of(L);
+    if (s.closing) {
+        raise(L, std::format("{}: the plugin is being unloaded", what));
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------- services
+
+// upvalues: the Service, the Method, the service's table (for colon calls).
+int call_method(lua_State* L)
+{
+    const auto& service = *static_cast<const Service*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const auto& method = *static_cast<const Method*>(lua_touserdata(L, lua_upvalueindex(2)));
+    const std::string where = std::format("{}.{}", service.name, method.name);
+    state& s = usable(L, where);
+    const Limits& limits = s.plugin->limits();
+    const Signature& sig = method.signature;
+
+    // service:method(...) works as well as service.method(...).
+    const int first = lua_rawequal(L, 1, lua_upvalueindex(3)) != 0 ? 2 : 1;
+    std::vector<forge_value> args;
+    if (sig.variadic()) {
+        args = to_values(L, first, limits, where);
+    } else {
+        const int given = lua_gettop(L) - first + 1;
+        if (given != static_cast<int>(sig.params.size())) {
+            return raise(L, std::format("{} takes {} argument{}, got {}", where, sig.params.size(),
+                                        sig.params.size() == 1 ? "" : "s", given));
+        }
+        args.reserve(sig.params.size());
+        for (size_t i = 0; i < sig.params.size(); ++i) {
+            const int n = static_cast<int>(i) + 1;
+            args.push_back(to_param(L, first + n - 1, n, sig.params[i], limits, where, sig.names[i]));
+        }
+    }
+
+    // The kernel checks and makes the call; this only moves values in and out.
+    const call_result r =
+        invoke(*s.plugin, limits, service, method, args, s.worker ? call_site::worker : call_site::main);
+    if (!r.ok()) {
+        return raise(L, r.error());
+    }
+    if (sig.result == FORGE_TYPE_VOID) {
+        return 0;
+    }
+    push_value(L, r.value());
+    return 1;
+}
+
+// forge.services, the service globals and their require entries. Leaves
+// nothing on the stack.
+void open_services(lua_State* L, const std::vector<const Service*>& services)
+{
+    lua_getglobal(L, "forge");
+    lua_getfield(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
+    lua_createtable(L, 0, static_cast<int>(services.size())); // forge.services
+    for (const Service* service : services) {
+        lua_createtable(L, 0, static_cast<int>(service->methods.size()));
+        const int table = lua_gettop(L);
+        for (const Method& method : service->methods) {
+            lua_pushlightuserdata(L, const_cast<Service*>(service)); // NOLINT: only read back as const
+            lua_pushlightuserdata(L, const_cast<Method*>(&method)); // NOLINT: only read back as const
+            lua_pushvalue(L, table);
+            lua_pushcclosure(L, &guarded<call_method>, 3);
+            lua_setfield(L, table, method.name.c_str());
+        }
+        if (!lua_reserved_global(service->name) && !lua_keyword(service->name)) {
+            lua_pushvalue(L, table);
+            lua_setglobal(L, service->name.c_str());
+            lua_pushvalue(L, table);
+            lua_setfield(L, -4, service->name.c_str()); // package.loaded
+        }
+        lua_setfield(L, -2, service->name.c_str()); // forge.services
+    }
+    lua_setfield(L, -3, "services");
+    lua_pop(L, 2);
+}
+
+// ---------------------------------------------------------------- the forge module
+
+int forge_subscribe(lua_State* L)
+{
+    state& s = usable(L, "forge.subscribe");
+    const std::string_view name = host_string(L, (luaL_checktype(L, 1, LUA_TSTRING), 1), s.plugin->limits());
+    if (s.worker) {
+        return raise(L, "forge.subscribe: not from a worker");
+    }
+    Events& events = s.plugin->owner().events();
+    const int32_t id = events.intern(name);
+    events.subscribe(id, s.plugin);
+    s.plugin->subscribed(id, std::string(name));
+    lua_pushinteger(L, id);
+    return 1;
+}
+
+int forge_unsubscribe(lua_State* L)
+{
+    state& s = usable(L, "forge.unsubscribe");
+    const std::string_view name = host_string(L, (luaL_checktype(L, 1, LUA_TSTRING), 1), s.plugin->limits());
+    if (s.worker) {
+        return raise(L, "forge.unsubscribe: not from a worker");
+    }
+    Events& events = s.plugin->owner().events();
+    events.unsubscribe(events.intern(name), s.plugin);
+    return 0;
+}
+
+int forge_emit(lua_State* L)
+{
+    state& s = usable(L, "forge.emit");
+    const Limits& limits = s.plugin->limits();
+    const std::string_view name = host_string(L, (luaL_checktype(L, 1, LUA_TSTRING), 1), limits);
+    const std::vector<forge_value> values = to_values(L, 2, limits, "forge.emit");
+    Events& events = s.plugin->owner().events();
+    events.post(events.intern(name), values);
+    return 0;
+}
+
+int forge_spawn(lua_State* L)
+{
+    state& s = usable(L, "forge.spawn");
+    const Limits& limits = s.plugin->limits();
+    const std::string_view job = host_string(L, (luaL_checktype(L, 1, LUA_TSTRING), 1), limits);
+    std::string_view input;
+    if (!lua_isnoneornil(L, 2)) {
+        input = host_string(L, (luaL_checktype(L, 2, LUA_TSTRING), 2), limits);
+    }
+    if (s.worker) {
+        return raise(L, "forge.spawn: not from a worker");
+    }
+    if (s.loading) {
+        return raise(L, "forge.spawn: not while the plugin loads (spawn from on_load or later)");
+    }
+    if (!s.plugin->has_worker()) {
+        return raise(L, "forge.spawn: the plugin has no worker function");
+    }
+    lua_pushinteger(L, s.plugin->owner().spawn(*s.plugin, std::string(job), std::string(input)));
+    return 1;
+}
+
+// print(...) and forge.log(level, ...): tab-separated, like print.
+std::string log_line(lua_State* L, int first, const Limits& limits)
+{
+    std::string line;
+    for (int i = first; i <= lua_gettop(L); ++i) {
+        size_t len = 0;
+        const char* s = luaL_tolstring(L, i, &len);
+        if (i > first) {
+            line += '\t';
+        }
+        line.append(s, len);
+        lua_pop(L, 1);
+        if (line.size() > limits.max_string_bytes) {
+            raise(L, std::format("log line exceeds the limit ({} bytes)", limits.max_string_bytes));
+        }
+    }
+    return line;
+}
+
+int forge_print(lua_State* L)
+{
+    state& s = state_of(L);
+    log(s.plugin->owner().log(), log_level::info, "[{}] {}", s.plugin->name(), log_line(L, 1, s.plugin->limits()));
+    return 0;
+}
+
+int forge_log(lua_State* L)
+{
+    state& s = state_of(L);
+    static constexpr std::array<std::string_view, 5> levels{"trace", "debug", "info", "warn", "error"};
+    size_t len = 0;
+    const char* level = luaL_checklstring(L, 1, &len);
+    const auto it = std::ranges::find(levels, std::string_view(level, len));
+    if (it == levels.end()) {
+        return raise(L, "forge.log: the level must be trace, debug, info, warn or error");
+    }
+    log(s.plugin->owner().log(), static_cast<log_level>(it - levels.begin()), "[{}] {}", s.plugin->name(),
+        log_line(L, 2, s.plugin->limits()));
+    return 0;
+}
+
+// require(name): a standard library, "forge", or a service it may use.
+int forge_require(lua_State* L)
+{
+    const char* name = luaL_checkstring(L, 1);
+    lua_getfield(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
+    if (lua_getfield(L, -1, name) == LUA_TNIL) {
+        return raise(L, std::format("module '{}' not found (plugins can require the standard libraries, 'forge' "
+                                    "and the services they may use)",
+                                    name));
+    }
+    return 1;
+}
+
+// load(chunk [, chunkname [, mode [, env]]]), always in text mode: bytecode
+// can break the VM's invariants, so it is never loaded.
+int text_only_load(lua_State* L)
+{
+    lua_settop(L, std::max(lua_gettop(L), 3));
+    lua_pushliteral(L, "t");
+    lua_replace(L, 3);
+    lua_pushvalue(L, lua_upvalueindex(1)); // the original load
+    lua_insert(L, 1);
+    lua_call(L, lua_gettop(L) - 1, LUA_MULTRET);
+    return lua_gettop(L);
+}
+
+// setmetatable(t, mt), refusing finalizers: Lua runs __gc with debug hooks
+// off, so neither the time limit nor fuel could stop one (and it may run
+// during any allocation). An object is only marked for finalization if its
+// metatable has __gc when it is set, and plugins can set metatables nowhere
+// else (no debug library, no userdata), so this closes it for good.
+int no_finalizer_setmetatable(lua_State* L)
+{
+    if (lua_type(L, 2) == LUA_TTABLE) {
+        lua_pushliteral(L, "__gc");
+        if (lua_rawget(L, 2) != LUA_TNIL) {
+            return raise(L, "setmetatable: __gc metamethods are not available to plugins");
+        }
+        lua_pop(L, 1);
+    }
+    lua_pushvalue(L, lua_upvalueindex(1)); // the original setmetatable
+    lua_insert(L, 1);
+    lua_call(L, lua_gettop(L) - 1, LUA_MULTRET);
+    return lua_gettop(L);
+}
+
+void warn(void* ud, const char* message, int tocont) noexcept
+{
+    auto& s = *static_cast<state*>(ud);
+    try {
+        s.warning += message;
+        if (tocont != 0) {
+            return;
+        }
+        std::string text = std::exchange(s.warning, {});
+        if (!text.starts_with('@')) { // control messages ("@on", "@off")
+            log(s.plugin->owner().log(), log_level::warn, "[{}] {}", s.plugin->name(), text);
+        }
+    } catch (...) { // NOLINT(bugprone-empty-catch): a warning is not worth failing for
+    }
+}
+
+void open_libraries(lua_State* L, state& s)
+{
+    static const std::array<luaL_Reg, 6> libraries{{
+        {LUA_GNAME, luaopen_base},
+        {LUA_COLIBNAME, luaopen_coroutine},
+        {LUA_MATHLIBNAME, luaopen_math},
+        {LUA_STRLIBNAME, luaopen_string},
+        {LUA_TABLIBNAME, luaopen_table},
+        {LUA_UTF8LIBNAME, luaopen_utf8},
+    }};
+    for (const luaL_Reg& lib : libraries) {
+        luaL_requiref(L, lib.name, lib.func, 1);
+        lua_pop(L, 1);
+    }
+
+    // Nothing that reads files; no bytecode in or out.
+    lua_pushnil(L);
+    lua_setglobal(L, "dofile");
+    lua_pushnil(L);
+    lua_setglobal(L, "loadfile");
+    lua_getglobal(L, "load");
+    lua_pushcclosure(L, text_only_load, 1);
+    lua_setglobal(L, "load");
+    lua_getglobal(L, "setmetatable");
+    lua_pushcclosure(L, no_finalizer_setmetatable, 1);
+    lua_setglobal(L, "setmetatable");
+    lua_getglobal(L, LUA_STRLIBNAME);
+    lua_pushnil(L);
+    lua_setfield(L, -2, "dump");
+    lua_pop(L, 1);
+    // Deterministic, like the rest of the sandbox: entropy comes from a service.
+    lua_getglobal(L, LUA_MATHLIBNAME);
+    lua_getfield(L, -1, "randomseed");
+    lua_pushinteger(L, 0);
+    lua_call(L, 1, 0);
+    lua_pop(L, 1);
+
+    lua_pushcfunction(L, &guarded<forge_print>);
+    lua_setglobal(L, "print");
+    lua_pushcfunction(L, &guarded<forge_require>);
+    lua_setglobal(L, "require");
+
+    // The forge module.
+    static const std::array<luaL_Reg, 6> functions{{
+        {"subscribe", &guarded<forge_subscribe>},
+        {"unsubscribe", &guarded<forge_unsubscribe>},
+        {"emit", &guarded<forge_emit>},
+        {"spawn", &guarded<forge_spawn>},
+        {"log", &guarded<forge_log>},
+        {nullptr, nullptr},
+    }};
+    lua_createtable(L, 0, static_cast<int>(functions.size()) + 4);
+    luaL_setfuncs(L, functions.data(), 0);
+    lua_pushstring(L, s.plugin->name().c_str());
+    lua_setfield(L, -2, "name");
+    lua_pushboolean(L, s.worker ? 1 : 0);
+    lua_setfield(L, -2, "worker");
+    lua_pushliteral(L, FORGE_VERSION_STRING);
+    lua_setfield(L, -2, "version");
+    lua_getfield(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
+    lua_pushvalue(L, -2);
+    lua_setfield(L, -2, "forge");
+    lua_pop(L, 1);
+    lua_setglobal(L, "forge");
+}
+
+// The chunk, without a UTF-8 BOM, its first line commented out if it is a
+// "#!" line (as the stand-alone interpreter does).
+std::string chunk_source(std::string_view source)
+{
+    if (source.starts_with("\xEF\xBB\xBF")) {
+        source.remove_prefix(3);
+    }
+    std::string out;
+    if (source.starts_with('#')) {
+        out = "--";
+    }
+    out += source;
+    return out;
+}
+
+// ---------------------------------------------------------------- plugin
+
+lua_plugin::lua_plugin(plugin_host& h, std::string name, std::string_view source)
+    : plugin(std::move(name))
+    , host_(h)
+    , source_(chunk_source(source))
+    , allowed_(h.allowed_services(this->name()))
+{
+    try {
+        const running run(depth_);
+        main_ = open(false);
+    } catch (...) {
+        host_.events().forget(this); // it may have subscribed before failing
+        throw;
+    }
+}
+
+lua_plugin::~lua_plugin() = default;
+
+std::unique_ptr<state> lua_plugin::open(bool worker)
+{
+    auto s = std::make_unique<state>();
+    s->plugin = this;
+    s->worker = worker;
+    s->limit = static_cast<size_t>(std::min<uint64_t>(limits().max_memory_bytes, std::numeric_limits<size_t>::max()));
+    s->L = lua_newstate(allocate, s.get());
+    if (s->L == nullptr) {
+        throw plugin_error("out of memory (Limits::max_memory_bytes) creating its Lua state");
+    }
+    *static_cast<state**>(lua_getextraspace(s->L)) = s.get();
+    lua_atpanic(s->L, panic);
+    lua_setwarnf(s->L, warn, s.get());
+    arm(*s);
+
+    const std::string chunkname = std::format("={}.lua", name());
+    bool has_worker = false;
+    const int status = protect(s->L, [&](lua_State* L) {
+        open_libraries(L, *s);
+        open_services(L, allowed_);
+        if (luaL_loadbufferx(L, source_.data(), source_.size(), chunkname.c_str(), "t") != LUA_OK) {
+            lua_error(L); // the syntax error
+        }
+        lua_call(L, 0, 1);
+        if (lua_isnil(L, -1)) {
+            lua_pop(L, 1);
+            lua_newtable(L); // no hooks
+        } else if (!lua_istable(L, -1)) {
+            raise(L,
+                  std::format("the plugin must return a table of hooks (or nothing), not a {}", luaL_typename(L, -1)));
+        }
+        lua_getfield(L, -1, "worker");
+        has_worker = lua_isfunction(L, -1);
+        lua_pop(L, 1);
+        lua_setfield(L, LUA_REGISTRYINDEX, hooks_key);
+    });
+    if (status != LUA_OK) {
+        throw plugin_error(failure(*s, status));
+    }
+    s->loading = false;
+    if (!worker) {
+        has_worker_ = has_worker;
+    }
+    return s;
+}
+
+// What a hook returned: nothing, nil or true (0), false [, message] (1), or an integer.
+int32_t hook_result(lua_State* L, int first, int count, std::string& error, std::string_view hook)
+{
+    if (count == 0) {
+        return 0;
+    }
+    switch (lua_type(L, first)) {
+    case LUA_TNIL: return 0;
+    case LUA_TBOOLEAN:
+        if (lua_toboolean(L, first) != 0) {
+            return 0;
+        }
+        if (count > 1 && !lua_isnil(L, first + 1)) {
+            error = error_text(L, first + 1);
+        }
+        return 1;
+    case LUA_TNUMBER: {
+        int ok = 0;
+        const lua_Integer r = lua_tointegerx(L, first, &ok);
+        if (ok != 0 && r >= std::numeric_limits<int32_t>::min() && r <= std::numeric_limits<int32_t>::max()) {
+            return static_cast<int32_t>(r);
+        }
+        break;
+    }
+    default: break;
+    }
+    raise(L, std::format("hook {} returned a {} (expected nothing, true, false [, message] or an i32)", hook,
+                         luaL_typename(L, first)));
+    return 1;
+}
+
+std::optional<int32_t> lua_plugin::call(std::string_view hook)
+{
+    if (!valid_hook(hook)) {
+        throw plugin_error(std::format("invalid hook name '{}'", hook));
+    }
+    if (busy()) {
+        throw plugin_error(std::format("{}: re-entrant call to {}", name(), hook));
+    }
+    error_.clear();
+    const running run(depth_);
+    prepare(*main_);
+    bool found = false;
+    int32_t result = 0;
+    const int status = protect(main_->L, [&](lua_State* L) {
+        lua_getfield(L, LUA_REGISTRYINDEX, hooks_key);
+        lua_pushlstring(L, hook.data(), hook.size());
+        if (lua_gettable(L, -2) == LUA_TNIL) {
+            return;
+        }
+        found = true;
+        if (!lua_isfunction(L, -1)) {
+            raise(L, std::format("hook {} is a {}, not a function", hook, luaL_typename(L, -1)));
+        }
+        const int base = lua_gettop(L) - 1;
+        lua_call(L, 0, LUA_MULTRET);
+        result = hook_result(L, base + 1, lua_gettop(L) - base, error_, hook);
+    });
+    if (status != LUA_OK) {
+        throw plugin_error(failure(*main_, status));
+    }
+    if (!found) {
+        return std::nullopt;
+    }
+    return result;
+}
+
+int32_t lua_plugin::deliver(int32_t event, std::span<const forge_value> args)
+{
+    if (busy()) {
+        return 0;
+    }
+    const running run(depth_);
+    prepare(*main_);
+    int32_t handled = 0;
+    const int status = protect(main_->L, [&](lua_State* L) {
+        lua_getfield(L, LUA_REGISTRYINDEX, hooks_key);
+        if (lua_getfield(L, -1, "on_event") == LUA_TNIL) {
+            return;
+        }
+        luaL_checkstack(L, static_cast<int>(std::min<size_t>(args.size(), INT_MAX - 8)) + 2, "too many arguments");
+        if (auto it = names_.find(event); it != names_.end()) {
+            lua_pushlstring(L, it->second.data(), it->second.size());
+        } else if (event == host_.worker_event()) {
+            lua_pushliteral(L, "forge.worker");
+        } else {
+            lua_pushinteger(L, event);
+        }
+        for (const forge_value& v : args) {
+            push_value(L, v);
+        }
+        lua_call(L, static_cast<int>(args.size()) + 1, 1);
+        if (lua_type(L, -1) == LUA_TBOOLEAN) {
+            handled = lua_toboolean(L, -1) != 0 ? 1 : 0;
+        } else if (!lua_isnil(L, -1)) {
+            int ok = 0;
+            const lua_Integer r = lua_tointegerx(L, -1, &ok);
+            if (ok == 0 || r < std::numeric_limits<int32_t>::min() || r > std::numeric_limits<int32_t>::max()) {
+                raise(L, std::format("on_event returned a {} (expected a boolean, nothing or an i32)",
+                                     luaL_typename(L, -1)));
+            }
+            handled = static_cast<int32_t>(r);
+        }
+    });
+    if (status != LUA_OK) {
+        log(host_.log(), log_level::error, "Plugin {}: on_event: {}", name(), failure(*main_, status));
+        return 0;
+    }
+    return handled;
+}
+
+// ---------------------------------------------------------------- workers
+
+class lua_worker final : public plugin_worker {
+public:
+    explicit lua_worker(std::unique_ptr<state> s) : s_(std::move(s)) { }
+
+    outcome run(const std::string& job, const std::string& input) override
+    {
+        prepare(*s_);
+        std::string output;
+        const int status = protect(s_->L, [&](lua_State* L) {
+            lua_getfield(L, LUA_REGISTRYINDEX, hooks_key);
+            if (lua_getfield(L, -1, "worker") != LUA_TFUNCTION) {
+                raise(L, "the plugin has no worker function");
+            }
+            lua_pushlstring(L, job.data(), job.size());
+            lua_pushlstring(L, input.data(), input.size());
+            lua_call(L, 2, 1);
+            if (lua_type(L, -1) == LUA_TSTRING || lua_type(L, -1) == LUA_TNUMBER) {
+                output = host_string(L, -1, s_->plugin->limits());
+            } else if (!lua_isnil(L, -1)) {
+                raise(L, std::format("worker returned a {} (expected a string or nothing)", luaL_typename(L, -1)));
+            }
+        });
+        if (status != LUA_OK) {
+            // After running out of time, fuel or memory, start afresh.
+            const bool spent = s_->stopped != state::stop::none || status == LUA_ERRMEM;
+            return {false, failure(*s_, status), !spent};
+        }
+        return {true, std::move(output), true};
+    }
+
+private:
+    std::unique_ptr<state> s_;
+};
+
+std::unique_ptr<plugin_worker> lua_plugin::make_worker()
+{
+    return std::make_unique<lua_worker>(open(true));
+}
+
+class lua_backend final : public backend {
+public:
+    [[nodiscard]] std::string_view type() const override { return "lua"; }
+    [[nodiscard]] std::string_view extension() const override { return ".lua"; }
+
+    std::unique_ptr<plugin> load(plugin_host& h, std::string name, std::span<const uint8_t> bytes) override
+    {
+        const std::string_view source(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        return std::make_unique<lua_plugin>(h, std::move(name), source);
+    }
+};
+
+} // namespace
+
+std::unique_ptr<backend> make_lua_backend()
+{
+    return std::make_unique<lua_backend>();
+}
+
+} // namespace forge::detail
+
+// Called by Lua's pattern matcher at each step (see vm/vm.cpp): charges
+// the budget of the current call as the count hook does, every hook_step steps.
+void forge::lua::match_step(lua_State* L)
+{
+    detail::state& s = detail::state_of(L);
+    if (++s.match_steps >= detail::hook_step) {
+        s.match_steps = 0;
+        detail::budget_hook(L, nullptr);
+    }
+}

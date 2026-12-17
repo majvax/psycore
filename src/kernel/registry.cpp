@@ -1,10 +1,10 @@
 #include <forge/registry.hpp>
 #include <forge/version.hpp>
 
-#include "log_util.hpp"
+#include "kernel/log_util.hpp"
 
 #if FORGE_WITH_SHARED_LIBRARIES
-#include "platform/shared_library.hpp"
+#include "kernel/platform/shared_library.hpp"
 #endif
 
 #include <algorithm>

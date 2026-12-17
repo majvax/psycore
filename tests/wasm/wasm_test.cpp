@@ -102,7 +102,7 @@ struct fixture {
 TEST_CASE("plugins call services with scalars, strings and variadic arguments")
 {
     fixture f;
-    f.runtime.load_plugin("p", plugin(R"wat(
+    f.runtime.load_plugin("wasm", "p", plugin(R"wat(
       (data (i32.const 1024) "hello")
       (func (export "forge_on_load") (result i32)
         ;; add(40, 2) -> out at 0
@@ -129,7 +129,7 @@ TEST_CASE("plugins call services with scalars, strings and variadic arguments")
 TEST_CASE("a service's exception is an error value for the plugin")
 {
     fixture f;
-    f.runtime.load_plugin("p", plugin(R"wat(
+    f.runtime.load_plugin("wasm", "p", plugin(R"wat(
       (func (export "forge_on_load") (result i32)
         (local $status i64)
         (local.set $status (call $fail (i32.const 0)))
@@ -145,7 +145,7 @@ TEST_CASE("a service's exception is an error value for the plugin")
 TEST_CASE("plugins are confined to their memory")
 {
     fixture f;
-    f.runtime.load_plugin("p", plugin(R"wat(
+    f.runtime.load_plugin("wasm", "p", plugin(R"wat(
       (func (export "forge_bad_pointer") (result i32)
         (drop (call $take (i32.const 0xFFFFFF00) (i32.const 1000)))
         (i32.const 0))
@@ -170,12 +170,12 @@ TEST_CASE("plugins only link against the services they may use, with the right t
 {
     fixture f;
     CHECK_THROWS_AS(
-        f.runtime.load_plugin("unknown", wasm(R"wat((module (import "nope" "x()" (func (result i64)))))wat")),
+        f.runtime.load_plugin("wasm", "unknown", wasm(R"wat((module (import "nope" "x()" (func (result i64)))))wat")),
         forge::plugin_error);
-    CHECK_THROWS_AS(f.runtime.load_plugin("mistyped", wasm(R"wat((module
+    CHECK_THROWS_AS(f.runtime.load_plugin("wasm", "mistyped", wasm(R"wat((module
                         (import "probe" "add(i64,i64)->i64" (func (param i32 i32 i32) (result i64)))))wat")),
                     forge::plugin_error);
-    CHECK_THROWS_AS(f.runtime.load_plugin("renamed", wasm(R"wat((module
+    CHECK_THROWS_AS(f.runtime.load_plugin("wasm", "renamed", wasm(R"wat((module
                         (import "probe" "add(i32,i32)->i32" (func (param i32 i32 i32) (result i64)))))wat")),
                     forge::plugin_error);
     CHECK(f.runtime.plugins().empty());
@@ -184,8 +184,8 @@ TEST_CASE("plugins only link against the services they may use, with the right t
     config.allow_service = [](std::string_view plugin, std::string_view) { return plugin != "denied"; };
     fixture g(config);
     const auto uses_probe = plugin("");
-    CHECK_THROWS_AS(g.runtime.load_plugin("denied", uses_probe), forge::plugin_error);
-    g.runtime.load_plugin("allowed", uses_probe);
+    CHECK_THROWS_AS(g.runtime.load_plugin("wasm", "denied", uses_probe), forge::plugin_error);
+    g.runtime.load_plugin("wasm", "allowed", uses_probe);
     CHECK(g.runtime.has_plugin("allowed"));
     // Registering services after plugins are linked is refused.
     CHECK_THROWS_AS(g.runtime.registry().add_library("late", [](forge::registrar&) { }), forge::registry_error);
@@ -197,11 +197,11 @@ TEST_CASE("names and sizes are checked before anything runs")
     config.limits.max_module_bytes = 64;
     fixture f(config);
     const auto module = plugin("");
-    CHECK_THROWS_AS(f.runtime.load_plugin("big", module), forge::plugin_error);
-    CHECK_THROWS_AS(f.runtime.load_plugin("../escape", wasm("(module)")), forge::plugin_error);
-    CHECK_THROWS_AS(f.runtime.load_plugin("p", std::vector<uint8_t>{1, 2, 3}), forge::plugin_error);
-    f.runtime.load_plugin("p", wasm("(module)"));
-    CHECK_THROWS_AS(f.runtime.load_plugin("p", wasm("(module)")), forge::plugin_error); // taken
+    CHECK_THROWS_AS(f.runtime.load_plugin("wasm", "big", module), forge::plugin_error);
+    CHECK_THROWS_AS(f.runtime.load_plugin("wasm", "../escape", wasm("(module)")), forge::plugin_error);
+    CHECK_THROWS_AS(f.runtime.load_plugin("wasm", "p", std::vector<uint8_t>{1, 2, 3}), forge::plugin_error);
+    f.runtime.load_plugin("wasm", "p", wasm("(module)"));
+    CHECK_THROWS_AS(f.runtime.load_plugin("wasm", "p", wasm("(module)")), forge::plugin_error); // taken
 }
 
 TEST_CASE("fuel bounds every call")
@@ -210,7 +210,7 @@ TEST_CASE("fuel bounds every call")
     config.limits.fuel_per_call = 1'000'000;
     config.limits.call_timeout.reset();
     fixture f(config);
-    f.runtime.load_plugin("p", wasm(R"wat((module
+    f.runtime.load_plugin("wasm", "p", wasm(R"wat((module
       (func (export "forge_spin") (result i32) (loop (br 0)) (i32.const 0))
       (func (export "forge_ping") (result i32) (i32.const 5))))wat"));
     CHECK_THROWS_AS(f.runtime.call("p", "spin"), forge::plugin_error);
@@ -222,7 +222,7 @@ TEST_CASE("a call that runs too long is interrupted")
     forge::Config config = fixture::quiet();
     config.limits.call_timeout = std::chrono::milliseconds(50);
     fixture f(config);
-    f.runtime.load_plugin("p", wasm(R"wat((module
+    f.runtime.load_plugin("wasm", "p", wasm(R"wat((module
       (func (export "forge_spin") (result i32) (loop (br 0)) (i32.const 0))
       (func (export "forge_ping") (result i32) (i32.const 5))))wat"));
     const auto start = std::chrono::steady_clock::now();
@@ -231,8 +231,9 @@ TEST_CASE("a call that runs too long is interrupted")
     CHECK(f.runtime.call("p", "ping") == 5);
 
     // Instantiation (a start function) is bounded too.
-    CHECK_THROWS_AS(f.runtime.load_plugin("stuck", wasm(R"wat((module (func $s (loop (br 0))) (start $s)))wat")),
-                    forge::plugin_error);
+    CHECK_THROWS_AS(
+        f.runtime.load_plugin("wasm", "stuck", wasm(R"wat((module (func $s (loop (br 0))) (start $s)))wat")),
+        forge::plugin_error);
 }
 
 TEST_CASE("memory is limited per plugin")
@@ -240,19 +241,19 @@ TEST_CASE("memory is limited per plugin")
     forge::Config config = fixture::quiet();
     config.limits.max_memory_bytes = 1 << 20; // 16 pages
     fixture f(config);
-    f.runtime.load_plugin("p", plugin(R"wat(
+    f.runtime.load_plugin("wasm", "p", plugin(R"wat(
       (func (export "forge_grow_small") (result i32) (memory.grow (i32.const 4)))
       (func (export "forge_grow_big") (result i32) (memory.grow (i32.const 100)))
     )wat"));
     CHECK(f.runtime.call("p", "grow_small") == 1); // the old size in pages
     CHECK(f.runtime.call("p", "grow_big") == -1); // refused, not a crash
-    CHECK_THROWS_AS(f.runtime.load_plugin("huge", wasm("(module (memory 100))")), forge::plugin_error);
+    CHECK_THROWS_AS(f.runtime.load_plugin("wasm", "huge", wasm("(module (memory 100))")), forge::plugin_error);
 }
 
 TEST_CASE("events go both ways")
 {
     fixture f;
-    f.runtime.load_plugin("p", wasm(R"wat((module
+    f.runtime.load_plugin("wasm", "p", wasm(R"wat((module
       (import "forge" "subscribe" (func $subscribe (param i32 i32) (result i32)))
       (import "forge" "emit" (func $emit (param i32 i32 i32 i32)))
       (memory (export "memory") 1)
@@ -292,7 +293,7 @@ TEST_CASE("events go both ways")
 TEST_CASE("a plugin is never re-entered")
 {
     fixture f;
-    f.runtime.load_plugin("re", wasm(R"wat((module
+    f.runtime.load_plugin("wasm", "re", wasm(R"wat((module
       (import "probe" "reenter()->i32" (func $reenter (param i32) (result i64)))
       (memory (export "memory") 1)
       (global $heap (mut i32) (i32.const 32768))
@@ -313,7 +314,8 @@ TEST_CASE("workers run in their own instance, with only any-thread services")
     forge::Config config = fixture::quiet();
     config.worker_threads = 1;
     fixture f(config);
-    f.runtime.load_plugin("w", plugin(R"wat(
+    f.runtime.load_plugin("wasm", "w",
+                          plugin(R"wat(
       (data (i32.const 0) "job")
       (data (i32.const 8) "refused")
       (data (i32.const 16) "allowed")
@@ -335,7 +337,7 @@ TEST_CASE("workers run in their own instance, with only any-thread services")
         (drop (call $take (i32.wrap_i64 (local.get $bits)) (i32.wrap_i64 (i64.shr_u (local.get $bits) (i64.const 32)))))
         (i32.const 1))
     )wat",
-                                      R"wat(
+                                 R"wat(
       (import "forge" "spawn" (func $spawn (param i32 i32 i32 i32) (result i64)))
       (import "forge" "result" (func $result (param i32 i32)))
       (import "probe" "twice(i32)->i32" (func $twice (param i32 i32) (result i64)))
@@ -355,7 +357,7 @@ TEST_CASE("without workers, spawn fails instead of running")
     forge::Config config = fixture::quiet();
     config.worker_threads = 0;
     fixture f(config);
-    f.runtime.load_plugin("w", wasm(R"wat((module
+    f.runtime.load_plugin("wasm", "w", wasm(R"wat((module
       (import "forge" "spawn" (func $spawn (param i32 i32 i32 i32) (result i64)))
       (memory (export "memory") 1)
       (func (export "forge_worker") (param i32 i32 i32 i32) (result i32) (i32.const 0))
