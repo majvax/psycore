@@ -44,6 +44,32 @@
 
 namespace forge {
 
+// Where a plugin is on its way (architecture.md §4.1):
+//
+//     discovered → verified → resolved → loaded → started → stopped
+//                         ↘ rejected ↙
+enum class plugin_state : uint8_t {
+    discovered, // found, its manifest read
+    verified, // its signature checked (phase 7)
+    resolved, // it can be loaded: a backend, compatibility, services
+    rejected, // it can't: plugin_info::problem says why
+    loaded, // its backend instantiated it
+    started, // its on_load ran (Runtime::start, or loaded into a started runtime)
+    stopped, // its on_unload ran (Runtime::stop)
+};
+
+[[nodiscard]] std::string_view to_string(plugin_state state);
+
+// A plugin as Runtime::discover found it, or as Runtime::info shows it.
+struct plugin_info {
+    std::string id; // plugin.id, or local.<file stem>; empty if its manifest couldn't be read
+    std::string type; // its backend's type
+    std::filesystem::path path; // its package or file; empty if loaded from memory
+    std::shared_ptr<const forge::manifest> manifest; // null without one
+    plugin_state state = plugin_state::discovered;
+    std::string problem; // why it is rejected
+};
+
 class Runtime {
 public:
     explicit Runtime(Config config = {});
@@ -77,6 +103,7 @@ public:
     // docs/lua.md), loaded by the backend of its extension as
     // local.<file stem>, without a manifest.
     //
+    // A plugin loaded into a started runtime is started at once (on_load).
     // Throws plugin_error; the runtime is unchanged then.
     void load_plugin(const std::filesystem::path& path);
     // A plugin of type `type` from bytes your application trusts (an embedded
@@ -90,6 +117,17 @@ public:
     // A plugin from bytes with its manifest, checked as a package's is.
     void load_plugin(const manifest& m, std::span<const uint8_t> bytes);
     void load_plugin(const manifest& m, std::string_view source);
+
+    // What `path` holds, without running anything: every package in it (its
+    // subdirectories with a manifest) then, in development mode, its plugin
+    // files, in name order; or `path` itself if it is a package or a file.
+    // Each is resolved (load() will load it) or rejected, with the reason.
+    // Asks Config::policy.on_incompatible about those made for another
+    // version. Throws plugin_error if `path` can't be read.
+    [[nodiscard]] std::vector<plugin_info> discover(const std::filesystem::path& path) const;
+    // Loads a plugin discover() resolved (and started, if the runtime is).
+    // Throws plugin_error, also when it is not resolved.
+    void load(const plugin_info& info);
 
     // Loads every package in `dir` (its subdirectories) in name order, then,
     // in development mode, its plugin files (those with a backend's
@@ -133,6 +171,9 @@ public:
     // Its manifest, or null if it has none (development mode, or loaded from
     // memory without one). Throws plugin_error if there is no such plugin.
     [[nodiscard]] const manifest* plugin_manifest(std::string_view name) const;
+    // A loaded plugin's id, type, path, manifest and state (loaded, started,
+    // stopped); nullopt if there is no such plugin.
+    [[nodiscard]] std::optional<plugin_info> info(std::string_view id) const;
 
 private:
     struct impl;

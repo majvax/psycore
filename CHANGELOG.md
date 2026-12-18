@@ -93,6 +93,13 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
 
 ### Added
 
+- `Runtime::discover(path)`: what a directory or package holds, as
+  `forge::plugin_info` (id, type, path, manifest, state, why it is rejected),
+  without running anything; `Runtime::load(info)` loads one. Plugin states
+  (`forge::plugin_state`: discovered, verified, resolved, rejected, loaded,
+  started, stopped) and `Runtime::info(id)`.
+- A plugin loaded into a started runtime is started at once (`on_load`), and
+  `Runtime::start` starts each plugin once.
 - Packages: `Config::api_version`, compatibility ranges checked when a
   package loads, `forge::Policy` (`Config::policy`) with `on_incompatible`
   and `on_extension`, limits a manifest lowers (never raises), and imports

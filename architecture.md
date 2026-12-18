@@ -177,6 +177,10 @@ signature status, requested permissions) *without running anything*. That is
 what an installer UI shows. Then `Runtime::load(info, grants)`,
 `Runtime::unload(id)` and `Runtime::reload(id)`. `load_plugins(dir)` remains as
 the one-line convenience that runs the whole chain with the policy.
+*(Done in phase 5: `discover(path)` returns every package of a directory, or
+the one package or file `path` is; `load(info)` (grants come with phase 6);
+`unload_plugin(id)` and `reload_plugin(id)` keep their names. A loaded plugin
+is `loaded`, `started` or `stopped`: `Runtime::info(id)`.)*
 
 ### 4.2 One call path
 

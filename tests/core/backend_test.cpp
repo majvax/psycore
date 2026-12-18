@@ -648,6 +648,90 @@ TEST_CASE("packages: load_plugins, filters and reloading")
     CHECK(f.runtime.plugins() == std::vector<std::string>{"local.dev"});
 }
 
+TEST_CASE("lifecycle: discover shows what would load, without running anything")
+{
+    temp_dir dir;
+    package(dir, "a", "com.example.a", "[integration]\nservices = [\"probe\"]\n");
+    package(dir, "b", "com.example.b", "[compatibility]\nforge = \">=99\"\n");
+    package(dir, "c", "com.example.c", "[integration]\nservices = [\"nope\"]\n");
+    package(dir, "d", "com.example.d", "oops");
+    std::filesystem::create_directories(dir.path / "assets"); // no manifest: not a package
+    dir.write("dev.fake", "v1");
+    dir.write("Bad.fake", "v1");
+
+    fixture f;
+    const auto found = f.runtime.discover(dir.path);
+    REQUIRE(found.size() == 6);
+    CHECK(f.j.lines.empty()); // nothing loaded, nothing ran
+    const auto state = [&](size_t i) { return forge::to_string(found[i].state); };
+    CHECK(found[0].id == "com.example.a");
+    CHECK(state(0) == "resolved");
+    CHECK(found[0].type == "fake");
+    REQUIRE(found[0].manifest != nullptr);
+    CHECK(found[0].manifest->integration.services == std::vector<std::string>{"probe"});
+    CHECK(state(1) == "rejected");
+    CHECK(found[1].problem.contains("needs Forge >=99"));
+    CHECK(found[2].problem.contains("needs service nope"));
+    CHECK(found[3].id.empty());
+    CHECK(found[3].problem.contains("forge.toml"));
+    // Files after packages, in name order.
+    CHECK(found[4].id == "local.Bad");
+    CHECK(found[4].problem.contains("not a plugin id"));
+    CHECK(found[5].id == "local.dev");
+    CHECK(state(5) == "resolved");
+    CHECK(found[5].manifest == nullptr);
+
+    // A package or a file on its own.
+    CHECK(f.runtime.discover(dir.path / "a").size() == 1);
+    CHECK(f.runtime.discover(dir.path / "dev.fake").front().id == "local.dev");
+    CHECK_THROWS_AS((void)f.runtime.discover(dir.path / "nothing"), forge::plugin_error);
+
+    // Then load what the host chose.
+    f.runtime.load(found[0]);
+    CHECK(f.runtime.has_plugin("com.example.a"));
+    CHECK_THROWS_WITH_AS(f.runtime.load(found[1]), doctest::Contains("needs Forge"), forge::plugin_error);
+    // Discovered again now: already loaded.
+    CHECK(f.runtime.discover(dir.path / "a").front().problem.contains("already loaded"));
+    forge::plugin_info forged = found[5];
+    forged.state = forge::plugin_state::discovered;
+    CHECK_THROWS_WITH_AS(f.runtime.load(forged), doctest::Contains("not resolved"), forge::plugin_error);
+}
+
+TEST_CASE("lifecycle: states, and loading into a started runtime")
+{
+    temp_dir dir;
+    fixture f;
+    f.runtime.load_plugin(package(dir, "a", "com.example.a"));
+    auto info = f.runtime.info("com.example.a");
+    REQUIRE(info);
+    CHECK(info->state == forge::plugin_state::loaded);
+    CHECK(info->path == dir.path / "a");
+    CHECK(info->type == "fake");
+    REQUIRE(info->manifest != nullptr);
+    CHECK(info->manifest->plugin.id == "com.example.a");
+    CHECK_FALSE(f.runtime.info("com.example.none"));
+
+    f.runtime.start();
+    CHECK(f.runtime.info("com.example.a")->state == forge::plugin_state::started);
+    f.runtime.start(); // once
+    CHECK(std::ranges::count(f.j.lines, std::string("com.example.a on_load")) == 1);
+
+    // Loaded after start: started at once.
+    f.runtime.load_plugin("fake", "late", "v1");
+    CHECK(f.j.lines.back() == "late on_load");
+    CHECK(f.runtime.info("late")->state == forge::plugin_state::started);
+    CHECK(f.runtime.info("late")->path.empty());
+
+    f.runtime.stop();
+    CHECK(f.runtime.info("com.example.a")->state == forge::plugin_state::stopped);
+    CHECK(f.runtime.info("late")->state == forge::plugin_state::stopped);
+    // Not started: a new plugin is only loaded.
+    f.runtime.load_plugin("fake", "later", "v1");
+    CHECK(f.runtime.info("later")->state == forge::plugin_state::loaded);
+    f.runtime.start();
+    CHECK(f.runtime.info("later")->state == forge::plugin_state::started);
+}
+
 TEST_CASE("packages: from memory, with a manifest")
 {
     fixture f;

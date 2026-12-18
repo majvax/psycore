@@ -120,6 +120,26 @@ When a package loads, the runtime:
    symbolic link out of it is refused), and hands it to the backend, as
    `plugin.id`.
 
+### Discover, then load
+
+`discover` tells what a directory (or a package) holds without running
+anything: what an installer shows before the user agrees.
+
+```cpp
+for (const forge::plugin_info& p : runtime.discover("plugins")) {
+    if (p.state == forge::plugin_state::rejected) {
+        std::println("{}: {}", p.path.string(), p.problem);       // incompatible, unknown service...
+    } else if (user_accepts(p.id, p.manifest->permissions.required)) {
+        runtime.load(p);
+    }
+}
+```
+
+A plugin goes `discovered → resolved → loaded → started → stopped`, or
+`rejected` with the reason. `verified` (signatures) comes with phase 7.
+`runtime.info(id)` gives a loaded plugin's state, path and manifest. A plugin
+loaded into a started runtime is started at once (its `on_load` runs).
+
 `load_plugins(dir, filter)` loads each package in `dir` in name order;
 `filter` gets ids. A package that fails is logged and skipped.
 `reload_plugin(id)` reads the package again, which must still have the same id.
