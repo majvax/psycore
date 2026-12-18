@@ -105,6 +105,14 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
 
 ### Added
 
+- Signatures (`<forge/signing.hpp>`, `FORGE_SIGNING`, on by default):
+  Ed25519 keys (Monocypher, compiled into the runtime in its own namespace),
+  `forge.sig` over every file of a package (path, size, SHA-512), `<file>.sig`
+  for a single file, `TrustStore` (keys for plugins, libraries or both, with a
+  revocation hook), `verify_package` and `verify_file`: trusted, untrusted,
+  invalid or unsigned. `tools/forge-sign`: `keygen`, `sign`, `sign-file`,
+  `verify`.
+
 - Permissions, declared (docs/permissions.md). A service's own are scoped
   under its name (`user.write`); global ones (`networking`) are declared by
   the host (`Registry::declare_permission`) or a library

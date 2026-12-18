@@ -26,6 +26,7 @@ option(FORGE_BACKEND_LUA "Lua plugins (.lua), each in its own sandboxed Lua 5.4 
 option(FORGE_MANIFEST_TOML "Read plugin manifests written in TOML (forge.toml, with toml++)" ON)
 option(FORGE_MANIFEST_JSON "Read plugin manifests written in JSON (forge.json)" OFF)
 option(FORGE_MANIFEST_YAML "Read plugin manifests written in YAML (forge.yaml)" OFF)
+option(FORGE_SIGNING "Signed packages and libraries: Ed25519 with Monocypher, and the forge-sign tool" ON)
 option(FORGE_BUILD_BINDGEN "Build forge-bindgen (Rust bindings and Lua definitions from shared libraries)" ${FORGE_SHARED_LIBRARIES})
 option(FORGE_BUILD_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
 option(FORGE_BUILD_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
@@ -94,6 +95,7 @@ if(FORGE_BUILD_RUNTIME)
         src/kernel/plugin.cpp
         src/kernel/registry.cpp
         src/kernel/runtime.cpp
+        src/kernel/signing.cpp
         src/kernel/types.cpp
         # The schema: what bindings are generated from (JSON by glaze).
         src/schema/schema.cpp
@@ -109,6 +111,13 @@ if(FORGE_BUILD_RUNTIME)
     if(FORGE_MANIFEST_TOML)
         include("${PROJECT_SOURCE_DIR}/cmake/build/tomlplusplus.cmake")
         target_link_libraries(forge PRIVATE "$<BUILD_INTERFACE:tomlplusplus::tomlplusplus>")
+    endif()
+    if(FORGE_SIGNING)
+        include("${PROJECT_SOURCE_DIR}/cmake/build/monocypher.cmake")
+        target_sources(forge PRIVATE ${FORGE_MONOCYPHER_SOURCES})
+        target_include_directories(forge SYSTEM PRIVATE "$<BUILD_INTERFACE:${FORGE_MONOCYPHER_INCLUDE_DIR}>")
+        set_property(SOURCE src/kernel/signing.cpp TARGET_DIRECTORY forge APPEND PROPERTY
+                     COMPILE_DEFINITIONS "MONOCYPHER_CPP_NAMESPACE=forge_monocypher")
     endif()
     if(FORGE_BACKEND_WASM)
         include("${PROJECT_SOURCE_DIR}/cmake/build/wasmtime.cmake")
@@ -147,6 +156,17 @@ if(FORGE_BUILD_RUNTIME)
 endif()
 
 # ---------------------------------------------------------------- tools
+
+if(FORGE_BUILD_RUNTIME AND FORGE_SIGNING)
+    add_executable(forge-sign tools/forge-sign/main.cpp)
+    add_executable(forge::sign ALIAS forge-sign)
+    target_link_libraries(forge-sign PRIVATE forge::forge)
+    set_target_properties(forge-sign PROPERTIES EXPORT_NAME sign)
+    if(MINGW)
+        target_link_options(forge-sign PRIVATE -static)
+    endif()
+    forge_target_defaults(forge-sign)
+endif()
 
 if(FORGE_BUILD_RUNTIME AND FORGE_BUILD_BINDGEN)
     add_executable(forge-bindgen tools/forge-bindgen/main.cpp)
