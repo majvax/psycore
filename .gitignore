@@ -16,3 +16,4 @@ examples/*/plugins/Cargo.lock
 .cache/
 *.swp
 sdk/rust/forge-sdk/Cargo.lock
+sdk/rust/forge-sdk-macros/Cargo.lock

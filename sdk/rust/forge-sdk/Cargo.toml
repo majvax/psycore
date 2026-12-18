@@ -7,3 +7,4 @@ description = "Write sandboxed WebAssembly plugins for Forge host applications"
 publish = false
 
 [dependencies]
+forge-sdk-macros = { path = "../forge-sdk-macros" }

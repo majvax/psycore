@@ -96,6 +96,10 @@ jobs:
           targets: wasm32-unknown-unknown
           components: clippy, rustfmt
       - name: rustfmt
-        run: cargo fmt --manifest-path sdk/rust/forge-sdk/Cargo.toml --check
+        run: |
+          cargo fmt --manifest-path sdk/rust/forge-sdk/Cargo.toml --check
+          cargo fmt --manifest-path sdk/rust/forge-sdk-macros/Cargo.toml --check
       - name: clippy (forge-sdk)
         run: cargo clippy --manifest-path sdk/rust/forge-sdk/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+      - name: clippy (forge-sdk-macros)
+        run: cargo clippy --manifest-path sdk/rust/forge-sdk-macros/Cargo.toml -- -D warnings

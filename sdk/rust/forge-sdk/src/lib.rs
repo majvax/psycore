@@ -1,40 +1,50 @@
 //! Forge plugin SDK: write sandboxed WASM plugins that use services provided
 //! by a host application (or by native libraries it loads).
 //!
-//! Services are typed modules generated from the host's signatures
-//! (`forge-bindgen`, or `forge::write_rust_bindings` in the host), so a wrong
-//! call is a Rust compile error, and a plugin built against other services is
-//! refused when it is loaded:
+//! Services and events are generated from the host's declarations
+//! (`forge::write_rust_bindings` in the host, or `forge-bindgen`), so a wrong
+//! call, a wrong event handler or a wrong emit is a Rust compile error, and a
+//! plugin built against other services is refused when it is loaded:
 //!
 //! ```ignore
 //! use forge_sdk::prelude::*;
-//! use forge_sdk::services::kv;
+//! use forge_sdk::services::{AppTick, MyStatus, kv};
 //!
 //! #[derive(Default)]
 //! struct MyPlugin;
 //!
-//! impl Plugin for MyPlugin {
-//!     fn on_load(&mut self) -> Result<()> {
-//!         kv::set("greeting", "hello")?;
-//!         subscribe("app.tick")?;
-//!         Ok(())
-//!     }
-//!
-//!     fn on_event(&mut self, event: &Event) -> Result<i32> {
-//!         if event.is("app.tick") {
-//!             let n: i64 = kv::size()?;
-//!             emit("my.status", &("keys: ", n));
-//!         }
-//!         Ok(0) // not handled: the next subscriber gets it too
+//! #[plugin]
+//! impl MyPlugin {
+//!     // A handler: the plugin, then the event's arguments, typed.
+//!     #[on(AppTick)]
+//!     fn tick(&mut self, _dt: i64) -> Result<()> {
+//!         MyStatus::emit("keys", kv::size()?)
 //!     }
 //! }
 //!
-//! export_plugin!(MyPlugin);
+//! impl Plugin for MyPlugin {
+//!     fn on_load(&mut self) -> Result<()> {
+//!         kv::set("greeting", "hello")
+//!     }
+//! }
 //! ```
 //!
-//! Work in parallel goes to workers: [`spawn`] runs [`Plugin::worker`] on another
-//! thread, in another instance of the plugin (its own memory: only `input`
-//! goes over), and its end comes back as a "forge.worker" event ([`Event::worker`]).
+//! Work in parallel goes to tasks: functions marked [`task`] run on a worker
+//! thread, in another instance of the plugin (its own memory: only their
+//! arguments go over), and their result comes back to a continuation:
+//!
+//! ```ignore
+//! #[task]
+//! fn shout(text: String) -> Result<String> {
+//!     services::text::upper(&text)
+//! }
+//!
+//! shout::spawn(name)?.then(|me: &mut MyPlugin, shouted: Result<String>| { ... })?;
+//! ```
+//!
+//! The attributes only generate calls to the typed API below: without them,
+//! subscribe with `AppTick::on(Self::tick)` in `on_load`, and export the
+//! plugin with [`export_plugin!`].
 
 #![warn(missing_docs)]
 
@@ -212,133 +222,155 @@ tuple_args!(A B C D E F G H I J K L);
 
 // ------------------------------------------------------------------ events
 
-/// An event argument.
-#[derive(Debug, Clone, PartialEq)]
-#[allow(missing_docs)]
-pub enum Value {
-    I32(i32),
-    I64(i64),
-    F64(f64),
-    Bool(bool),
-    Str(String),
-}
+/// A declared event: generated for each event of the host and its libraries
+/// (a unit struct, named after the event: `app.tick` is `AppTick`), with an
+/// `emit` function taking its arguments.
+pub trait Event: 'static {
+    /// Its name.
+    const NAME: &'static str;
+    /// Its arguments, as a tuple of owned values.
+    type Args: codec::Decode + 'static;
 
-/// An event a plugin subscribed to (or a worker's end, "forge.worker").
-#[derive(Debug, Clone)]
-pub struct Event {
-    /// Its id, the same for every plugin during a run.
-    pub id: i32,
-    /// Its name, as subscribed to.
-    pub name: &'static str,
-    /// Its arguments.
-    pub args: Vec<Value>,
-}
-
-/// A worker's end: [`spawn`]'s task id, its job, and what it returned.
-#[derive(Debug, Clone)]
-pub struct WorkerDone<'a> {
-    /// The id [`spawn`] returned.
-    pub task: u64,
-    /// The job given to [`spawn`].
-    pub job: &'a str,
-    /// What [`Plugin::worker`] returned.
-    pub result: std::result::Result<&'a str, &'a str>,
-}
-
-impl Event {
-    /// Whether it is the event `name`.
-    pub fn is(&self, name: &str) -> bool {
-        self.name == name
+    /// Subscribes `handler`: from now on it gets every `Self` event, with the
+    /// plugin and the event's arguments: `fn tick(&mut self, dt: i64) ->
+    /// Result<()>` (or `Result<bool>`, `Result<i32>`: whether it handled it;
+    /// the next subscribers don't get a sent event it handled).
+    fn on<P: Plugin, H: Handler<P, Self::Args>>(handler: H) -> Result<Subscription> {
+        __private::subscribe::<P, Self, H>(handler)
     }
-    /// Argument `i` if it is a string.
-    pub fn str(&self, i: usize) -> Option<&str> {
-        match self.args.get(i) {
-            Some(Value::Str(s)) => Some(s),
-            _ => None,
+}
+
+/// An event handler: a function (or closure) of the plugin and of the
+/// event's arguments, returning `Result<()>`, `Result<bool>` or `Result<i32>`.
+pub trait Handler<P, Args>: 'static {
+    /// Calls it.
+    fn call(&mut self, plugin: &mut P, args: Args) -> Result<i32>;
+}
+
+/// What a handler returns: whether it handled the event.
+pub trait Handled {
+    /// Non-zero: handled.
+    fn handled(self) -> i32;
+}
+impl Handled for () {
+    fn handled(self) -> i32 {
+        0
+    }
+}
+impl Handled for bool {
+    fn handled(self) -> i32 {
+        self as i32
+    }
+}
+impl Handled for i32 {
+    fn handled(self) -> i32 {
+        self
+    }
+}
+
+macro_rules! handlers {
+    ($($a:ident)*) => {
+        impl<P, Func, R, $($a),*> Handler<P, ($($a,)*)> for Func
+        where
+            Func: FnMut(&mut P, $($a),*) -> Result<R> + 'static,
+            R: Handled,
+        {
+            #[allow(non_snake_case)]
+            fn call(&mut self, plugin: &mut P, ($($a,)*): ($($a,)*)) -> Result<i32> {
+                Ok(self(plugin, $($a),*)?.handled())
+            }
         }
-    }
-    /// Argument `i` if it is an i32.
-    pub fn i32(&self, i: usize) -> Option<i32> {
-        match self.args.get(i) {
-            Some(Value::I32(v)) => Some(*v),
-            _ => None,
-        }
-    }
-    /// Argument `i` if it is an i64 (or an i32).
-    pub fn i64(&self, i: usize) -> Option<i64> {
-        match self.args.get(i) {
-            Some(Value::I64(v)) => Some(*v),
-            Some(Value::I32(v)) => Some(*v as i64),
-            _ => None,
-        }
-    }
-    /// Argument `i` if it is an f64.
-    pub fn f64(&self, i: usize) -> Option<f64> {
-        match self.args.get(i) {
-            Some(Value::F64(v)) => Some(*v),
-            _ => None,
-        }
-    }
-    /// Argument `i` if it is a bool.
-    pub fn bool(&self, i: usize) -> Option<bool> {
-        match self.args.get(i) {
-            Some(Value::Bool(v)) => Some(*v),
-            _ => None,
-        }
-    }
-    /// For "forge.worker": the task that ended.
-    pub fn worker(&self) -> Option<WorkerDone<'_>> {
-        if !self.is("forge.worker") {
-            return None;
-        }
-        let output = self.str(3).unwrap_or("");
-        Some(WorkerDone {
-            task: self.i64(0)? as u64,
-            job: self.str(1)?,
-            result: if self.bool(2)? { Ok(output) } else { Err(output) },
-        })
+    };
+}
+handlers!();
+handlers!(A);
+handlers!(A B);
+handlers!(A B C);
+handlers!(A B C D);
+handlers!(A B C D E);
+handlers!(A B C D E F);
+handlers!(A B C D E F G);
+handlers!(A B C D E F G H);
+
+/// A handler subscribed with [`Event::on`]. Dropping it keeps the handler;
+/// [`Subscription::cancel`] removes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Subscription {
+    id: i32,
+    handler: i32,
+}
+
+impl Subscription {
+    /// No more events to this handler. An event costs nothing to the plugins
+    /// not subscribed to it: cancel frequent ones while they are not needed.
+    pub fn cancel(self) {
+        unsafe { __private::sys::unsubscribe(self.id) };
+        __private::handlers::remove(self.handler);
     }
 }
 
-/// Delivers the event `name` to this plugin's [`Plugin::on_event`] from now on.
-pub fn subscribe(name: &str) -> Result<i32> {
-    let id = unsafe { __private::sys::subscribe(name.as_ptr(), name.len()) };
-    if id < 0 {
-        return Err(Error::new(format!("cannot subscribe to {name}")));
+// ------------------------------------------------------------------ tasks
+
+/// A function that runs on a worker thread: declare one with [`task`],
+/// start it with its `spawn` (or [`spawn`]).
+pub trait Task: 'static {
+    /// Its name (the function's).
+    const NAME: &'static str;
+    /// Its arguments, as a tuple.
+    type Args: codec::Encode + codec::Decode;
+    /// What it returns.
+    type Output: codec::Encode + codec::Decode + 'static;
+    /// Runs it, on a worker: in an instance of its own (no plugin state), and
+    /// only services callable from any thread.
+    fn run(args: Self::Args) -> Result<Self::Output>;
+}
+
+pub use forge_sdk_macros::{on, plugin, task};
+
+/// Runs task `T` on a worker thread, with `args`. Its result goes to the
+/// continuation given to [`Pending::then`] (if it fails without one, the
+/// host logs it).
+pub fn spawn<T: Task>(args: T::Args) -> Result<Pending<T::Output>> {
+    __private::spawn(T::NAME, codec::encode(&args))
+}
+
+/// A task running on a worker, whose result is a `T`.
+#[must_use = "a task's result is lost without a continuation (then)"]
+pub struct Pending<T> {
+    task: u64,
+    handler: i32,
+    _result: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T: codec::Decode + 'static> Pending<T> {
+    /// The task's id.
+    pub fn id(&self) -> u64 {
+        self.task
     }
-    __private::name_event(id, name);
-    Ok(id)
-}
 
-/// No more deliveries of the event `name` to this plugin. An event costs
-/// nothing to the plugins not subscribed to it: unsubscribe from frequent ones
-/// while they are not needed.
-pub fn unsubscribe(name: &str) {
-    unsafe { __private::sys::unsubscribe(name.as_ptr(), name.len()) };
-}
-
-/// Posts the event `name` to everyone subscribed to it (plugins and host),
-/// delivered on the host's next pump; from a worker too.
-pub fn emit<A: Args + ?Sized>(name: &str, args: &A) {
-    let raw = args.to_raw_args();
-    unsafe { __private::sys::emit(name.as_ptr(), name.len(), raw.as_ptr(), raw.len()) };
-}
-
-/// Runs [`Plugin::worker`]`(job, input)` on a worker thread; its id. The end
-/// comes as a "forge.worker" event, without subscribing.
-pub fn spawn(job: &str, input: &str) -> Result<u64> {
-    let id = unsafe { __private::sys::spawn(job.as_ptr(), job.len(), input.as_ptr(), input.len()) };
-    if id < 0 {
-        return Err(Error::new(format!("cannot spawn {job}")));
+    /// Calls `then(plugin, result)` on the plugin when the task ends.
+    pub fn then<P: Plugin, F>(self, then: F) -> Result<()>
+    where
+        F: FnOnce(&mut P, Result<T>) -> Result<()> + 'static,
+    {
+        __private::handlers::continue_with::<P, T, F>(self.handler, then);
+        Ok(())
     }
-    Ok(id as u64)
+}
+
+/// Emits event `name` with `args` (encoded): what the generated `emit`
+/// functions call.
+#[doc(hidden)]
+pub fn emit_encoded(name: &str, args: &[u8]) -> Result<()> {
+    unsafe { __private::check(__private::sys::emit(name.as_ptr(), name.len(), args.as_ptr(), args.len())) }
 }
 
 // ------------------------------------------------------------------ plugins
 
 /// Implement this and export it with [`export_plugin!`].
 pub trait Plugin: Default + 'static {
-    /// After every plugin is loaded (the host's `Runtime::start`).
+    /// After every plugin is loaded (the host's `Runtime::start`): subscribe
+    /// to events here.
     fn on_load(&mut self) -> Result<()> {
         Ok(())
     }
@@ -346,41 +378,39 @@ pub trait Plugin: Default + 'static {
     fn on_unload(&mut self) -> Result<()> {
         Ok(())
     }
-    /// An event subscribed to: non-zero when handled (a sent event then goes
-    /// no further).
-    fn on_event(&mut self, _event: &Event) -> Result<i32> {
-        Ok(0)
-    }
-    /// Runs on a worker (see [`spawn`]), in an instance of its own: no `self`,
-    /// and only services callable from any thread.
-    fn worker(job: &str, _input: String) -> Result<String> {
-        Err(Error::new(format!("no worker for {job}")))
-    }
 }
 
-/// Exports the hooks of a [`Plugin`] type, and the allocator the host uses to
-/// hand data to the plugin.
+/// Exports the hooks of a [`Plugin`] type, and what the host uses to call it.
+/// [`plugin`] does it for you, and subscribes the handlers marked [`on`];
+/// without it, subscribe them in `on_load`.
+///
+/// ```ignore
+/// export_plugin!(MyPlugin);
+/// ```
 #[macro_export]
 macro_rules! export_plugin {
     ($ty:ty) => {
+        $crate::export_plugin!(@exports $ty, |_: &mut $ty| -> $crate::Result<()> { Ok(()) });
+    };
+    // Exports, with what subscribes its handlers before on_load.
+    (@exports $ty:ty, $subscribe:expr) => {
         const _: () = {
             static PLUGIN: $crate::__private::Slot<$ty> = $crate::__private::Slot::new();
 
             #[unsafe(no_mangle)]
             pub extern "C" fn forge_on_load() -> i32 {
-                PLUGIN.run(<$ty as $crate::Plugin>::on_load)
+                PLUGIN.run(|plugin: &mut $ty| {
+                    ($subscribe)(plugin)?;
+                    <$ty as $crate::Plugin>::on_load(plugin)
+                })
             }
             #[unsafe(no_mangle)]
             pub extern "C" fn forge_on_unload() -> i32 {
                 PLUGIN.run(<$ty as $crate::Plugin>::on_unload)
             }
             #[unsafe(no_mangle)]
-            pub extern "C" fn forge_on_event(event: i32, ptr: u32, len: u32, count: u32) -> i32 {
-                PLUGIN.run_event(event, ptr, len, count)
-            }
-            #[unsafe(no_mangle)]
-            pub extern "C" fn forge_worker(job: u32, job_len: u32, input: u32, input_len: u32) -> i32 {
-                $crate::__private::run_worker(<$ty as $crate::Plugin>::worker, job, job_len, input, input_len)
+            pub extern "C" fn forge_dispatch(handler: i32, ptr: u32, len: u32) -> i32 {
+                PLUGIN.dispatch(handler, ptr, len)
             }
             #[unsafe(no_mangle)]
             pub extern "C" fn forge_alloc(len: usize) -> *mut u8 {
@@ -635,6 +665,35 @@ pub mod codec {
             (**self).encode(out);
         }
     }
+
+    // Tuples: an event's or a task's arguments, encoded one after the other
+    // (like a record's fields).
+    macro_rules! tuples {
+        ($($a:ident)*) => {
+            impl<$($a: Encode),*> Encode for ($($a,)*) {
+                #[allow(non_snake_case, unused_variables)]
+                fn encode(&self, out: &mut Vec<u8>) {
+                    let ($($a,)*) = self;
+                    $($a.encode(out);)*
+                }
+            }
+            impl<$($a: Decode),*> Decode for ($($a,)*) {
+                #[allow(unused_variables)]
+                fn decode(r: &mut Reader<'_>) -> Result<Self> {
+                    Ok(($($a::decode(r)?,)*))
+                }
+            }
+        };
+    }
+    tuples!();
+    tuples!(A);
+    tuples!(A B);
+    tuples!(A B C);
+    tuples!(A B C D);
+    tuples!(A B C D E);
+    tuples!(A B C D E F);
+    tuples!(A B C D E F G);
+    tuples!(A B C D E F G H);
 }
 
 #[doc(hidden)]
@@ -648,78 +707,217 @@ pub mod __private {
         unsafe extern "C" {
             pub fn error(msg: *const u8, len: usize);
             pub fn result(data: *const u8, len: usize);
-            pub fn subscribe(name: *const u8, len: usize) -> i32;
-            pub fn unsubscribe(name: *const u8, len: usize);
-            pub fn emit(name: *const u8, len: usize, args: *const crate::RawValue, count: usize);
-            pub fn spawn(job: *const u8, job_len: usize, input: *const u8, input_len: usize) -> i64;
+            pub fn subscribe(name: *const u8, len: usize, handler: i32) -> i32;
+            pub fn unsubscribe(subscription: i32);
+            pub fn emit(name: *const u8, len: usize, args: *const u8, args_len: usize) -> u64;
+            pub fn spawn(
+                task: *const u8,
+                task_len: usize,
+                args: *const u8,
+                args_len: usize,
+                handler: i32,
+                out: *mut i64,
+            ) -> u64;
         }
     }
 
-    /// Event names by id: those subscribed to, and the worker's.
-    struct Names(UnsafeCell<Vec<(i32, &'static str)>>);
-    // SAFETY: a plugin instance is single-threaded (workers are other instances).
-    unsafe impl Sync for Names {}
-    static NAMES: Names = Names(UnsafeCell::new(Vec::new()));
+    /// What the host calls back through forge_dispatch: event handlers and
+    /// task continuations, by id. A plugin instance is single-threaded, and
+    /// the host never re-enters it, but a handler may add or remove others
+    /// while it runs.
+    pub mod handlers {
+        use super::{Result, report};
+        use std::any::Any;
+        use std::cell::UnsafeCell;
+        use std::collections::BTreeMap;
 
-    pub fn name_event(id: i32, name: &str) {
-        let names = unsafe { &mut *NAMES.0.get() };
-        if !names.iter().any(|(i, _)| *i == id) {
-            names.push((id, Box::leak(name.to_owned().into_boxed_str())));
+        type Callback = Box<dyn FnMut(&mut dyn Any, &[u8]) -> i32>;
+
+        struct Entry {
+            // Boxed: its address stays the same while the map changes. None
+            // for a task's whose continuation is not given yet.
+            callback: Option<Box<Callback>>,
+            live: bool,    // false once removed while it runs: dropped after
+            running: bool, // still true after a trap (the instance goes on)
+            task: bool,    // a task's: called once, then removed
         }
-    }
 
-    fn event_name(id: i32) -> &'static str {
-        let names = unsafe { &*NAMES.0.get() };
-        names.iter().find(|(i, _)| *i == id).map(|(_, n)| *n).unwrap_or("forge.worker")
-    }
-
-    /// Takes the event block `{ptr, len}` (records, then their strings) the
-    /// host wrote.
-    unsafe fn take_values(ptr: u32, len: u32, count: u32) -> Vec<crate::Value> {
-        use crate::Value;
-        if len == 0 {
-            return Vec::new();
+        struct Table {
+            next: i32,
+            entries: BTreeMap<i32, Entry>,
         }
-        let block = unsafe { take_bytes(ptr, len) };
-        let base = ptr as u64;
-        (0..count as usize)
-            .map(|i| {
-                let r = &block[i * 16..i * 16 + 16];
-                let ty = u32::from_le_bytes(r[0..4].try_into().unwrap());
-                let bits = u64::from_le_bytes(r[8..16].try_into().unwrap());
-                match ty {
-                    1 => Value::I32(bits as u32 as i32),
-                    2 => Value::I64(bits as i64),
-                    3 => Value::F64(f64::from_bits(bits)),
-                    4 => Value::Bool(bits != 0),
-                    _ => {
-                        let n = (bits >> 32) as usize;
-                        if n == 0 {
-                            return Value::Str(String::new());
-                        }
-                        let at = ((bits & 0xffff_ffff) - base) as usize;
-                        Value::Str(String::from_utf8_lossy(&block[at..at + n]).into_owned())
-                    }
+
+        struct Cell(UnsafeCell<Table>);
+        // SAFETY: a plugin instance is single-threaded.
+        unsafe impl Sync for Cell {}
+        static TABLE: Cell = Cell(UnsafeCell::new(Table { next: 0, entries: BTreeMap::new() }));
+
+        #[allow(clippy::mut_from_ref)]
+        fn table() -> &'static mut Table {
+            // SAFETY: single-threaded; no reference outlives the functions below,
+            // which never call a callback while holding one.
+            unsafe { &mut *TABLE.0.get() }
+        }
+
+        /// A new entry; its id.
+        pub fn add(callback: Option<Callback>, task: bool) -> i32 {
+            let t = table();
+            let id = t.next;
+            t.next = t.next.wrapping_add(1).max(0);
+            t.entries.insert(id, Entry { callback: callback.map(Box::new), live: true, running: false, task });
+            id
+        }
+
+        pub fn remove(id: i32) {
+            let t = table();
+            if let Some(e) = t.entries.get_mut(&id) {
+                if e.running {
+                    e.live = false; // dropped when it returns
+                } else {
+                    t.entries.remove(&id);
                 }
-            })
-            .collect()
+            }
+        }
+
+        /// Gives task continuation `id` its callback.
+        pub fn continue_with<P, T, F>(id: i32, then: F)
+        where
+            P: crate::Plugin,
+            T: crate::codec::Decode + 'static,
+            F: FnOnce(&mut P, Result<T>) -> Result<()> + 'static,
+        {
+            let mut then = Some(then);
+            let callback: Callback = Box::new(move |plugin, payload| {
+                let plugin = plugin.downcast_mut::<P>().expect("forge: the plugin's type");
+                let Some(then) = then.take() else { return 0 };
+                match then(plugin, super::task_outcome::<T>(payload)) {
+                    Ok(()) => 0,
+                    Err(e) => report(e, i32::MIN),
+                }
+            });
+            if let Some(e) = table().entries.get_mut(&id) {
+                e.callback = Some(Box::new(callback));
+            }
+        }
+
+        /// Calls entry `id` with `payload`: its result, 0 if it is gone.
+        pub fn call(id: i32, plugin: &mut dyn Any, payload: &[u8]) -> i32 {
+            let t = table();
+            let Some(entry) = t.entries.get_mut(&id) else { return 0 };
+            if !entry.live {
+                // Removed while it ran, and that call trapped.
+                t.entries.remove(&id);
+                return 0;
+            }
+            let Some(callback) = entry.callback.as_deref_mut() else {
+                // A task ended before a continuation was given (none will
+                // be): its failure goes to the host's log.
+                t.entries.remove(&id);
+                return match super::task_error(payload) {
+                    None => 0,
+                    Some(e) => report(e, i32::MIN),
+                };
+            };
+            // The host never re-enters the plugin: `running` still set is a
+            // call that trapped, and this one may go on.
+            entry.running = true;
+            let callback: *mut Callback = callback;
+            // SAFETY: the box stays where it is while `running` (remove only
+            // marks it), and no reference to the table is held across the call.
+            let result = unsafe { (*callback)(plugin, payload) };
+            let t = table();
+            if let Some(e) = t.entries.get_mut(&id) {
+                e.running = false;
+                if !e.live || e.task {
+                    t.entries.remove(&id);
+                }
+            }
+            result
+        }
     }
 
-    pub fn run_worker(
-        work: fn(&str, String) -> Result<String>,
-        job: u32,
-        job_len: u32,
-        input: u32,
-        input_len: u32,
-    ) -> i32 {
-        let job = unsafe { take_string([job, job_len]) };
-        let input = unsafe { take_string([input, input_len]) };
-        match work(&job, input) {
+    /// Subscribes `handler` to event `E`.
+    pub fn subscribe<P, E, H>(mut handler: H) -> Result<crate::Subscription>
+    where
+        P: crate::Plugin,
+        E: crate::Event + ?Sized,
+        H: crate::Handler<P, E::Args>,
+    {
+        let id = handlers::add(
+            Some(Box::new(move |plugin, payload| {
+                let plugin = plugin.downcast_mut::<P>().expect("forge: the plugin's type");
+                let result = crate::codec::decode::<E::Args>(payload).and_then(|args| handler.call(plugin, args));
+                match result {
+                    Ok(handled) => handled,
+                    Err(e) => report(e, i32::MIN),
+                }
+            })),
+            false,
+        );
+        let sub = unsafe { sys::subscribe(E::NAME.as_ptr(), E::NAME.len(), id) };
+        if sub < 0 {
+            handlers::remove(id);
+            return Err(Error::with_code(crate::code::NOT_FOUND, format!("unknown event '{}'", E::NAME)));
+        }
+        Ok(crate::Subscription { id: sub, handler: id })
+    }
+
+    /// Spawns task `name` with its encoded arguments.
+    pub fn spawn<T>(name: &str, args: Vec<u8>) -> Result<crate::Pending<T>> {
+        let handler = handlers::add(None, true);
+        let mut task: i64 = 0;
+        let status = unsafe { sys::spawn(name.as_ptr(), name.len(), args.as_ptr(), args.len(), handler, &mut task) };
+        if let Err(e) = unsafe { check(status) } {
+            handlers::remove(handler);
+            return Err(e);
+        }
+        Ok(crate::Pending { task: task as u64, handler, _result: std::marker::PhantomData })
+    }
+
+    /// A task's end, as the host writes it: 1 and the result, or 0, the
+    /// error's code and its message.
+    pub fn task_outcome<T: crate::codec::Decode>(payload: &[u8]) -> Result<T> {
+        if let Some(e) = task_error(payload) {
+            return Err(e);
+        }
+        crate::codec::decode(&payload[1..])
+    }
+
+    /// The error of a task's end, if it failed.
+    pub fn task_error(payload: &[u8]) -> Option<Error> {
+        let mut r = crate::codec::Reader::new(payload);
+        match r.flag() {
+            Ok(true) => return None,
+            Ok(false) => {}
+            Err(e) => return Some(e),
+        }
+        let code = match r.take(4) {
+            Ok(b) => i32::from_le_bytes(b.try_into().unwrap()),
+            Err(e) => return Some(e),
+        };
+        let message = r
+            .u32()
+            .and_then(|n| r.take(n as usize))
+            .map(|m| String::from_utf8_lossy(m).into_owned())
+            .unwrap_or_default();
+        Some(Error::with_code(code, message))
+    }
+
+    /// Runs task `T` (in a worker instance) on the host's bytes `{ptr, len}`:
+    /// 0 with its result, or an error code.
+    pub fn run_task<T: crate::Task>(ptr: u32, len: u32) -> i32 {
+        let args = unsafe { take_raw(ptr, len) };
+        let result = crate::codec::decode::<T::Args>(&args).and_then(T::run);
+        match result {
             Ok(out) => {
-                unsafe { sys::result(out.as_ptr(), out.len()) };
+                let bytes = crate::codec::encode(&out);
+                unsafe { sys::result(bytes.as_ptr(), bytes.len()) };
                 0
             }
-            Err(e) => report(e, 1),
+            Err(e) => {
+                let code = if e.code == 0 { crate::code::FAILED } else { e.code };
+                report(e, code)
+            }
         }
     }
 
@@ -758,18 +956,20 @@ pub mod __private {
         }
     }
 
+    /// The same, empty for no bytes.
+    pub unsafe fn take_raw(ptr: u32, len: u32) -> Vec<u8> {
+        if len == 0 { Vec::new() } else { unsafe { take_bytes(ptr, len) } }
+    }
+
     /// Takes a host-written encoded value `{ptr, len}` and decodes it.
     pub unsafe fn take_decoded<T: crate::codec::Decode>([ptr, len]: [u32; 2]) -> Result<T> {
-        let bytes = if len == 0 { Vec::new() } else { unsafe { take_bytes(ptr, len) } };
+        let bytes = unsafe { take_raw(ptr, len) };
         crate::codec::decode(&bytes)
     }
 
     /// Takes a host-written string `{ptr, len}`.
     pub unsafe fn take_string([ptr, len]: [u32; 2]) -> String {
-        if len == 0 {
-            return String::new();
-        }
-        let bytes = unsafe { take_bytes(ptr, len) };
+        let bytes = unsafe { take_raw(ptr, len) };
         String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     }
 
@@ -780,7 +980,7 @@ pub mod __private {
             s => {
                 // The error's code (4 bytes, little-endian), then its message.
                 let (ptr, len) = ((s >> 32) as u32, s as u32);
-                let bytes = if len == 0 { Vec::new() } else { unsafe { take_bytes(ptr, len) } };
+                let bytes = unsafe { take_raw(ptr, len) };
                 let (code, message) = match bytes.split_first_chunk::<4>() {
                     Some((code, message)) => (i32::from_le_bytes(*code), message),
                     None => (crate::code::FAILED, &bytes[..]),
@@ -806,21 +1006,17 @@ pub mod __private {
             unsafe { (*self.0.get()).get_or_insert_with(T::default) }
         }
 
-        pub fn run(&self, hook: fn(&mut T) -> Result<()>) -> i32 {
+        pub fn run(&self, hook: impl FnOnce(&mut T) -> Result<()>) -> i32 {
             match hook(self.plugin()) {
                 Ok(()) => 0,
                 Err(e) => report(e, 1),
             }
         }
 
-        /// The handler's result, or i32::MIN when it failed.
-        pub fn run_event(&self, event: i32, ptr: u32, len: u32, count: u32) -> i32 {
-            let args = unsafe { take_values(ptr, len, count) };
-            let event = crate::Event { id: event, name: event_name(event), args };
-            match self.plugin().on_event(&event) {
-                Ok(r) => r,
-                Err(e) => report(e, i32::MIN),
-            }
+        /// A handler's result (or a continuation's), i32::MIN when it failed.
+        pub fn dispatch(&self, handler: i32, ptr: u32, len: u32) -> i32 {
+            let payload = unsafe { take_raw(ptr, len) };
+            handlers::call(handler, self.plugin(), &payload)
         }
     }
 
@@ -830,7 +1026,7 @@ pub mod __private {
         }
     }
 
-    fn report(e: Error, status: i32) -> i32 {
+    pub(crate) fn report(e: Error, status: i32) -> i32 {
         unsafe { sys::error(e.message.as_ptr(), e.message.len()) };
         status
     }
@@ -839,7 +1035,8 @@ pub mod __private {
 /// Everything a plugin usually needs.
 pub mod prelude {
     pub use crate::{
-        Args, Error, Event, IntoValue, Plugin, Result, Value, code, emit, export_plugin, spawn, subscribe, unsubscribe,
+        Args, Error, Event, Handled, Handler, IntoValue, Pending, Plugin, Result, Subscription, Task, code,
+        export_plugin, on, plugin, spawn, task,
     };
 }
 
@@ -854,6 +1051,30 @@ mod tests {
         assert_eq!(encode(&vec![1i32, 2]), [2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);
         assert_eq!(decode::<Bytes>(&encode(&Bytes(vec![0, 255]))).unwrap(), Bytes(vec![0, 255]));
         assert_eq!(decode::<f64>(&encode(&1.5f64)).unwrap(), 1.5);
+    }
+
+    #[test]
+    fn tuples_are_fields_one_after_another() {
+        let args = (7i64, "hi".to_string(), Some(true));
+        let bytes = encode(&args);
+        assert_eq!(bytes, [7, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, b'h', b'i', 1, 1]);
+        assert_eq!(decode::<(i64, String, Option<bool>)>(&bytes).unwrap(), args);
+        assert!(encode(&()).is_empty());
+        assert!(decode::<()>(&[]).is_ok());
+        assert!(decode::<(i32,)>(&[1, 0, 0, 0, 0]).is_err()); // trailing
+    }
+
+    #[test]
+    fn task_outcomes() {
+        let mut ok = vec![1u8];
+        ok.extend(encode(&"done".to_string()));
+        assert_eq!(crate::__private::task_outcome::<String>(&ok).unwrap(), "done");
+        let mut failed = vec![0u8];
+        failed.extend(5i32.to_le_bytes());
+        failed.extend(encode(&"nope".to_string()));
+        let e = crate::__private::task_outcome::<String>(&failed).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), (5, "nope"));
+        assert!(crate::__private::task_error(&ok).is_none());
     }
 
     #[test]
