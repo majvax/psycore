@@ -8,6 +8,8 @@
 #include <forge/grants.hpp>
 #include <forge/log.hpp>
 #include <forge/policy.hpp>
+#include <forge/signing.hpp>
+#include <forge/version.hpp>
 
 #include <chrono>
 #include <cstddef>
@@ -73,7 +75,27 @@ struct Config {
     // manifest, so nothing to check them against: every service, every
     // permission. Off: load_plugin(file) refuses them, load_plugins skips
     // them.
+    //
+    // It also loads packages that are not signed (docs/signing.md), and
+    // shared libraries that are not, when require_signed_libraries is on.
     bool development_mode = false;
+
+    // The keys whose signatures this host trusts (forge/signing.hpp): for
+    // packages (trust_scope::plugins) and for shared libraries of services
+    // (trust_scope::libraries). Empty: no signature is trusted, so only
+    // development mode loads packages.
+    TrustStore trust;
+
+    // Registry::load_library (through this runtime's registry) loads only
+    // libraries signed by a key `trust` has for libraries: <file>.sig, made
+    // by forge-sign sign-file. In development mode an unsigned one is
+    // loaded too, with a warning. On by default when this build verifies
+    // signatures (FORGE_SIGNING).
+    //
+    // SECURITY: the file is verified, then loaded by its path: someone who
+    // can write the directory between the two can swap it. Load libraries
+    // from a directory only your installer can write.
+    bool require_signed_libraries = FORGE_SIGNING != 0;
 
     // The host's decisions about plugins (forge/policy.hpp).
     Policy policy;

@@ -10,5 +10,6 @@
 #include <forge/registry.hpp>
 #include <forge/runtime.hpp>
 #include <forge/service.hpp>
+#include <forge/signing.hpp>
 #include <forge/value.hpp>
 #include <forge/version.hpp>

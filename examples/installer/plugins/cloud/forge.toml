@@ -2,6 +2,7 @@ manifest_version = 1
 
 [plugin]
 id = "example.cloud"
+publisher = "forge-examples"
 version = "1.0.0"
 name = "Cloud sync"
 description = "Copies the notes online, if it may."

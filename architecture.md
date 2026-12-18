@@ -980,7 +980,13 @@ receive them; see docs/permissions.md and CHANGELOG.md)
 - An example: a console "installer" that asks about optional permissions
   through the hook.
 
-**Phase 7: Signing and trust**
+**Phase 7: Signing and trust** (done 2026-12-18. Key publishers follow
+`plugin.publisher`'s rules. Packages are verified at `discover`, after their
+manifest is read and checked against the signed hash, and the entrypoint is
+checked again when it is read. `Policy::on_verify` takes the manifest and a
+`signature_info`, and is not asked about invalid signatures or a publisher
+mismatch. Development mode also loads unsigned libraries. CMake gained
+`forge_add_signing_key`. See docs/signing.md and CHANGELOG.md)
 - Monocypher. `forge.sig` format, verification, `TrustStore`, `on_verify`.
 - `tools/forge-sign`, `SIGN_KEY` in CMake.
 - Signed shared libraries (`require_signed_libraries`).

@@ -2,6 +2,7 @@ manifest_version = 1
 
 [plugin]
 id = "example.greedy"
+publisher = "forge-examples"
 version = "1.0.0"
 name = "Greedy"
 description = "Wants the network, or nothing."

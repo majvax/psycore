@@ -1,6 +1,7 @@
 #include <forge/events.hpp>
 #include <forge/manifest.hpp>
 #include <forge/registry.hpp>
+#include <forge/signing.hpp>
 #include <forge/version.hpp>
 
 #include "kernel/log_util.hpp"
@@ -259,10 +260,33 @@ void Registry::add_library_impl(std::string_view name, const std::function<int32
     }
 }
 
+void Registry::require_signed_libraries(TrustStore trust, bool allow_unsigned)
+{
+    library_trust_ = std::make_shared<const TrustStore>(std::move(trust));
+    allow_unsigned_libraries_ = allow_unsigned;
+}
+
 void Registry::load_library(const std::filesystem::path& path)
 {
 #if FORGE_WITH_SHARED_LIBRARIES
     check_open(std::format("library {}", path.string()));
+    if (library_trust_) {
+        const signature_info s = verify_file(path, *library_trust_, trust_scope::libraries);
+        if (s.status == signature_status::none && allow_unsigned_libraries_) {
+            detail::log(log_, log_level::warn, "Library {} is not signed: loaded in development mode", path.string());
+        } else if (s.status == signature_status::none) {
+            throw registry_error(std::format("cannot load {}: it is not signed ({}.sig), and this host loads signed "
+                                             "libraries only (Config::require_signed_libraries){}",
+                                             path.string(), path.filename().string(),
+                                             s.problem.empty() ? "" : ": " + s.problem));
+        } else if (s.status != signature_status::trusted) {
+            throw registry_error(
+                std::format("cannot load {}: its signature is {}: {}", path.string(), to_string(s.status), s.problem));
+        } else {
+            detail::log(log_, log_level::info, "Library {} is signed by {} (key {})", path.string(), s.publisher,
+                        s.key_id);
+        }
+    }
     std::unique_ptr<library_handle> handle;
     forge_library_init_fn init = nullptr;
     try {

@@ -3,14 +3,17 @@
 // plugin lifecycle (unload, reload), whatever the language.
 
 #include <forge/runtime.hpp>
+#include <forge/signing.hpp>
 #include <forge/version.hpp>
 
 #include <doctest/doctest.h>
 
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -741,4 +744,218 @@ TEST_CASE("packages: from memory, with a manifest")
     m.plugin.id = "nope";
     CHECK_THROWS_WITH_AS(f.runtime.load_plugin(m, "v1"), doctest::Contains("plugin.id"), forge::plugin_error);
 }
+
+#if FORGE_SIGNING
+namespace {
+
+// Records the signer of every grant store call.
+class recording_store final : public forge::GrantStore {
+public:
+    std::vector<std::string> calls;
+    std::optional<forge::grant_record> load(std::string_view id, std::string_view signer) override
+    {
+        calls.push_back(std::format("load {} '{}'", id, signer));
+        return std::nullopt;
+    }
+    void save(std::string_view id, std::string_view signer, const forge::grant_record&) override
+    {
+        calls.push_back(std::format("save {} '{}'", id, signer));
+    }
+};
+
+struct signing_fixture {
+    forge::secret_key key = forge::generate_key("studio");
+    std::shared_ptr<recording_store> store = std::make_shared<recording_store>();
+    temp_dir dir;
+
+    forge::Config config(bool development = false) const
+    {
+        forge::Config c = fixture::quiet();
+        c.development_mode = development;
+        c.trust.add(key.public_part());
+        c.grants = store;
+        return c;
+    }
+    std::filesystem::path signed_package(std::string_view name, std::string_view publisher = "studio",
+                                         std::string_view extra = {}) const
+    {
+        const auto p = package(dir, name, std::format("com.studio.{}", name), extra);
+        // publisher, under [plugin]: after its id line.
+        std::string text;
+        {
+            std::ifstream in(p / "forge.toml", std::ios::binary);
+            text.assign(std::istreambuf_iterator<char>(in), {});
+        }
+        if (!publisher.empty()) {
+            text.insert(text.find("\nversion =") + 1, std::format("publisher = \"{}\"\n", publisher));
+        }
+        std::ofstream(p / "forge.toml", std::ios::binary | std::ios::trunc) << text;
+        forge::sign_package(p, key);
+        return p;
+    }
+};
+
+} // namespace
+
+TEST_CASE("signing: a package signed by a trusted key loads, and shows its signer")
+{
+    signing_fixture s;
+    fixture f(s.config());
+    f.runtime.load_plugin(s.signed_package("a"));
+    const auto info = f.runtime.info("com.studio.a");
+    REQUIRE(info);
+    CHECK(info->signature.status == forge::signature_status::trusted);
+    CHECK(info->signature.key_id == s.key.id);
+    CHECK(info->signature.publisher == "studio");
+}
+
+TEST_CASE("signing: what is refused, and what development mode and the policy change")
+{
+    signing_fixture s;
+    const auto refused = [](forge::Runtime& rt, const std::filesystem::path& p, std::string_view why) {
+        CAPTURE(why);
+        CHECK_THROWS_WITH_AS(rt.load_plugin(p), doctest::Contains(std::string(why).c_str()), forge::plugin_error);
+    };
+
+    SUBCASE("unsigned: in development mode only")
+    {
+        const auto p = package(s.dir, "u", "com.studio.u");
+        fixture strict(s.config());
+        refused(strict.runtime, p, "is not signed");
+        fixture dev(s.config(true));
+        dev.runtime.load_plugin(p);
+        CHECK(dev.runtime.info("com.studio.u")->signature.status == forge::signature_status::none);
+    }
+    SUBCASE("an unknown key, even in development mode")
+    {
+        const auto p = s.signed_package("k");
+        forge::Config c = s.config(true);
+        c.trust = {};
+        fixture f(c);
+        refused(f.runtime, p, "not trusted");
+    }
+    SUBCASE("a trusted key of another publisher, whatever the policy says")
+    {
+        const auto p = s.signed_package("m", "someone-else");
+        forge::Config c = s.config(true);
+        int asked = 0;
+        c.policy.on_verify = [&](const forge::manifest&, const forge::signature_info&) { return ++asked, true; };
+        fixture f(c);
+        refused(f.runtime, p, "manifest says publisher 'someone-else'");
+        const auto q = s.signed_package("n", "");
+        refused(f.runtime, q, "manifest says publisher ''");
+        CHECK(asked == 0);
+    }
+    SUBCASE("a changed file, whatever the policy says")
+    {
+        const auto p = s.signed_package("t");
+        std::ofstream(p / "main.fake", std::ios::binary | std::ios::trunc) << "v2";
+        forge::Config c = s.config(true);
+        int asked = 0;
+        c.policy.on_verify = [&](const forge::manifest&, const forge::signature_info&) { return ++asked, true; };
+        fixture f(c);
+        refused(f.runtime, p, "main.fake was changed");
+        CHECK(asked == 0);
+    }
+    SUBCASE("the policy decides the rest")
+    {
+        const auto unsigned_one = package(s.dir, "u", "com.studio.u");
+        forge::secret_key other = forge::generate_key("other");
+        const auto untrusted = s.signed_package("x");
+        forge::sign_package(untrusted, other);
+        std::vector<std::string> seen;
+        forge::Config c = s.config();
+        c.policy.on_verify = [&](const forge::manifest& m, const forge::signature_info& sig) {
+            seen.push_back(std::format("{} {}", m.plugin.id, forge::to_string(sig.status)));
+            return m.plugin.id != "com.studio.x";
+        };
+        fixture f(c);
+        f.runtime.load_plugin(unsigned_one);
+        refused(f.runtime, untrusted, "refused by the host's policy");
+        f.runtime.load_plugin(s.signed_package("ok"));
+        CHECK(seen
+              == std::vector<std::string>{"com.studio.u unsigned", "com.studio.x untrusted", "com.studio.ok trusted"});
+    }
+}
+
+TEST_CASE("signing: the code that runs is the code that was verified")
+{
+    signing_fixture s;
+    fixture f(s.config());
+    const auto p = s.signed_package("race");
+    const auto found = f.runtime.discover(p);
+    REQUIRE(found.size() == 1);
+    REQUIRE(found[0].state == forge::plugin_state::resolved);
+    CHECK(found[0].signature.status == forge::signature_status::trusted);
+    // Swapped between discover and load.
+    std::ofstream(p / "main.fake", std::ios::binary | std::ios::trunc) << "v2";
+    CHECK_THROWS_WITH_AS(f.runtime.load(found[0]), doctest::Contains("changed after its signature was verified"),
+                         forge::plugin_error);
+    CHECK_FALSE(f.runtime.has_plugin("com.studio.race"));
+}
+
+TEST_CASE("signing: grants are kept under the signer's key")
+{
+    signing_fixture s;
+    fixture f(s.config(true));
+    f.runtime.registry().add_library("perms", [](forge::registrar& r) { r.permission("net", "The network"); });
+    f.runtime.load_plugin(s.signed_package("g", "studio", "[permissions]\nrequired = [\"net\"]\n"));
+    const auto u = package(s.dir, "u", "com.studio.u", "[permissions]\nrequired = [\"net\"]\n");
+    f.runtime.load_plugin(u);
+    CHECK(s.store->calls
+          == std::vector<std::string>{std::format("load com.studio.g '{}'", s.key.id),
+                                      std::format("save com.studio.g '{}'", s.key.id), "load com.studio.u ''",
+                                      "save com.studio.u ''"});
+    s.store->calls.clear();
+    f.runtime.revoke("com.studio.g", "net");
+    CHECK(s.store->calls
+          == std::vector<std::string>{std::format("load com.studio.g '{}'", s.key.id),
+                                      std::format("save com.studio.g '{}'", s.key.id)});
+}
+
+#if FORGE_WITH_SHARED_LIBRARIES
+TEST_CASE("signing: libraries, when the host requires them signed")
+{
+    temp_dir dir;
+    const auto lib = dir.write(std::format("fake{}", forge::Registry::shared_library_extension()), "not a library");
+    const forge::secret_key key = forge::generate_key("vendor");
+    const auto load = [&](forge::Config c) {
+        fixture f(std::move(c));
+        f.runtime.registry().load_library(lib);
+    };
+    // Past the signature check: to the loader, which refuses a file that isn't a library.
+    const auto past_signature = [&](forge::Config c) {
+        try {
+            load(std::move(c));
+        } catch (const forge::registry_error& e) {
+            CAPTURE(e.what());
+            CHECK_FALSE(std::string_view(e.what()).contains("sign"));
+            return;
+        }
+        FAIL("loaded");
+    };
+    forge::Config strict = fixture::quiet();
+    strict.development_mode = false;
+    CHECK(strict.require_signed_libraries);
+    CHECK_THROWS_WITH_AS(load(strict), doctest::Contains("is not signed"), forge::registry_error);
+    forge::Config dev = fixture::quiet(); // development mode: unsigned is let through (to dlopen, which fails)
+    past_signature(dev);
+
+    forge::sign_file(lib, key);
+    CHECK_THROWS_WITH_AS(load(strict), doctest::Contains("not trusted for libraries"), forge::registry_error);
+    forge::Config plugins_only = strict;
+    plugins_only.trust.add(key.public_part(), forge::trust_scope::plugins);
+    CHECK_THROWS_WITH_AS(load(plugins_only), doctest::Contains("not trusted for libraries"), forge::registry_error);
+    forge::Config trusted = strict;
+    trusted.trust.add(key.public_part(), forge::trust_scope::libraries);
+    past_signature(trusted);
+
+    dir.write(lib.filename().string(), "changed");
+    CHECK_THROWS_WITH_AS(load(trusted), doctest::Contains("signature is invalid"), forge::registry_error);
+    forge::Config off = strict;
+    off.require_signed_libraries = false;
+    past_signature(off);
+}
+#endif
+#endif // FORGE_SIGNING
 #endif

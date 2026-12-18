@@ -41,9 +41,9 @@ namespace forge {
 
 namespace {
 
-[[noreturn]] void fail(std::string why)
+[[noreturn]] void fail(const std::string& why)
 {
-    throw signing_error(std::move(why));
+    throw signing_error(why);
 }
 
 constexpr std::string_view hex_digits = "0123456789abcdef";
@@ -53,8 +53,8 @@ constexpr std::string_view hex_digits = "0123456789abcdef";
     std::string out;
     out.reserve(bytes.size() * 2);
     for (const uint8_t b : bytes) {
-        out += hex_digits[b >> 4];
-        out += hex_digits[b & 0xF];
+        out += hex_digits[static_cast<unsigned>(b) >> 4U];
+        out += hex_digits[static_cast<unsigned>(b) & 0xFU];
     }
     return out;
 }
@@ -75,15 +75,17 @@ constexpr std::string_view hex_digits = "0123456789abcdef";
         if (hi < 0 || lo < 0) {
             return false;
         }
-        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+        out[i] = static_cast<uint8_t>((static_cast<unsigned>(hi) << 4U) | static_cast<unsigned>(lo));
     }
     return true;
 }
 
 [[maybe_unused]] bool valid_publisher(std::string_view name)
 {
-    return !name.empty() && name.size() <= 128 && name.front() != ' ' && name.back() != ' '
-           && std::ranges::none_of(name, [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7F; });
+    // As plugin.publisher in a manifest.
+    return !name.empty() && name.size() <= 64 && std::ranges::all_of(name, [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+    });
 }
 
 [[maybe_unused]] std::string read_text(const std::filesystem::path& path, size_t max)
@@ -230,6 +232,8 @@ struct key_pair {
     ~key_pair() { mc::crypto_wipe(secret.data(), secret.size()); }
     key_pair(const key_pair&) = delete;
     key_pair& operator=(const key_pair&) = delete;
+    key_pair(key_pair&&) = delete;
+    key_pair& operator=(key_pair&&) = delete;
 };
 
 void random_bytes(std::span<uint8_t> out)
@@ -264,7 +268,7 @@ signed_file hash_file(const std::filesystem::path& path, std::string relative)
     }
     mc::crypto_sha512_ctx ctx;
     mc::crypto_sha512_init(&ctx);
-    std::array<char, 64 * 1024> block{};
+    std::array<char, size_t{64} * 1024> block{};
     uint64_t size = 0;
     while (in) {
         in.read(block.data(), block.size());
@@ -407,7 +411,7 @@ signature_info verify(const std::filesystem::path& sig, const std::vector<signed
     std::string text;
     parsed_signature p;
     try {
-        text = read_text(sig, 4u << 20);
+        text = read_text(sig, size_t{4} << 20U);
         p = parse_signature(text);
     } catch (const signing_error& e) {
         return invalid(e.what());
@@ -468,7 +472,7 @@ public_key secret_key::public_part() const
 secret_key generate_key(std::string publisher)
 {
     if (!valid_publisher(publisher)) {
-        fail("a publisher is a name of 1 to 128 bytes, without control characters");
+        fail(std::format("'{}' is not a publisher name: 1 to 64 of [a-z0-9_-], as plugin.publisher", publisher));
     }
     secret_key key;
     random_bytes(key.seed);

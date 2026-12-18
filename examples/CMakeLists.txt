@@ -7,6 +7,17 @@ if(NOT FORGE_MANIFEST_TOML)
     return()
 endif()
 
+# Their packages and libraries are signed by a key the build makes, which
+# their hosts trust (docs/signing.md). Without FORGE_SIGNING, they load in
+# development mode.
+set(FORGE_EXAMPLE_SIGN_KEY "")
+set(FORGE_EXAMPLE_TRUST "")
+if(FORGE_SIGNING)
+    forge_add_signing_key(forge_examples_key "${CMAKE_BINARY_DIR}/forge/keys/examples" PUBLISHER forge-examples)
+    get_target_property(FORGE_EXAMPLE_SIGN_KEY forge_examples_key FORGE_SECRET_KEY)
+    get_target_property(FORGE_EXAMPLE_TRUST forge_examples_key FORGE_PUBLIC_KEY)
+endif()
+
 if(FORGE_BACKEND_WASM)
     add_subdirectory(embedded)
 else()

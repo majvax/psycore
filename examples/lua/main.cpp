@@ -137,6 +137,13 @@ int main(int argc, char** argv)
     const std::filesystem::path plugin_dir = !args.empty() ? args[0] : FORGE_EXAMPLE_PLUGIN_DIR;
 
     forge::Config config;
+    // Its plugins are signed by the examples' key, made by the build
+    // (docs/signing.md); without signing support, development mode loads them.
+    if (std::string_view(FORGE_EXAMPLE_TRUST).empty()) {
+        config.development_mode = true;
+    } else {
+        config.trust.add(forge::load_public_key(FORGE_EXAMPLE_TRUST), forge::trust_scope::all);
+    }
     config.log = forge::stderr_sink(forge::log_level::info);
     config.limits.call_timeout = std::chrono::milliseconds(100); // per call into a plugin
     config.limits.max_memory_bytes = 8ull << 20; // 8 MiB per Lua state

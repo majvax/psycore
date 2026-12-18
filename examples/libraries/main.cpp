@@ -37,6 +37,13 @@ int main(int argc, char** argv)
         }
 
         forge::Config config;
+        // Its plugins are signed by the examples' key, made by the build
+        // (docs/signing.md); without signing support, development mode loads them.
+        if (std::string_view(FORGE_EXAMPLE_TRUST).empty()) {
+            config.development_mode = true;
+        } else {
+            config.trust.add(forge::load_public_key(FORGE_EXAMPLE_TRUST), forge::trust_scope::all);
+        }
         config.log = forge::stderr_sink(forge::log_level::info);
         forge::Runtime runtime(config);
 

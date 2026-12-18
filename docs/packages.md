@@ -26,7 +26,7 @@ manifest_version = 1
 id = "com.example.crm"            # reverse DNS: [a-z0-9_-] segments, dots between, at most 128 bytes
 version = "1.0.0"                 # a semantic version
 name = "CRM Integration"          # optional, for people
-publisher = "example"             # optional ([a-z0-9_-])
+publisher = "example"             # optional ([a-z0-9_-]); a signed package's must be its key's
 description = "Syncs customers."  # optional
 
 [compatibility]                   # optional: version ranges
@@ -139,7 +139,9 @@ for (const forge::plugin_info& p : runtime.discover("plugins")) {
 ```
 
 A plugin goes `discovered → resolved → loaded → started → stopped`, or
-`rejected` with the reason. `verified` (signatures) comes with phase 7.
+`rejected` with the reason. `discover` also verifies each package's signature
+(`p.signature`, see [signing.md](signing.md)): outside development mode an
+unsigned package is rejected.
 `runtime.info(id)` gives a loaded plugin's state, path and manifest. A plugin
 loaded into a started runtime is started at once (its `on_load` runs).
 

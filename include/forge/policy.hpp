@@ -1,8 +1,11 @@
 // The host's decisions about plugins, where Forge's own rules leave a choice:
-// which permissions a plugin gets (docs/permissions.md), what to do with a
+// which signatures it accepts (docs/signing.md), which permissions a plugin gets (docs/permissions.md), what to do with a
 // plugin made for another version, and with the parts of a manifest only the
 // host understands.
 //
+//     config.policy.on_verify = [&](const forge::manifest& m, const forge::signature_info& s) {
+//         return s.status == forge::signature_status::trusted || dialog.ask_unsigned(m.plugin.name);
+//     };
 //     config.policy.on_install = [&](const forge::manifest& m, std::span<const std::string> required,
 //                                    std::span<const std::string> optional) {
 //         return dialog.ask(m.plugin.name, required, optional);    // those the user ticked
@@ -20,6 +23,7 @@
 #pragma once
 
 #include <forge/manifest.hpp>
+#include <forge/signing.hpp>
 
 #include <functional>
 #include <span>
@@ -30,6 +34,14 @@
 namespace forge {
 
 struct Policy {
+    // A package is being discovered: whether to accept it, given its
+    // signature (docs/signing.md). Not asked for an invalid signature (a
+    // changed, added or missing file), nor for a trusted key whose publisher
+    // isn't the manifest's plugin.publisher: those are always refused. Null:
+    // signed by a trusted key; unsigned only in development mode; an
+    // untrusted key, never.
+    std::function<bool(const manifest& m, const signature_info& signature)> on_verify;
+
     // A package is being loaded, and its manifest asks for permissions
     // (`required` and `optional`: those of them the grant store has no
     // decision about yet). Returns the ones granted; a required one left out

@@ -100,6 +100,10 @@ return plugin
   manifest, the host's policy grants them (an install dialog, a request at
   run time), a grant store remembers the answers, and every call is checked;
   see [docs/permissions.md](docs/permissions.md).
+- **Signed packages and libraries.** Ed25519 signatures over every file of a
+  package (`forge.sig`) or a library (`.sig`), made by `forge-sign` or by
+  `SIGN_KEY` in CMake, checked against the keys the host trusts. Unsigned
+  code loads in development mode only; see [docs/signing.md](docs/signing.md).
 - **Secure by default.** See [Security](#security).
 - **Events** in both directions: the host and libraries call plugins back, and
   plugins notify the host and each other, whatever their language.

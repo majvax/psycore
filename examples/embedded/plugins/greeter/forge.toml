@@ -3,6 +3,7 @@ manifest_version = 1
 
 [plugin]
 id = "example.greeter"
+publisher = "forge-examples"
 version = "0.1.0"
 name = "Greeter"
 description = "Welcomes players, keeps score, and ranks them."

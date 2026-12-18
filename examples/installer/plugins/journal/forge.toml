@@ -2,6 +2,7 @@ manifest_version = 1
 
 [plugin]
 id = "example.journal"
+publisher = "forge-examples"
 version = "1.0.0"
 name = "Journal"
 description = "Writes a note each day."

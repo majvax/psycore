@@ -41,7 +41,7 @@ options parse(std::span<char*> args)
     options o;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string_view a = args[i];
-        const auto value = [&]() -> std::string {
+        const auto value = [&] -> std::string {
             if (i + 1 >= args.size()) {
                 throw forge::signing_error(std::format("{} needs a value", a));
             }

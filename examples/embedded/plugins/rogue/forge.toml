@@ -4,6 +4,7 @@ manifest_version = 1
 
 [plugin]
 id = "example.rogue"
+publisher = "forge-examples"
 version = "0.1.0"
 
 [runtime]

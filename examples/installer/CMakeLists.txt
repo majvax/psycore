@@ -5,12 +5,13 @@ set(FORGE_PLUGIN_DIR "${CMAKE_CURRENT_BINARY_DIR}/plugins")
 
 add_executable(forge-example-installer main.cpp)
 target_link_libraries(forge-example-installer PRIVATE forge::forge)
-target_compile_definitions(forge-example-installer PRIVATE FORGE_EXAMPLE_PLUGIN_DIR="${FORGE_PLUGIN_DIR}")
+target_compile_definitions(forge-example-installer PRIVATE FORGE_EXAMPLE_TRUST="${FORGE_EXAMPLE_TRUST}" FORGE_EXAMPLE_PLUGIN_DIR="${FORGE_PLUGIN_DIR}")
 forge_target_defaults(forge-example-installer)
 
 # Each plugin is a package: <plugin dir>/<its id>/, with its forge.toml.
 foreach(plugin journal cloud greedy)
-    forge_add_lua_plugin(installer_${plugin} SOURCE plugins/${plugin}/main.lua PACKAGE plugins/${plugin}/forge.toml)
+    forge_add_lua_plugin(installer_${plugin} SOURCE plugins/${plugin}/main.lua PACKAGE plugins/${plugin}/forge.toml
+        SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY})
 endforeach()
 
 if(FORGE_BUILD_TESTS)

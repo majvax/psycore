@@ -115,8 +115,9 @@ Decisions persist in a `forge::GrantStore` (`<forge/grants.hpp>`):
 default) keeps them for one run. Implement `GrantStore` to keep them in your
 settings.
 
-They are keyed by plugin id and signer (the key that signed the package,
-empty until packages are signed), not by version. An update from the same
+They are keyed by plugin id and signer (the id of the trusted key that
+signed the package, see [signing.md](signing.md); empty for an unsigned
+one), not by version. An update from the same
 publisher keeps its grants, and `on_install` is asked only about the
 permissions it adds. Optional permissions the user refused are not asked
 again at install; required ones are, since the plugin can't load without

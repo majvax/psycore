@@ -84,8 +84,15 @@ bool plain_file(const std::filesystem::path& path)
     return std::filesystem::symlink_status(path, ec).type() == std::filesystem::file_type::regular;
 }
 
+// A package's manifest, and which file it was read from.
+struct package_manifest {
+    manifest m;
+    std::string file; // forge.toml...
+    std::string sha512; // of its bytes, if this build hashes (FORGE_SIGNING)
+};
+
 // The manifest of package `dir`: exactly one of forge.toml, forge.json, forge.yaml.
-manifest read_package_manifest(const std::filesystem::path& dir)
+package_manifest read_package_manifest(const std::filesystem::path& dir)
 {
     std::optional<manifest_format> found;
     for (auto format : {manifest_format::toml, manifest_format::json, manifest_format::yaml}) {
@@ -112,7 +119,8 @@ manifest read_package_manifest(const std::filesystem::path& dir)
     const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     const std::string source = (dir.filename() / manifest_file_name(*found)).generic_string();
     try {
-        return read_manifest(text, *found, source);
+        return {read_manifest(text, *found, source), std::string(manifest_file_name(*found)),
+                signing_supported() ? sha512_hex(bytes) : std::string()};
     } catch (const manifest_error& e) {
         throw plugin_error(e.what());
     }
@@ -164,6 +172,9 @@ struct Runtime::impl final : plugin_host {
         , registry_(events_, log_)
         , grants(cfg.grants ? cfg.grants : memory_grant_store())
     {
+        if (cfg.require_signed_libraries) {
+            registry_.require_signed_libraries(cfg.trust, cfg.development_mode);
+        }
 #if FORGE_WITH_WASM
         add(detail::make_wasm_backend(cfg));
 #endif
@@ -415,13 +426,20 @@ struct Runtime::impl final : plugin_host {
         std::filesystem::path source; // the package or file it was loaded from, if any
         std::shared_ptr<const forge::manifest> manifest; // null if none
         plugin_state state = plugin_state::loaded;
+        signature_info signature; // its package's
     };
+
+    // The key its grants are kept under: a trusted signer's id, else none.
+    static std::string signer_of(const signature_info& s)
+    {
+        return s.status == signature_status::trusted ? s.key_id : std::string();
+    }
 
     // What the runtime decides for plugin `id`, with manifest `m` (or none):
     // its limits, the services it may import, the host's say on its
     // compatibility (unless `resolved` already) and extensions. Throws
     // plugin_error.
-    plugin_spec decide(std::string id, std::shared_ptr<const manifest> m, bool resolved)
+    plugin_spec decide(std::string id, std::shared_ptr<const manifest> m, bool resolved, const std::string& signer)
     {
         plugin_spec spec{std::move(id), cfg.limits, {}, std::move(m), {}, {}};
         const manifest* man = spec.manifest.get();
@@ -463,14 +481,14 @@ struct Runtime::impl final : plugin_host {
                 spec.services.push_back(&s);
             }
         }
-        decide_permissions(spec, *man);
+        decide_permissions(spec, *man, signer);
         return spec;
     }
 
     // Which permissions plugin spec.id, with manifest `m`, may hold (those
     // it lists that the host has) and holds (what the policy grants).
     // Throws plugin_error if a required one is not granted.
-    void decide_permissions(plugin_spec& spec, const manifest& m)
+    void decide_permissions(plugin_spec& spec, const manifest& m, const std::string& signer)
     {
         spec.declared.assign(registry_.permissions().size(), false);
         spec.granted.assign(registry_.permissions().size(), false);
@@ -494,7 +512,7 @@ struct Runtime::impl final : plugin_host {
             return;
         }
         // What was decided before: only the rest goes to the policy.
-        const grant_record before = load_grants(spec.id).value_or(grant_record{});
+        const grant_record before = load_grants(spec.id, signer).value_or(grant_record{});
         grant_record after = before;
         const auto decided = [&](const std::string& name) {
             return std::ranges::contains(before.granted, name) || std::ranges::contains(before.refused, name);
@@ -545,7 +563,7 @@ struct Runtime::impl final : plugin_host {
             }
         }
         if (after != before) {
-            save_grants(spec.id, after);
+            save_grants(spec.id, signer, after);
         }
     }
 
@@ -557,22 +575,22 @@ struct Runtime::impl final : plugin_host {
         (granted ? r.granted : r.refused).push_back(name);
     }
 
-    // The store's record for plugin `id` (signer: none until packages are
-    // signed). A failing store is logged, and decides nothing.
-    std::optional<grant_record> load_grants(const std::string& id)
+    // The store's record for plugin `id` signed by `signer` (a key id, or
+    // none). A failing store is logged, and decides nothing.
+    std::optional<grant_record> load_grants(const std::string& id, const std::string& signer)
     {
         try {
-            return grants->load(id, "");
+            return grants->load(id, signer);
         } catch (const std::exception& e) {
             detail::log(log_, log_level::error, "Grant store: cannot load plugin {}'s grants: {}", id, e.what());
             return std::nullopt;
         }
     }
 
-    void save_grants(const std::string& id, const grant_record& r)
+    void save_grants(const std::string& id, const std::string& signer, const grant_record& r)
     {
         try {
-            grants->save(id, "", r);
+            grants->save(id, signer, r);
         } catch (const std::exception& e) {
             detail::log(log_, log_level::error, "Grant store: cannot save plugin {}'s grants: {}", id, e.what());
         }
@@ -585,9 +603,11 @@ struct Runtime::impl final : plugin_host {
         if (p.manifest() == nullptr) {
             return; // trusted code: nothing to remember
         }
-        grant_record r = load_grants(p.name()).value_or(grant_record{});
+        const auto it = std::ranges::find_if(plugins, [&](const entry& e) { return e.instance.get() == &p; });
+        const std::string signer = it != plugins.end() ? signer_of(it->signature) : std::string();
+        grant_record r = load_grants(p.name(), signer).value_or(grant_record{});
         remember(r, registry_.permissions()[perm].name, granted);
-        save_grants(p.name(), r);
+        save_grants(p.name(), signer, r);
     }
 
     // Plugin `id`'s permission `name`, checked for grant and revoke.
@@ -607,7 +627,7 @@ struct Runtime::impl final : plugin_host {
 
     // Checks shared by every kind of plugin, then the backend's load (which may throw).
     void load(backend& b, std::string id, std::shared_ptr<const manifest> m, std::span<const uint8_t> bytes,
-              std::filesystem::path source = {}, bool resolved = false)
+              std::filesystem::path source = {}, bool resolved = false, signature_info signature = {})
     {
         if (!valid_plugin_name(id)) {
             throw plugin_error(std::format("invalid plugin name '{}'", id));
@@ -620,18 +640,24 @@ struct Runtime::impl final : plugin_host {
                                            cfg.limits.max_module_bytes));
         }
         registry_.seal(); // before decide(): the services it may import are final
-        plugin_spec spec = decide(std::move(id), m, resolved);
+        plugin_spec spec = decide(std::move(id), m, resolved, signer_of(signature));
         const std::string name = spec.id;
         if (m) {
             declare_events(name, *m); // before it runs: its start function may emit
         }
         try {
-            plugins.push_back({b.load(*this, std::move(spec), bytes), std::move(source), std::move(m)});
+            plugins.push_back({b.load(*this, std::move(spec), bytes), std::move(source), std::move(m),
+                               plugin_state::loaded, signature});
         } catch (const std::exception& e) {
             undeclare_events(name);
             throw plugin_error(std::format("cannot load plugin {}: {}", name, e.what()));
         }
-        detail::log(log_, log_level::info, "Loaded plugin {} ({})", name, b.type());
+        if (signature.status == signature_status::trusted) {
+            detail::log(log_, log_level::info, "Loaded plugin {} ({}), signed by {} (key {})", name, b.type(),
+                        signature.publisher, signature.key_id);
+        } else {
+            detail::log(log_, log_level::info, "Loaded plugin {} ({})", name, b.type());
+        }
         // Loaded into a started runtime: started too.
         if (started) {
             entry& e = plugins.back();
@@ -650,6 +676,7 @@ struct Runtime::impl final : plugin_host {
         info.path = e.source;
         info.state = e.state;
         info.manifest = e.manifest;
+        info.signature = e.signature;
         return info;
     }
 
@@ -678,13 +705,27 @@ struct Runtime::impl final : plugin_host {
         };
         std::error_code ec;
         if (std::filesystem::is_directory(path, ec)) {
+            package_manifest pm;
             try {
-                info.manifest = std::make_shared<const manifest>(read_package_manifest(path));
+                pm = read_package_manifest(path);
             } catch (const std::exception& e) {
                 return reject(e.what());
             }
-            info.id = info.manifest->plugin.id;
-            info.type = info.manifest->runtime.type;
+            info.id = pm.m.plugin.id;
+            info.type = pm.m.runtime.type;
+            // Verified after it was read: what was read is what was signed.
+            info.signature = verify_package(path, cfg.trust);
+            if (!info.signature.files.empty() && signed_hash(info.signature, pm.file) != pm.sha512) {
+                info.signature = {signature_status::invalid,
+                                  info.signature.key_id,
+                                  {},
+                                  std::format("{} was changed while it was verified", pm.file),
+                                  {}};
+            }
+            info.manifest = std::make_shared<const manifest>(std::move(pm.m));
+            if (std::string why = refused_signature(info.id, *info.manifest, info.signature); !why.empty()) {
+                return reject(std::move(why));
+            }
         } else {
             const backend* b = backend_of_extension(path.extension().string());
             if (b == nullptr) {
@@ -709,6 +750,51 @@ struct Runtime::impl final : plugin_host {
         }
         info.state = plugin_state::resolved;
         return info;
+    }
+
+    // The SHA-512 that signature `s` lists for `path` ("" if none).
+    static std::string signed_hash(const signature_info& s, std::string_view path)
+    {
+        const auto it = std::ranges::find(s.files, path, &signed_file::path);
+        return it == s.files.end() ? std::string() : it->sha512;
+    }
+
+    // Why package `id`, with manifest `m` and signature `s`, is refused ("" if
+    // it is accepted): invalid signatures always, a trusted key of another
+    // publisher always, the rest as the policy (or its default) says.
+    std::string refused_signature(const std::string& id, const manifest& m, const signature_info& s) const
+    {
+        if (s.status == signature_status::invalid) {
+            return std::format("plugin {}: its signature is invalid: {}", id, s.problem);
+        }
+        if (s.status == signature_status::trusted && m.plugin.publisher != s.publisher) {
+            return std::format("plugin {} is signed by key {} of publisher '{}', but its manifest says publisher "
+                               "'{}' (plugin.publisher)",
+                               id, s.key_id, s.publisher, m.plugin.publisher);
+        }
+        if (cfg.policy.on_verify) {
+            if (!cfg.policy.on_verify(m, s)) {
+                return std::format("plugin {} ({}) is refused by the host's policy", id, to_string(s.status));
+            }
+            if (s.status != signature_status::trusted) {
+                detail::log(log_, log_level::warn, "Plugin {} is {}, accepted by the host's policy", id,
+                            to_string(s.status));
+            }
+            return {};
+        }
+        switch (s.status) {
+        case signature_status::trusted: return {};
+        case signature_status::none:
+            if (cfg.development_mode) {
+                return {};
+            }
+            return std::format("plugin {} is not signed: unsigned packages load in development mode only "
+                               "(Config::development_mode); sign it with forge-sign{}",
+                               id, s.problem.empty() ? "" : " (" + s.problem + ")");
+        case signature_status::untrusted:
+        case signature_status::invalid: break;
+        }
+        return std::format("plugin {}: {}", id, s.problem);
     }
 
     // Why plugin `id` of type `type`, with manifest `m` (or none), cannot be
@@ -778,7 +864,16 @@ struct Runtime::impl final : plugin_host {
                                            info.id, info.manifest->runtime.entrypoint));
         }
         const auto bytes = read_file(main_file, cfg.limits.max_module_bytes);
-        load(*b, info.id, info.manifest, bytes, dir, true);
+        if (!info.signature.files.empty()) {
+            // What runs is what was verified, whatever changed since.
+            const std::string main_path =
+                std::filesystem::path(info.manifest->runtime.entrypoint).lexically_normal().generic_string();
+            if (signed_hash(info.signature, main_path) != sha512_hex(bytes)) {
+                throw plugin_error(std::format("cannot load plugin {}: {} was changed after its signature was verified",
+                                               info.id, main_path));
+            }
+        }
+        load(*b, info.id, info.manifest, bytes, dir, true, info.signature);
     }
 
     // Every package in `dir` and, in development mode, its plugin files; or
@@ -1177,7 +1272,8 @@ size_t Runtime::load_plugins(const std::filesystem::path& dir, const std::functi
     size_t loaded = 0;
     size_t development_files = 0;
     for (const plugin_info& info : found) {
-        if (!info.manifest && !impl_->cfg.development_mode) {
+        std::error_code ec;
+        if (!info.manifest && !impl_->cfg.development_mode && !std::filesystem::is_directory(info.path, ec)) {
             ++development_files;
             continue;
         }

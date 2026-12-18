@@ -7,6 +7,11 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
 
 ### Breaking
 
+- Outside development mode, unsigned packages are rejected
+  (docs/signing.md), and with `FORGE_SIGNING` (the default) the runtime's
+  registry loads only signed libraries. Sign them (`forge-sign`, `SIGN_KEY`),
+  trust the key (`Config::trust`), or set `Config::development_mode` or
+  `Config::require_signed_libraries = false`.
 - Plugins are packages: a directory with a manifest and its entrypoint
   (docs/packages.md), known by their manifest's `plugin.id`.
   `load_plugin(path)` and `load_plugins(dir)` load packages; bare `.wasm` and
@@ -112,6 +117,16 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   revocation hook), `verify_package` and `verify_file`: trusted, untrusted,
   invalid or unsigned. `tools/forge-sign`: `keygen`, `sign`, `sign-file`,
   `verify`.
+- Runtimes check signatures: `Config::trust`, `Policy::on_verify`,
+  `plugin_info::signature`. Outside development mode only packages signed by
+  a trusted key, whose publisher is the manifest's `plugin.publisher`, load.
+  Grants are kept under the signer's key id. `Config::require_signed_libraries`
+  (on with `FORGE_SIGNING`) makes `Registry::load_library` require a trusted
+  `<file>.sig`; `Registry::require_signed_libraries` does it for a registry
+  of your own.
+- CMake: `SIGN_KEY` on `forge_add_lua_plugin`, `forge_add_rust_plugin` and
+  `forge_add_library`; `forge_add_signing_key`. The examples are signed by a
+  key their build makes.
 
 - Permissions, declared (docs/permissions.md). A service's own are scoped
   under its name (`user.write`); global ones (`networking`) are declared by

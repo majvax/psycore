@@ -23,7 +23,7 @@ function(_forge_bindings_for target library_file name)
 endfunction()
 
 function(forge_add_library target)
-    cmake_parse_arguments(PARSE_ARGV 1 arg "NO_BINDINGS" "OUTPUT_NAME;OUTPUT_DIRECTORY" "SOURCES;LINK")
+    cmake_parse_arguments(PARSE_ARGV 1 arg "NO_BINDINGS" "OUTPUT_NAME;OUTPUT_DIRECTORY;SIGN_KEY" "SOURCES;LINK")
     if(NOT arg_SOURCES)
         message(FATAL_ERROR "forge_add_library(${target}): no SOURCES")
     endif()
@@ -65,6 +65,15 @@ function(forge_add_library target)
         )
     endforeach()
 
+    if(arg_SIGN_KEY)
+        # <library>.sig next to it, after each link.
+        _forge_sign("${arg_SIGN_KEY}" sign-file "$<TARGET_FILE:${target}>" sign_commands sign_depends sign_targets)
+        add_custom_command(TARGET ${target} POST_BUILD ${sign_commands} VERBATIM)
+        # A new key: linked (and signed) again.
+        cmake_path(ABSOLUTE_PATH arg_SIGN_KEY BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE OUTPUT_VARIABLE key)
+        set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${key}")
+        add_dependencies(${target} ${sign_targets})
+    endif()
     set_target_properties(${target} PROPERTIES
         FORGE_LIBRARY_FILE "${arg_OUTPUT_DIRECTORY}/${arg_OUTPUT_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}")
     if(NOT arg_NO_BINDINGS)

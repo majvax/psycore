@@ -96,6 +96,8 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+class TrustStore;
+
 class Registry {
 public:
     // `events`: what libraries call plugins back with (forge::Events::abi());
@@ -127,6 +129,13 @@ public:
     void load_library(const std::filesystem::path& path);
     // Loads every shared library in `dir`, in name order.
     void load_directory(const std::filesystem::path& dir);
+
+    // From now on, load_library loads only libraries signed (<file>.sig) by a
+    // key `trust` has for libraries; `allow_unsigned`: one without a .sig
+    // too, with a warning (an invalid or untrusted signature is refused).
+    // A Runtime's registry does this when Config::require_signed_libraries
+    // is on (docs/signing.md). Off by default for a Registry of its own.
+    void require_signed_libraries(TrustStore trust, bool allow_unsigned = false);
 
     [[nodiscard]] static bool supports_shared_libraries();
     // ".dll", ".so" or ".dylib".
@@ -177,6 +186,8 @@ private:
     log_sink log_;
     bool sealed_ = false;
     std::string current_library_;
+    std::shared_ptr<const TrustStore> library_trust_; // null: libraries are not checked
+    bool allow_unsigned_libraries_ = false;
     // Declared first: destroyed last, after the service instances they own.
     std::vector<std::unique_ptr<library_handle>> libraries_;
     std::vector<Service> services_;

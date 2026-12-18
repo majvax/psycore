@@ -69,6 +69,9 @@ struct plugin_info {
     std::shared_ptr<const forge::manifest> manifest; // null without one
     plugin_state state = plugin_state::discovered;
     std::string problem; // why it is rejected
+    // Its package's signature (docs/signing.md); status none without one.
+    // Grants are kept under its key id when the key is trusted.
+    signature_info signature;
 };
 
 class Runtime {

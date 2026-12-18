@@ -110,14 +110,18 @@ bounded by the size of their input (`table.sort`, `table.concat`,
 - **Compiled-code cache.** `Config::code_cache` stores native code that is
   loaded *without verification* on the next run. It is off by default. Only
   point it at a directory that only the host can write.
-- **Plugin provenance.** Forge contains plugins but doesn't authenticate
-  them yet (signing is phase 7). If you download plugins, verify signatures or
-  hashes yourself before loading them.
+- **Plugin provenance.** Packages and libraries are signed with Ed25519
+  ([signing.md](signing.md)). Outside development mode, a runtime loads only
+  packages signed by a key in `Config::trust` whose publisher is the
+  manifest's, and libraries signed by a key trusted for libraries. A changed,
+  missing or added file invalidates a signature. The entrypoint is checked
+  again when it is read. Libraries are verified, then loaded by path: keep
+  their directory writable by your installer only.
 - **Manifests** ([packages.md](packages.md)) are read strictly, with size and
   depth limits, and fuzzed in each format. A manifest can only lower the
   host's limits, and a plugin links only the services its manifest lists.
 - **Development mode** (`Config::development_mode`) loads bare plugin files
-  without a manifest. It is off by default: keep it off where users can put
+  without a manifest, and unsigned packages and libraries. It is off by default: keep it off where users can put
   files in your plugin directory.
 - **Service design.** Thread-safety matters only for methods marked
   `any_thread` (workers may call them concurrently). Everything else runs on the

@@ -67,7 +67,7 @@ TEST_CASE("signing: Ed25519 and SHA-512 are the standard ones (RFC 8032, FIPS 18
     for (size_t i = 0; i < 32; ++i) {
         key.seed[i] = static_cast<uint8_t>(std::stoi(seed.substr(2 * i, 2), nullptr, 16));
     }
-    key.publisher = "RFC 8032";
+    key.publisher = "rfc8032";
     const forge::public_key pub = key.public_part();
     std::string hex;
     for (uint8_t b : pub.key) {
@@ -82,14 +82,14 @@ TEST_CASE("signing: Ed25519 and SHA-512 are the standard ones (RFC 8032, FIPS 18
 
 TEST_CASE("signing: keys as text, checked when read")
 {
-    const forge::secret_key key = forge::generate_key("Example Studio");
+    const forge::secret_key key = forge::generate_key("example-studio");
     CHECK(key.id.size() == 16);
     const forge::public_key pub = key.public_part();
     CHECK(pub.id == key.id);
-    CHECK(pub.publisher == "Example Studio");
+    CHECK(pub.publisher == "example-studio");
     CHECK(forge::read_public_key(forge::to_text(pub)) == pub);
     CHECK(forge::read_secret_key(forge::to_text(key)).seed == key.seed);
-    CHECK(forge::generate_key("Example Studio").id != key.id);
+    CHECK(forge::generate_key("example-studio").id != key.id);
 
     std::string text = forge::to_text(pub);
     text[text.find("id ") + 3] = text[text.find("id ") + 3] == '0' ? '1' : '0';
@@ -100,12 +100,13 @@ TEST_CASE("signing: keys as text, checked when read")
     CHECK_THROWS_AS(static_cast<void>(forge::read_secret_key(forge::to_text(pub))), forge::signing_error);
     CHECK_THROWS_AS(static_cast<void>(forge::generate_key("")), forge::signing_error);
     CHECK_THROWS_AS(static_cast<void>(forge::generate_key("bad\nname")), forge::signing_error);
+    CHECK_THROWS_AS(static_cast<void>(forge::generate_key("Example Studio")), forge::signing_error);
 }
 
 TEST_CASE("signing: a package signed by a trusted key, and every way it stops being trusted")
 {
     sig_dir d;
-    const forge::secret_key key = forge::generate_key("Example Studio");
+    const forge::secret_key key = forge::generate_key("example-studio");
     const auto pkg = package(d, key);
     forge::TrustStore trust;
     trust.add(key.public_part());
@@ -113,7 +114,7 @@ TEST_CASE("signing: a package signed by a trusted key, and every way it stops be
     auto s = forge::verify_package(pkg, trust);
     CHECK(s.status == forge::signature_status::trusted);
     CHECK(s.key_id == key.id);
-    CHECK(s.publisher == "Example Studio");
+    CHECK(s.publisher == "example-studio");
     REQUIRE(s.files.size() == 3);
     CHECK(s.files[0].path == "assets/a b.txt");
     CHECK(s.files[1].path == "forge.toml");
@@ -160,7 +161,7 @@ TEST_CASE("signing: a package signed by a trusted key, and every way it stops be
     SUBCASE("files listed again with their new hashes, but the signature is the old one")
     {
         d.write("pkg/main.lua", "return { evil = true }\n");
-        const forge::secret_key other = forge::generate_key("Example Studio");
+        const forge::secret_key other = forge::generate_key("example-studio");
         forge::sign_package(pkg, other); // a valid signature by another key...
         std::string sig = d.read("pkg/forge.sig");
         const std::string other_line = "key " + other.id;
@@ -190,7 +191,7 @@ TEST_CASE("signing: unsigned packages, and signed files (libraries)")
     const forge::TrustStore none;
     CHECK(forge::verify_package(d.path / "pkg", none).status == forge::signature_status::none);
 
-    const forge::secret_key key = forge::generate_key("Vendor");
+    const forge::secret_key key = forge::generate_key("vendor");
     const auto lib = d.write("libstore.so", "\x7f"
                                             "ELF pretend");
     CHECK(forge::verify_file(lib, none).status == forge::signature_status::none);
@@ -208,7 +209,7 @@ TEST_CASE("signing: unsigned packages, and signed files (libraries)")
 TEST_CASE("signing: a mangled forge.sig is never trusted, and never crashes")
 {
     sig_dir d;
-    const forge::secret_key key = forge::generate_key("Example Studio");
+    const forge::secret_key key = forge::generate_key("example-studio");
     const auto pkg = package(d, key);
     forge::TrustStore trust;
     trust.add(key.public_part());

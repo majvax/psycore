@@ -4,7 +4,8 @@
 #
 # Services (forge/libraries.cmake):
 #   forge_add_library(<target> SOURCES <src>... [LINK <dep>...]
-#                     [OUTPUT_NAME <name>] [OUTPUT_DIRECTORY <dir>] [NO_BINDINGS])
+#                     [OUTPUT_NAME <name>] [OUTPUT_DIRECTORY <dir>] [NO_BINDINGS]
+#                     [SIGN_KEY <file.key>])
 #       A shared library of services (.dll/.so/.dylib), loaded at run time with
 #       Registry::load_library; its sources end with FORGE_LIBRARY(). Unless
 #       NO_BINDINGS, forge-bindgen writes what plugins build against into
@@ -18,7 +19,8 @@
 #       argument.
 #   forge_add_rust_plugin(<target> MANIFEST <Cargo.toml> [PACKAGE <forge.toml>]
 #                         [SERVICES <target>...] [OUTPUT_NAME <name>]
-#                         [OUTPUT_DIRECTORY <dir>] [CARGO_ARGS <arg>...])
+#                         [OUTPUT_DIRECTORY <dir>] [CARGO_ARGS <arg>...]
+#                         [SIGN_KEY <file.key>])
 #       A Rust plugin built to wasm32-unknown-unknown with cargo. With PACKAGE
 #       (its manifest: forge.toml, .json or .yaml), a package: <dir>/<plugin.id>/
 #       with the manifest and the module as its runtime.entrypoint. Without, a
@@ -33,10 +35,18 @@
 #       command gets the output path (FORGE_BINDINGS_DIR/<name>.lua) as its last
 #       argument.
 #   forge_add_lua_plugin(<target> SOURCE <file.lua> [PACKAGE <forge.toml>]
-#                        [OUTPUT_NAME <name>] [OUTPUT_DIRECTORY <dir>])
+#                        [OUTPUT_NAME <name>] [OUTPUT_DIRECTORY <dir>] [SIGN_KEY <file.key>])
 #       A Lua plugin. With PACKAGE, a package: <dir>/<plugin.id>/ with the
 #       manifest and the source as its runtime.entrypoint. Without, a
 #       development-mode file: <dir>/<name>.lua (name: the source's stem).
+#
+# Signing (forge/signing.cmake, docs/signing.md; needs forge::sign):
+#   SIGN_KEY <file.key> on the functions above signs what they build: a
+#       package's forge.sig, a library's <file>.sig (forge-sign).
+#   forge_add_signing_key(<target> <prefix> PUBLISHER <name>)
+#       A key for development and CI, made when missing: <prefix>.key and
+#       <prefix>.pub (target properties FORGE_SECRET_KEY, FORGE_PUBLIC_KEY).
+#       Use its .key as SIGN_KEY; the host trusts its .pub.
 #
 # Also forge_check_reflection(<var>): whether the C++ compiler has C++26 reflection.
 #
@@ -110,6 +120,7 @@ function(_forge_generated target output what command depends)
     set_target_properties(${target} PROPERTIES FORGE_BINDINGS_TARGET ${target})
 endfunction()
 
+include("${CMAKE_CURRENT_LIST_DIR}/forge/signing.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/forge/libraries.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/forge/package.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/forge/rust.cmake")

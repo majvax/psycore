@@ -66,6 +66,13 @@ run_result run(const std::filesystem::path& plugin_dir, const std::filesystem::p
     std::vector<std::string> notes;
 
     forge::Config config;
+    // Its plugins are signed by the examples' key, made by the build
+    // (docs/signing.md); without signing support, development mode loads them.
+    if (std::string_view(FORGE_EXAMPLE_TRUST).empty()) {
+        config.development_mode = true;
+    } else {
+        config.trust.add(forge::load_public_key(FORGE_EXAMPLE_TRUST), forge::trust_scope::all);
+    }
     config.log = [](forge::log_level level, std::string_view message) { // in order with the rest, on stdout
         if (level >= forge::log_level::info && !message.starts_with("Load")) {
             std::println("[forge] {}", message);

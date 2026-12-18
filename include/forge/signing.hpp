@@ -63,8 +63,8 @@ struct secret_key {
     [[nodiscard]] public_key public_part() const;
 };
 
-// A new key for `publisher` (a name, at most 128 bytes, no control
-// characters), from the system's random source.
+// A new key for `publisher` (as plugin.publisher: 1 to 64 of [a-z0-9_-]),
+// from the system's random source.
 [[nodiscard]] secret_key generate_key(std::string publisher);
 
 // Keys as text: "forge-public-key 1" / "forge-secret-key 1", then id,
@@ -99,7 +99,7 @@ public:
 private:
     struct entry {
         public_key key;
-        trust_scope scope;
+        trust_scope scope = trust_scope::plugins;
     };
     std::vector<entry> keys_;
 };
