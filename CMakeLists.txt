@@ -23,6 +23,9 @@ if(DEFINED FORGE_LUA AND NOT DEFINED CACHE{FORGE_BACKEND_LUA})
     set(FORGE_BACKEND_LUA ${FORGE_LUA} CACHE BOOL "")
 endif()
 option(FORGE_BACKEND_LUA "Lua plugins (.lua), each in its own sandboxed Lua 5.4 state" ON)
+option(FORGE_MANIFEST_TOML "Read plugin manifests written in TOML (forge.toml, with toml++)" ON)
+option(FORGE_MANIFEST_JSON "Read plugin manifests written in JSON (forge.json)" OFF)
+option(FORGE_MANIFEST_YAML "Read plugin manifests written in YAML (forge.yaml)" OFF)
 option(FORGE_BUILD_BINDGEN "Build forge-bindgen (Rust bindings and Lua definitions from shared libraries)" ${FORGE_SHARED_LIBRARIES})
 option(FORGE_BUILD_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
 option(FORGE_BUILD_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
@@ -86,6 +89,7 @@ if(FORGE_BUILD_RUNTIME)
         # The kernel: the runtime, whatever the plugins' language.
         src/kernel/events.cpp
         src/kernel/log.cpp
+        src/kernel/manifest.cpp
         src/kernel/plugin.cpp
         src/kernel/registry.cpp
         src/kernel/runtime.cpp
@@ -101,6 +105,10 @@ if(FORGE_BUILD_RUNTIME)
     include("${PROJECT_SOURCE_DIR}/cmake/build/glaze.cmake")
     # Header-only and private: forge.a needs nothing of it at link time.
     target_link_libraries(forge PRIVATE "$<BUILD_INTERFACE:glaze::glaze>")
+    if(FORGE_MANIFEST_TOML)
+        include("${PROJECT_SOURCE_DIR}/cmake/build/tomlplusplus.cmake")
+        target_link_libraries(forge PRIVATE "$<BUILD_INTERFACE:tomlplusplus::tomlplusplus>")
+    endif()
     if(FORGE_BACKEND_WASM)
         include("${PROJECT_SOURCE_DIR}/cmake/build/wasmtime.cmake")
         target_sources(forge PRIVATE src/backends/wasm/backend.cpp src/backends/wasm/plugin.cpp)

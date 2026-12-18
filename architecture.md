@@ -378,19 +378,25 @@ spawn(resize, (640, 480)).then(|r: Result<Image>| { ... })?;
 
 ## 6. Manifest and packages
 
-### 6.1 Formats: TOML, JSON or YAML, through glaze **(decision)**
+### 6.1 Formats: TOML, JSON or YAML **(decision)**
 
-- The manifest is one C++ struct, `forge::manifest`. glaze reads it from TOML
-  (1.1), JSON or YAML (1.2) through the same reflection metadata, so the three
-  formats can never disagree on fields or types.
+- The manifest is one C++ struct, `forge::manifest` (`<forge/manifest.hpp>`).
+  Each format is parsed into one schema-less tree (TOML 1.0 by toml++, JSON and
+  YAML 1.2 by glaze). The free-form parts (permission arguments, extensions)
+  are taken out as JSON text, and the rest is read by glaze's strict reader
+  into the struct. So the three formats can never disagree on fields or types.
+  *(Done, phase 5. glaze's own TOML reader was the plan, but it refuses the
+  free-form tables `[permissions.<name>]` and `[extensions.<name>]` need.
+  toml++ is pinned past 3.4.0, which asserts, in release builds assumes, on
+  input the fuzz tests found.)*
 - Each format sits behind a CMake option (§4.4). TOML is the only one on by
   default and the one the documentation uses. JSON suits generated manifests,
   and YAML suits hosts whose users already write YAML.
 - A package has **exactly one** of `forge.toml`, `forge.json` or `forge.yaml`.
   Two is an error, so a signed package never has ambiguous content.
 - Parsing is strict. Unknown keys are an error (glaze's `error_on_unknown_keys`)
-  except under `extensions`, and there are size and depth limits before
-  parsing. A manifest is untrusted input. The loader is fuzzed in each enabled
+  except in permission arguments and under `extensions`. There are size and
+  depth limits (64 KiB, 16 levels), and dates and times are refused. A manifest is untrusted input. The loader is fuzzed in each enabled
   format (phase 5).
 - YAML caveat: implicit typing (`no` → false, `1.0` → number) can surprise
   authors. Fields where it matters (`version`, ranges) are strings in the
@@ -444,26 +450,23 @@ api = "^2.0"                     # the host application's API version (Config::a
 [runtime]
 type = "wasm"                    # a backend's type()
 entrypoint = "plugin.wasm"
-memory_limit = "256MB"           # may only lower the host's limits, never raise them
-call_timeout = "30s"
+memory_limit = "256MB"           # may only lower the host's limits, never raise them (B, KB, MB, GB, KiB, MiB, GiB)
+call_timeout = "30s"             # ms, s, m
+fuel_per_call = 1000000          # wasm
 
 [permissions]
 required = ["customers.read"]    # refused to load if not granted
 optional = ["customers.write", "reports.create", "net.http"]   # may be granted later, or never
 
-[permissions.net]                # arguments of the HTTP module's permission (§11)
+[permissions.net.http]           # arguments of a listed permission (the HTTP module's, §11)
 hosts = ["api.example-crm.com"]
 
 [integration]
 services = ["customers", "reports"]                # imports. Others are not linked
-tasks = ["sync"]
 
 [integration.events]
 subscribe = ["customer.created", "customer.updated"]
-emit = [{ name = "crm.synced", args = ["i64"] }]
-
-[security]
-network_access = false            # informative. Actual access is a permission
+emit = [{ name = "crm.synced", args = ["count: i64"] }]   # the plugin's own events: "name: type", or a type
 
 [extensions.ui]                   # for the host: Forge passes it to Policy::on_extension
 extensions = ["dashboard.panel", "navigation.item"]
@@ -483,6 +486,13 @@ Changes from future.md, and why:
   signature file exists), not a claim. Whether it must be is the host's policy.
 - Storage and UI moved to `extensions`, which keeps the kernel generic.
   Storage may become an optional Forge module (a service with quotas) later.
+- `[security]` was dropped, like `security.signed`: network access is a
+  permission, not a claim.
+- `integration.tasks` was dropped: a plugin's tasks are its exports
+  (`forge_task_<name>`, `plugin.tasks`), found when it loads.
+- `integration.events.emit` declares the plugin's own events, with their
+  argument types, instead of the host declaring them for it.
+- Ids starting with `local.` are reserved for development mode.
 
 ### 6.4 Rules
 

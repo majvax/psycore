@@ -83,6 +83,15 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
 
 ### Added
 
+- Plugin manifests (`<forge/manifest.hpp>`): `forge::read_manifest` reads a
+  `forge.toml`, `forge.json` or `forge.yaml` strictly (unknown keys, wrong
+  types, size and depth are errors) and validates it (`forge::validate`): the
+  plugin id, semantic versions, compatibility ranges (`forge::semver`,
+  `forge::version_matches`), limits, permissions and their arguments,
+  imported services, and the events a plugin subscribes to and declares.
+  CMake options `FORGE_MANIFEST_TOML` (on, with toml++), `FORGE_MANIFEST_JSON`
+  and `FORGE_MANIFEST_YAML` choose the formats. Each is fuzzed by seeded
+  mutation in the tests (`FORGE_FUZZ_ITERATIONS`, `FORGE_FUZZ_SEED`).
 - Typed events and tasks. Host handlers get typed arguments
   (`events.subscribe(tick, [](int64_t dt) {...})`, structured types
   included). Plugins subscribe one handler per event, any number of them, and

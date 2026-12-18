@@ -157,6 +157,8 @@ Build options (CMake cache variables):
 | `FORGE_SHARED_LIBRARIES` | `ON` | let the runtime load native libraries; `OFF` removes that code |
 | `FORGE_BACKEND_WASM` | `ON` | WebAssembly plugins; `OFF` removes wasmtime (no Rust needed) |
 | `FORGE_BACKEND_LUA` | `ON` | Lua plugins; `OFF` removes Lua (`FORGE_LUA` is the old name) |
+| `FORGE_MANIFEST_TOML` | `ON` | read `forge.toml` manifests (toml++, fetched) |
+| `FORGE_MANIFEST_JSON`, `FORGE_MANIFEST_YAML` | `OFF` | read `forge.json`, `forge.yaml` manifests |
 | `FORGE_BUILD_BINDGEN` | = `FORGE_SHARED_LIBRARIES` | the `forge-bindgen` tool |
 | `FORGE_WASMTIME_ROOT` | | use a prebuilt wasmtime C API instead of building it |
 | `FORGE_WASMTIME_VERSION` | `49.0.2` | the wasmtime version built from source |

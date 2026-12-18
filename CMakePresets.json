@@ -20,7 +20,9 @@
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Debug",
                 "FORGE_BUILD_EXAMPLES": "ON",
-                "FORGE_BUILD_TESTS": "ON"
+                "FORGE_BUILD_TESTS": "ON",
+                "FORGE_MANIFEST_JSON": "ON",
+                "FORGE_MANIFEST_YAML": "ON"
             }
         },
         {
@@ -41,6 +43,8 @@
                 "CMAKE_BUILD_TYPE": "RelWithDebInfo",
                 "FORGE_BUILD_EXAMPLES": "ON",
                 "FORGE_BUILD_TESTS": "ON",
+                "FORGE_MANIFEST_JSON": "ON",
+                "FORGE_MANIFEST_YAML": "ON",
                 "FORGE_WARNINGS_AS_ERRORS": "ON"
             }
         },

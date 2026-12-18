@@ -17,3 +17,8 @@
 // 1 if the runtime comes with the Lua backend (FORGE_BACKEND_LUA).
 #cmakedefine01 FORGE_BACKEND_LUA
 #define FORGE_WITH_LUA FORGE_BACKEND_LUA
+
+// 1 for each manifest format the runtime reads (FORGE_MANIFEST_TOML/JSON/YAML).
+#cmakedefine01 FORGE_MANIFEST_TOML
+#cmakedefine01 FORGE_MANIFEST_JSON
+#cmakedefine01 FORGE_MANIFEST_YAML
