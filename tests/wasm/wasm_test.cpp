@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <expected>
+#include <format>
 #include <string>
 #include <thread>
 #include <vector>
@@ -254,44 +255,90 @@ TEST_CASE("memory is limited per plugin")
     CHECK_THROWS_AS(f.runtime.load_plugin("wasm", "huge", wasm("(module (memory 100))")), forge::plugin_error);
 }
 
-TEST_CASE("events go both ways")
+namespace {
+
+inline constexpr forge::event<int64_t> ping{"t.ping", {"n"}};
+inline constexpr forge::event<int64_t> pong{"t.pong", {"n"}};
+
+void register_events(forge::registrar& r)
+{
+    r.event(ping);
+    r.event(pong);
+}
+
+} // namespace
+
+TEST_CASE("events go both ways, to the handlers plugins subscribe")
 {
     fixture f;
+    f.runtime.registry().add_library("events", register_events);
     f.runtime.load_plugin("wasm", "p", wasm(R"wat((module
-      (import "forge" "subscribe" (func $subscribe (param i32 i32) (result i32)))
-      (import "forge" "emit" (func $emit (param i32 i32 i32 i32)))
+      (import "forge" "subscribe" (func $subscribe (param i32 i32 i32) (result i32)))
+      (import "forge" "unsubscribe" (func $unsubscribe (param i32)))
+      (import "forge" "emit" (func $emit (param i32 i32 i32 i32) (result i64)))
       (memory (export "memory") 1)
       (data (i32.const 0) "t.ping")
       (data (i32.const 16) "t.pong")
+      (data (i32.const 32) "t.none")
       (global $heap (mut i32) (i32.const 32768))
+      (global $sub (mut i32) (i32.const -1))
       (func (export "forge_alloc") (param $len i32) (result i32)
         (local $p i32)
         (local.set $p (global.get $heap))
         (global.set $heap (i32.add (global.get $heap) (local.get $len)))
         (local.get $p))
+      ;; Handler 7 for t.ping.
       (func (export "forge_on_load") (result i32)
-        (drop (call $subscribe (i32.const 0) (i32.const 6)))
+        (global.set $sub (call $subscribe (i32.const 0) (i32.const 6) (i32.const 7)))
+        (i32.lt_s (global.get $sub) (i32.const 0)))
+      ;; 0 if an undeclared event can't be subscribed to (-1).
+      (func (export "forge_none") (result i32)
+        (i32.ne (call $subscribe (i32.const 32) (i32.const 6) (i32.const 1)) (i32.const -1)))
+      ;; 0 if both emits are refused with an error: undeclared, and 4 bytes for an i64.
+      (func (export "forge_bad_emits") (result i32)
+        (i32.or
+          (i64.eqz (call $emit (i32.const 32) (i32.const 6) (i32.const 0) (i32.const 0)))
+          (i64.eqz (call $emit (i32.const 16) (i32.const 6) (i32.const 0) (i32.const 4)))))
+      (func (export "forge_stop") (result i32)
+        (call $unsubscribe (global.get $sub))
         (i32.const 0))
-      ;; Answers 40 + its first argument, and emits "t.pong" with that argument.
-      (func (export "forge_on_event") (param $event i32) (param $ptr i32) (param $len i32) (param $count i32) (result i32)
-        (call $emit (i32.const 16) (i32.const 6) (local.get $ptr) (i32.const 1))
-        (i32.add (i32.const 40) (i32.wrap_i64 (i64.load (i32.add (local.get $ptr) (i32.const 8))))))))wat"));
+      ;; Its argument is the encoded i64 at ptr: emits t.pong with it, answers 40 + it.
+      (func (export "forge_dispatch") (param $h i32) (param $ptr i32) (param $len i32) (result i32)
+        (if (i32.ne (local.get $h) (i32.const 7)) (then (return (i32.const 0))))
+        (drop (call $emit (i32.const 16) (i32.const 6) (local.get $ptr) (local.get $len)))
+        (i32.add (i32.const 40) (i32.wrap_i64 (i64.load (local.get $ptr)))))))wat"));
     f.runtime.start();
+    CHECK(f.runtime.call("p", "none") == 0);
+    CHECK(f.runtime.call("p", "bad_emits") == 0);
 
-    int64_t pong = 0;
-    auto sub = f.runtime.events().subscribe("t.pong", [&](const forge::args& a) {
-        pong = a.get<int64_t>(0);
-        return 0;
-    });
-    CHECK(f.runtime.events().wanted("t.ping"));
-    CHECK_FALSE(f.runtime.events().wanted("t.nobody"));
-    CHECK(f.runtime.events().send("t.ping", int64_t{2}) == 42);
-    CHECK(pong == 0); // posted: delivered by pump
+    int64_t got = 0;
+    auto sub = f.runtime.events().subscribe(pong, [&](int64_t n) { got = n; });
+    CHECK(f.runtime.events().wanted(ping));
+    CHECK(f.runtime.events().send(ping, int64_t{2}) == 42);
+    CHECK(got == 0); // posted: delivered by pump
     f.runtime.pump();
-    CHECK(pong == 2);
+    CHECK(got == 2);
 
-    sub.reset();
-    CHECK_FALSE(f.runtime.events().wanted("t.pong"));
+    CHECK(f.runtime.call("p", "stop") == 0);
+    CHECK_FALSE(f.runtime.events().wanted(ping));
+    CHECK(f.runtime.events().send(ping, int64_t{2}) == 0);
+}
+
+TEST_CASE("plugins built for the guest ABI before typed events are refused")
+{
+    fixture f;
+    for (const char* old : {"forge_on_event", "forge_worker"}) {
+        const std::string module = std::format(R"wat((module
+          (memory (export "memory") 1)
+          (func (export "{}") (param i32 i32 i32 i32) (result i32) (i32.const 0))))wat",
+                                               old);
+        try {
+            f.runtime.load_plugin("wasm", "old", wasm(module));
+            FAIL("loaded");
+        } catch (const forge::plugin_error& e) {
+            CHECK(std::string_view(e.what()).contains("no longer calls"));
+        }
+    }
 }
 
 TEST_CASE("a plugin is never re-entered")
@@ -313,7 +360,7 @@ TEST_CASE("a plugin is never re-entered")
     CHECK(f.runtime.call("re", "go") == 1);
 }
 
-TEST_CASE("workers run in their own instance, with only any-thread services")
+TEST_CASE("tasks run in their own instance, with only any-thread services")
 {
     forge::Config config = fixture::quiet();
     config.worker_threads = 1;
@@ -321,54 +368,89 @@ TEST_CASE("workers run in their own instance, with only any-thread services")
     f.runtime.load_plugin("wasm", "w",
                           plugin(R"wat(
       (data (i32.const 0) "job")
+      (data (i32.const 4) "fail")
       (data (i32.const 8) "refused")
       (data (i32.const 16) "allowed")
+      (data (i32.const 24) "abc")
+      (data (i32.const 28) "nope")
+      ;; Two tasks: "job" (handler 5) and "fail" (handler 6), ids at 64 and 72.
       (func (export "forge_on_load") (result i32)
-        (drop (call $spawn (i32.const 0) (i32.const 3) (i32.const 0) (i32.const 0)))
-        (i32.const 0))
-      ;; record() is main-thread only: refused; twice() is any-thread: allowed.
-      (func (export "forge_worker") (param i32 i32 i32 i32) (result i32)
+        (i32.wrap_i64 (i64.or
+          (call $spawn (i32.const 0) (i32.const 3) (i32.const 24) (i32.const 3) (i32.const 5) (i32.const 64))
+          (call $spawn (i32.const 4) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 6) (i32.const 72)))))
+      ;; "job" (its arguments: 3 bytes): record() is main-thread only, refused;
+      ;; twice() is any-thread, allowed.
+      (func (export "forge_task_job") (param $args i32) (param $len i32) (result i32)
+        (if (i32.ne (local.get $len) (i32.const 3)) (then (return (i32.const 1))))
         (if (i64.ne (call $record (i64.const 1)) (i64.const 0))
           (then
-            (if (i64.eq (call $twice (i32.const 21) (i32.const 64)) (i64.const 0))
+            (if (i64.eq (call $twice (i32.const 21) (i32.const 96)) (i64.const 0))
               (then (call $result (i32.const 8) (i32.const 7)))
               (else (call $result (i32.const 16) (i32.const 7))))))
         (i32.const 0))
-      ;; forge.worker: (task, job, ok, output); output is record 3.
-      (func (export "forge_on_event") (param $event i32) (param $ptr i32) (param $len i32) (param $count i32) (result i32)
-        (local $bits i64)
-        (local.set $bits (i64.load (i32.add (local.get $ptr) (i32.const 56))))
-        (drop (call $take (i32.wrap_i64 (local.get $bits)) (i32.wrap_i64 (i64.shr_u (local.get $bits) (i64.const 32)))))
-        (i32.const 1))
+      ;; "fail": error 1234.
+      (func (export "forge_task_fail") (param i32 i32) (result i32)
+        (call $error (i32.const 28) (i32.const 4))
+        (i32.const 1234))
+      ;; 0 if a task it doesn't export is refused at once (not found).
+      (func (export "forge_unknown") (result i32)
+        (local $status i64)
+        (local.set $status
+          (call $spawn (i32.const 8) (i32.const 7) (i32.const 0) (i32.const 0) (i32.const 9) (i32.const 64)))
+        (if (i64.eqz (local.get $status)) (then (return (i32.const 1))))
+        (i32.ne (i32.load (i32.wrap_i64 (i64.shr_u (local.get $status) (i64.const 32)))) (i32.const 4)))
+      ;; Handler 5: 1, then the result (taken). Handler 6: 0, the code (recorded), the message (taken).
+      (func (export "forge_dispatch") (param $h i32) (param $ptr i32) (param $len i32) (result i32)
+        (if (i32.eq (local.get $h) (i32.const 5))
+          (then
+            (drop (call $record (i64.extend_i32_u (i32.load8_u (local.get $ptr)))))
+            (drop (call $take (i32.add (local.get $ptr) (i32.const 1)) (i32.sub (local.get $len) (i32.const 1))))))
+        (if (i32.eq (local.get $h) (i32.const 6))
+          (then
+            (drop (call $record (i64.extend_i32_s (i32.load (i32.add (local.get $ptr) (i32.const 1))))))
+            (drop (call $take (i32.add (local.get $ptr) (i32.const 9)) (i32.load (i32.add (local.get $ptr) (i32.const 5)))))))
+        (i32.const 0))
     )wat",
                                  R"wat(
-      (import "forge" "spawn" (func $spawn (param i32 i32 i32 i32) (result i64)))
+      (import "forge" "spawn" (func $spawn (param i32 i32 i32 i32 i32 i32) (result i64)))
       (import "forge" "result" (func $result (param i32 i32)))
+      (import "forge" "error" (func $error (param i32 i32)))
       (import "probe" "twice(i32)->i32" (func $twice (param i32 i32) (result i64)))
     )wat"));
     f.runtime.start();
+    CHECK(f.runtime.call("w", "unknown") == 0);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (f.state.taken.empty() && std::chrono::steady_clock::now() < deadline) {
+    while (f.state.records.size() < 2 && std::chrono::steady_clock::now() < deadline) {
         f.runtime.pump();
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    CHECK(f.state.taken == "refused");
-    CHECK(f.state.records.empty());
+    // One worker: in order. The job's outcome (ok, "refused"), then the failure's (1234, "nope").
+    CHECK(f.state.records == std::vector<int64_t>{1, 1234});
+    CHECK(f.state.taken == "nope");
 }
 
-TEST_CASE("without workers, spawn fails instead of running")
+TEST_CASE("without workers, spawn fails with an error")
 {
     forge::Config config = fixture::quiet();
     config.worker_threads = 0;
     fixture f(config);
     f.runtime.load_plugin("wasm", "w", wasm(R"wat((module
-      (import "forge" "spawn" (func $spawn (param i32 i32 i32 i32) (result i64)))
+      (import "forge" "spawn" (func $spawn (param i32 i32 i32 i32 i32 i32) (result i64)))
       (memory (export "memory") 1)
-      (func (export "forge_worker") (param i32 i32 i32 i32) (result i32) (i32.const 0))
+      (data (i32.const 0) "job")
+      (global $heap (mut i32) (i32.const 32768))
+      (func (export "forge_alloc") (param $len i32) (result i32)
+        (local $p i32)
+        (local.set $p (global.get $heap))
+        (global.set $heap (i32.add (global.get $heap) (local.get $len)))
+        (local.get $p))
+      (func (export "forge_task_job") (param i32 i32) (result i32) (i32.const 0))
+      (func (export "forge_dispatch") (param i32 i32 i32) (result i32) (i32.const 0))
+      ;; 1: spawn returned an error status.
       (func (export "forge_go") (result i32)
-        (drop (call $spawn (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
-        (i32.const 0))))wat"));
-    CHECK_THROWS_AS(f.runtime.call("w", "go"), forge::plugin_error);
+        (i64.ne (call $spawn (i32.const 0) (i32.const 3) (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 64))
+                (i64.const 0)))))wat"));
+    CHECK(f.runtime.call("w", "go") == 1);
 }
 
 namespace {

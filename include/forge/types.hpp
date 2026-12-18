@@ -108,6 +108,22 @@ struct value_limits {
 [[nodiscard]] std::string validate_value(const type_table& types, type_ref t, std::span<const std::byte> bytes,
                                          const value_limits& limits = {});
 
+// Argument lists (an event's, a task's) as one encoded value: the encoding of
+// each argument in turn, like the fields of a record (docs/encoding.md).
+//
+// encode_args writes `args`, whose types are `params` (scalars as such,
+// strings as FORGE_TYPE_STR, structured types and bytes as
+// FORGE_TYPE_ENCODED, copied as they are). Throws codec_error if a value
+// doesn't have its parameter's type.
+[[nodiscard]] std::string encode_args(std::span<const type_ref> params, std::span<const forge_value> args);
+// The opposite, for untrusted bytes: validates `bytes` as values of `params`
+// and appends them to `out`, strings and encoded values pointing into
+// `bytes`. Returns why they are not valid ("" if they are); `out` is
+// unspecified then.
+[[nodiscard]] std::string decode_args(const type_table& types, std::span<const type_ref> params,
+                                      std::span<const std::byte> bytes, const value_limits& limits,
+                                      std::vector<forge_value>& out);
+
 // Whether `s` is valid UTF-8 (no overlong forms, no surrogates, at most U+10FFFF).
 // Inline: the header-only SDK uses it too.
 [[nodiscard]] inline bool valid_utf8(std::string_view s)

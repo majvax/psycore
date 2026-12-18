@@ -36,8 +36,9 @@ struct journal {
 
 // A fake language. A plugin's "source" is its version, written to the journal
 // when it loads. Its hooks: on_load, on_unload, "add" (calls probe.add(2, 3)
-// through the kernel), "bad" (probe.add with a string), anything else
-// returns 7. Its worker calls probe.add, which is not any_thread.
+// through the kernel), "bad" (probe.add with a string), "spawn" and
+// "spawn_sleep" (tasks), anything else returns 7. Its task "add" calls
+// probe.add, which is not any_thread; "sleep" sleeps.
 class fake_plugin final : public forge::plugin {
 public:
     fake_plugin(forge::plugin_host& h, std::string name, std::string source, journal& j)
@@ -65,7 +66,18 @@ public:
             return 0;
         }
         if (hook == "spawn" || hook == "spawn_sleep") {
-            host_.spawn(*this, hook == "spawn" ? "add" : "sleep", "");
+            host_.spawn(*this, hook == "spawn" ? "add" : "sleep", "args");
+            return 0;
+        }
+        if (hook == "spawn_bad_name" || hook == "spawn_big") {
+            try {
+                const bool big = hook == "spawn_big";
+                host_.spawn(*this, big ? "sleep" : "no such!", std::string(big ? 100 : 0, 'x'));
+            } catch (const forge::plugin_error& e) {
+                error_ = e.what();
+                j_.write(std::format("{} refused: {}", name(), error_));
+                return 1;
+            }
             return 0;
         }
         if (hook == "add" || hook == "bad") {
@@ -83,15 +95,15 @@ public:
     }
     [[nodiscard]] const std::string& last_error() const override { return error_; }
 
-    // Only worker results reach it here: "<name> worker <ok> <output>".
-    int32_t deliver(int32_t, std::span<const forge_value> args) override
+    int32_t deliver(int32_t, std::span<const forge_value>) override { return 0; }
+
+    // "<name> task <ok> <code> <data>".
+    void complete(int64_t, forge::task_outcome outcome) override
     {
-        const forge::args a(name(), args);
-        j_.write(std::format("{} worker {} {}", name(), a.get<bool>(2), a.get<std::string_view>(3)));
-        return 0;
+        j_.write(std::format("{} task {} {} {}", name(), outcome.ok, outcome.code, outcome.data));
     }
 
-    [[nodiscard]] bool has_worker() const override { return true; }
+    [[nodiscard]] bool has_tasks() const override { return true; }
     std::unique_ptr<forge::plugin_worker> make_worker() override;
 
     forge::call_result run(std::span<const forge_value> args, forge::call_site site) const
@@ -112,15 +124,15 @@ private:
 class fake_worker final : public forge::plugin_worker {
 public:
     explicit fake_worker(const fake_plugin& p) : p_(p) { }
-    outcome run(const std::string& job, const std::string&) override
+    forge::task_outcome run(std::string_view task, std::string_view args) override
     {
-        if (job == "sleep") {
+        if (task == "sleep") {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            return {true, "slept"};
+            return {true, 0, std::format("slept with {}", args)};
         }
-        const forge_value args[] = {forge::to_abi(int64_t{1}), forge::to_abi(int64_t{1})};
-        const forge::call_result r = p_.run(args, forge::call_site::worker);
-        return {r.ok(), r.ok() ? "ok" : r.error()};
+        const forge_value values[] = {forge::to_abi(int64_t{1}), forge::to_abi(int64_t{1})};
+        const forge::call_result r = p_.run(values, forge::call_site::worker);
+        return {r.ok(), r.error_code(), r.ok() ? "ok" : r.error()};
     }
 
 private:
@@ -268,7 +280,6 @@ TEST_CASE("backends: forge::invoke checks the call site, types and limits")
         const forge::Config& config() const override { return cfg; }
         const forge::log_sink& log() const override { return sink; }
         int64_t spawn(forge::plugin&, std::string, std::string) override { return 0; }
-        int32_t worker_event() const override { return 0; }
     } h;
     const auto caller = b.load(h, "caller", {});
     forge::Limits limits;
@@ -310,11 +321,44 @@ TEST_CASE("backends: a worker may only call any_thread methods")
     fixture f;
     f.runtime.load_plugin("fake", "p", "v1");
     f.runtime.start();
-    // The fake worker calls probe.add (main thread only); its outcome comes
-    // back to the plugin as the event forge.worker.
+    // The fake task calls probe.add (main thread only); its outcome comes
+    // back to the plugin, with the error's code.
     CHECK(f.runtime.call("p", "spawn") == 0);
-    REQUIRE(pump_until(f.runtime, [&] { return f.j.lines.back().starts_with("p worker"); }));
-    CHECK(f.j.lines.back() == "p worker false probe.add: can only be called from the main thread, not from a worker");
+    REQUIRE(pump_until(f.runtime, [&] { return f.j.lines.back().starts_with("p task"); }));
+    CHECK(f.j.lines.back()
+          == std::format("p task false {} probe.add: can only be called from the main thread, not from a worker",
+                         int32_t{FORGE_ERROR_DENIED}));
+}
+
+TEST_CASE("tasks: arguments reach the worker, outcomes come back by pump")
+{
+    fixture f;
+    f.runtime.load_plugin("fake", "p", "v1");
+    CHECK(f.runtime.call("p", "spawn_sleep") == 0);
+    // Nothing arrives without a pump.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK_FALSE(f.j.lines.back().starts_with("p task"));
+    REQUIRE(pump_until(f.runtime, [&] { return f.j.lines.back().starts_with("p task"); }));
+    CHECK(f.j.lines.back() == "p task true 0 slept with args");
+}
+
+TEST_CASE("tasks: names and sizes are checked, and workers can be turned off")
+{
+    forge::Config config = fixture::quiet();
+    config.limits.max_string_bytes = 8;
+    fixture f(config);
+    f.runtime.load_plugin("fake", "p", "v1");
+    CHECK(f.runtime.call("p", "spawn_bad_name") == 1);
+    CHECK(f.j.lines.back().contains("invalid task name 'no such!'"));
+    CHECK(f.runtime.call("p", "spawn_big") == 1);
+    CHECK(f.j.lines.back().contains("arguments of 100 bytes exceed the limit (8)"));
+
+    forge::Config none = fixture::quiet();
+    none.worker_threads = 0;
+    fixture g(none);
+    g.runtime.load_plugin("fake", "p", "v1");
+    CHECK(g.runtime.call("p", "spawn_big") == 1);
+    CHECK(g.j.lines.back().contains("workers are disabled"));
 }
 
 TEST_CASE("lifecycle: unloading drops a plugin's pending worker tasks and results")
@@ -329,8 +373,8 @@ TEST_CASE("lifecycle: unloading drops a plugin's pending worker tasks and result
     CHECK(f.runtime.call("b", "spawn_sleep") == 0);
     f.runtime.unload_plugin("a");
     // b's task still runs once the workers are back; nothing reaches a.
-    REQUIRE(pump_until(f.runtime, [&] { return f.j.has("b worker true slept"); }));
-    CHECK_FALSE(f.j.has("a worker true slept"));
+    REQUIRE(pump_until(f.runtime, [&] { return f.j.has("b task true 0 slept with args"); }));
+    CHECK_FALSE(f.j.has("a task true 0 slept with args"));
 }
 
 TEST_CASE("lifecycle: unload a plugin")

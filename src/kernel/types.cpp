@@ -1,4 +1,5 @@
 // Structured types and the validation of encoded values (docs/encoding.md).
+#include <forge/codec.hpp>
 #include <forge/types.hpp>
 
 #include <algorithm>
@@ -200,6 +201,7 @@ public:
     }
 
     [[nodiscard]] size_t remaining() const { return static_cast<size_t>(end_ - p_); }
+    [[nodiscard]] const std::byte* position() const { return p_; }
 
 private:
     std::string skip(size_t n, std::string_view what)
@@ -271,6 +273,82 @@ std::string validate_value(const type_table& types, type_ref t, std::span<const 
     }
     if (v.remaining() != 0) {
         return std::format("{} bytes after the value", v.remaining());
+    }
+    return {};
+}
+
+// ---------------------------------------------------------------- argument lists
+
+namespace {
+
+bool encoded_type(type_ref t)
+{
+    return t == bytes_type || t >= first_structured;
+}
+
+} // namespace
+
+std::string encode_args(std::span<const type_ref> params, std::span<const forge_value> args)
+{
+    if (params.size() != args.size()) {
+        throw codec_error(std::format("{} values for {} parameters", args.size(), params.size()));
+    }
+    std::string out;
+    wire::writer w(out);
+    for (size_t i = 0; i < params.size(); ++i) {
+        const type_ref t = params[i];
+        const forge_value& v = args[i];
+        const uint8_t expected = encoded_type(t) ? uint8_t{FORGE_TYPE_ENCODED} : static_cast<uint8_t>(t);
+        if (v.type != expected) {
+            throw codec_error(std::format("argument {} has type {}, expected {}", i + 1, v.type, expected));
+        }
+        switch (v.type) {
+        case FORGE_TYPE_I32: w.le(v.as.i32); break;
+        case FORGE_TYPE_I64: w.le(v.as.i64); break;
+        case FORGE_TYPE_F64: w.le(v.as.f64); break;
+        case FORGE_TYPE_BOOL: w.u8(v.as.b ? 1 : 0); break;
+        case FORGE_TYPE_STR:
+            w.length(v.as.str.len);
+            w.raw(v.as.str.data, v.as.str.len);
+            break;
+        case FORGE_TYPE_ENCODED: w.raw(v.as.str.data, v.as.str.len); break; // already its encoding
+        default: throw codec_error(std::format("argument {}: invalid type {}", i + 1, v.type));
+        }
+    }
+    return out;
+}
+
+std::string decode_args(const type_table& types, std::span<const type_ref> params, std::span<const std::byte> bytes,
+                        const value_limits& limits, std::vector<forge_value>& out)
+{
+    if (bytes.size() > limits.max_bytes) {
+        return std::format("arguments of {} bytes exceed the limit ({})", bytes.size(), limits.max_bytes);
+    }
+    validator v(types, bytes, limits);
+    out.reserve(out.size() + params.size());
+    for (size_t i = 0; i < params.size(); ++i) {
+        const type_ref t = params[i];
+        const std::byte* start = v.position();
+        if (std::string why = v.value(t, 0); !why.empty()) {
+            return std::format("argument {}: {}", i + 1, why);
+        }
+        const auto size = static_cast<size_t>(v.position() - start);
+        const char* data = reinterpret_cast<const char*>(start);
+        wire::reader r(std::string_view(data, size));
+        forge_value value{static_cast<uint8_t>(encoded_type(t) ? type_ref{FORGE_TYPE_ENCODED} : t), {}};
+        switch (value.type) {
+        case FORGE_TYPE_I32: value.as.i32 = r.le<int32_t>(); break;
+        case FORGE_TYPE_I64: value.as.i64 = r.le<int64_t>(); break;
+        case FORGE_TYPE_F64: value.as.f64 = r.le<double>(); break;
+        case FORGE_TYPE_BOOL: value.as.b = r.flag(); break;
+        case FORGE_TYPE_STR: value.as.str = {data + 4, size - 4}; break; // after its length
+        case FORGE_TYPE_ENCODED: value.as.str = {data, size}; break;
+        default: return std::format("argument {}: invalid type", i + 1);
+        }
+        out.push_back(value);
+    }
+    if (v.remaining() != 0) {
+        return std::format("{} bytes after the arguments", v.remaining());
     }
     return {};
 }

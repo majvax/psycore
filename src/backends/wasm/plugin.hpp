@@ -14,22 +14,29 @@
 // (or written to its `forge_scratch` block when they fit).
 //
 // Other imports, module "forge":
-//   error(ptr, len)                       why a hook failed
-//   result(ptr, len)                      a worker's output
-//   subscribe(ptr, len) -> i32            an event's id; the plugin gets it from now on
-//   unsubscribe(ptr, len)
-//   emit(name ptr, len, args ptr, count)  posts an event to its subscribers (args variadic)
-//   spawn(job ptr, len, input ptr, len) -> i64   runs forge_worker on a worker: a task id
+//   error(ptr, len)                        why a hook (or a task) failed
+//   result(ptr, len)                       a task's result
+//   subscribe(name ptr, len, handler) -> i32   a subscription to a declared
+//                                          event, delivered to forge_dispatch(handler);
+//                                          -1: no such event
+//   unsubscribe(subscription)
+//   emit(name ptr, len, args ptr, len) -> i64  posts a declared event, its
+//                                          arguments encoded; status as a method's
+//   spawn(task ptr, len, args ptr, len, handler, out) -> i64   runs forge_task_<task>
+//                                          on a worker; status as a method's, the task id
+//                                          (i64) at `out`. Its end goes to forge_dispatch(handler)
 // Exports called by the host (all optional):
 //   forge_on_load, forge_on_unload, forge_<hook> () -> i32: 0 on success
-//   forge_on_event (event, block ptr, block len, count) -> i32: the event's
-//     arguments as variadic records followed by their strings, in one block
-//     (from forge_alloc, which the plugin frees, or its scratch block). Its
-//     result (handled: non-zero), or INT32_MIN when it failed (forge.error says why).
-//   forge_worker (job ptr, len, input ptr, len) -> i32, in a worker instance (its
-//     own memory): 0 with forge.result set, else an error. Its end is posted
-//     to the plugin as "forge.worker" (task i64, job, ok bool, output or error).
+//   forge_dispatch (handler, ptr, len) -> i32: a subscribed event (its
+//     arguments encoded, as a record's fields) or a task's end (1, then its
+//     result; or 0, an i32 code and a str message), in a block from
+//     forge_alloc (the plugin frees it) or its scratch block. Its result: an
+//     event's (handled: non-zero), or INT32_MIN when it failed (forge.error says why).
+//   forge_task_<name> (args ptr, len) -> i32: task <name>, in a worker
+//     instance (its own memory): 0 with forge.result set, else an error code
+//     (forge.error). Its arguments are in a block from forge_alloc or scratch.
 //   forge_alloc (len) -> ptr, forge_scratch () -> i64 (ptr << 32 | size)
+// The guest ABI before typed events (forge_on_event, forge_worker) is refused.
 // Methods not marked FORGE_METHOD_ANY_THREAD fail when a worker calls them.
 #pragma once
 
@@ -46,6 +53,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace forge::detail {
@@ -83,7 +91,7 @@ struct Guest {
     uint32_t scratch = 0;
     uint32_t scratch_size = 0;
     std::string error; // forge.error
-    std::string result; // forge.result (a worker's)
+    std::string result; // forge.result (a task's)
 };
 
 class wasm_plugin final : public plugin {
@@ -97,17 +105,31 @@ public:
     std::optional<int32_t> call(std::string_view hook) override;
     [[nodiscard]] const std::string& last_error() const override { return guest_.error; }
 
-    // Calls forge_on_event; 0 if the plugin has none, or it failed (logged).
+    // Calls forge_dispatch for each of its handlers of the event, until one
+    // handles it; 0 if none did (or they failed: logged).
     int32_t deliver(int32_t event, std::span<const forge_value> args) override;
     [[nodiscard]] bool busy() const override { return depth_ > 0; }
 
-    [[nodiscard]] bool has_worker() const override { return has_worker_; }
+    [[nodiscard]] bool has_tasks() const override { return !task_names_.empty(); }
     std::unique_ptr<plugin_worker> make_worker() override;
+    void complete(int64_t task, task_outcome outcome) override;
 
 private:
     class worker_instance;
 
+    struct subscription {
+        int32_t id;
+        int32_t event;
+        int32_t handler;
+    };
+
     void define_imports(wasmtime::Linker& linker, bool worker);
+    // forge.subscribe / unsubscribe: the subscription's id, or -1.
+    int32_t subscribe(std::string_view name, int32_t handler);
+    void unsubscribe(int32_t id);
+    // Calls forge_dispatch(handler) with `payload`: its result, or INT32_MIN
+    // if it failed (logged, with `what`).
+    int32_t dispatch(int32_t handler, std::string_view payload, std::string_view what);
 
     plugin_host& host_;
     wasm_engine& engine_;
@@ -118,11 +140,14 @@ private:
     std::vector<const Service*> allowed_; // services it may import
     // Looked up and type-checked once.
     using hook_func = wasmtime::TypedFunc<std::tuple<>, int32_t>;
-    using event_func = wasmtime::TypedFunc<std::tuple<int32_t, int32_t, int32_t, int32_t>, int32_t>;
+    using dispatch_func = wasmtime::TypedFunc<std::tuple<int32_t, int32_t, int32_t>, int32_t>;
     std::unordered_map<std::string, std::optional<hook_func>> hooks_;
-    std::optional<event_func> on_event_;
-    bool has_worker_ = false;
+    std::optional<dispatch_func> dispatch_;
+    std::unordered_set<std::string> task_names_; // its forge_task_<name> exports
     int depth_ = 0;
+    std::vector<subscription> subscriptions_; // in subscription order
+    int32_t next_subscription_ = 0;
+    std::unordered_map<int64_t, int32_t> tasks_; // its tasks running, and their handlers
     std::optional<wasmtime::Linker> worker_linker_; // instantiated on worker threads, one at a time
     std::mutex worker_linker_mutex_;
 };

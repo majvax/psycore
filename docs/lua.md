@@ -1,34 +1,30 @@
 # Lua plugins
 
 Besides WebAssembly, the runtime loads plugins written in Lua 5.4: a `.lua`
-file, no build step. They call the same services, receive the same events,
-spawn the same workers and live under the same `forge::Limits` as wasm plugins.
-Each plugin gets a Lua state of its own. [examples/lua](../examples/lua) is a
-complete host with Lua plugins: state, services, events, workers, custom hooks,
-errors, and a plugin that misbehaves on purpose.
+file, no build step. They call the same services, handle and emit the same
+events, run tasks on the same workers and live under the same `forge::Limits`
+as wasm plugins. Each plugin gets a Lua state of its own.
+[examples/lua](../examples/lua) is a complete host with Lua plugins: state,
+services, events, tasks, custom hooks, errors, and a plugin that misbehaves on
+purpose.
 
 ```lua
 -- plugins/announcer.lua
 local console = require "console"   -- a service: also the global `console`
 
-local plugin = {}
+local plugin = { tasks = {} }
+
+function plugin.tasks.shout(player)             -- on a worker thread, in a separate Lua state
+    return text.upper(player)                   -- any_thread services only
+end
 
 function plugin.on_load()
-    forge.subscribe("app.player_joined")
-end
-
-function plugin.on_event(name, player)
-    if name == "app.player_joined" then
+    forge.events.on("app.player_joined", function(player)
         console.print("welcome ", player)
-        forge.spawn("shout", player)            -- runs plugin.worker on a worker thread
-    elseif name == "forge.worker" then
-        local task, job, ok, output = ...
-        if ok then forge.emit("announcer.shouted", output) end
-    end
-end
-
-function plugin.worker(job, input)              -- in a separate Lua state
-    return text.upper(input)                    -- any_thread services only
+        forge.tasks.spawn("shout", player):then_(function(ok, shouted)
+            if ok then forge.events.emit("announcer.shouted", shouted) end
+        end)
+    end)
 end
 
 return plugin
@@ -54,20 +50,40 @@ all optional:
 | --- | --- |
 | `on_load()` | by `Runtime::start` |
 | `on_unload()` | by `Runtime::stop`, or when the plugin is unloaded |
-| `on_event(name, ...)` | for each event it subscribed to |
-| `worker(job, input)` | on a worker thread, for each `forge.spawn` |
 | anything else | by `Runtime::call(plugin, hook)` and `Runtime::broadcast(hook)` |
+
+`tasks`, if present, is a table of functions too: the [tasks](#tasks) the
+plugin can run on workers. (`on_event` and `worker`, the hooks before typed
+events, are refused when the plugin loads.)
 
 A hook succeeds when it returns nothing, `nil` or `true`. It fails when it
 returns `false` and an optional message (`Runtime::call` returns 1, and the
 message goes to the log), or when it raises an error. It can also return an
-integer, which `Runtime::call` passes on. `on_event` returns whether it handled
-the event: `true` or a non-zero integer stops `Events::send` there.
+integer, which `Runtime::call` passes on.
 
-Events arrive with their name, then their arguments: i32 and i64 values as
-integers, f64 as numbers, then booleans and strings. A worker's end arrives as
-the event `"forge.worker"`, with `task, job, ok, output` (`output` is the
-error message when `ok` is false).
+## Events
+
+Every event is declared by the host or a library (`registrar::event`), with
+the types of its arguments. A plugin subscribes a handler to one:
+
+```lua
+local sub = forge.events.on("game.kill", function(monster, level)
+    -- monster: a string, level: an integer, as declared
+end)
+sub:cancel()                                  -- no more calls
+forge.events.emit("quests.completed", "Slime slayer", 50)
+```
+
+Handlers get the event's arguments, converted like a service's results
+(records are tables). A handler that returns `true` or a non-zero integer
+handled the event: when it was sent with `Events::send` (not posted), the next
+subscribers don't get it. A plugin can subscribe several handlers to the same
+event; they are called in order.
+
+`forge.events.emit` checks the arguments against the event's declaration,
+like a service's: an undeclared event raises a `forge.error` with code
+`not_found`, wrong arguments one with `invalid_argument`. Emitted events are
+delivered at the host's next `Runtime::pump`.
 
 ## Services
 
@@ -144,10 +160,9 @@ A global, also `require("forge")`:
 
 | | |
 | --- | --- |
-| `forge.subscribe(name)` → `id` | receive event `name` in `on_event` (not from a worker) |
-| `forge.unsubscribe(name)` | stop receiving it |
-| `forge.emit(name, ...)` | post an event to its subscribers: plugins of any kind, and the host |
-| `forge.spawn(job [, input])` → `task` | run `worker(job, input)` on a worker thread (not from a worker, nor while loading) |
+| `forge.events.on(name, handler)` → subscription | call `handler(...)` for each event `name` (not from a worker); `subscription:cancel()` |
+| `forge.events.emit(name, ...)` | post an event to its subscribers: plugins of any kind, and the host |
+| `forge.tasks.spawn(name, ...)` → task | run `plugin.tasks[name](...)` on a worker thread (not from a worker, nor while loading); `task:then_(continuation)` |
 | `forge.log(level, ...)` | log at `"trace"`, `"debug"`, `"info"`, `"warn"` or `"error"` |
 | `forge.name`, `forge.worker`, `forge.version` | the plugin's name, whether this is a worker state, Forge's version |
 | `forge.services` | the services, by name |
@@ -156,15 +171,31 @@ A global, also `require("forge")`:
 `print` writes to the host's log too, at the `info` level, prefixed with the
 plugin's name. So does `warn`.
 
-## Workers
+## Tasks
 
-`forge.spawn` runs the plugin's `worker` function on the runtime's thread pool,
-in a **separate Lua state** created from the same file. It shares nothing with
-the plugin's main state, so pass what it needs in `input`. Only services
-marked `forge::any_thread` can be called there. `forge.subscribe`, `forge.spawn`
-and the other hooks aren't available. Its result, or its error, comes back
-to the main state as a `"forge.worker"` event. A worker state that runs out of
-budget is replaced.
+`forge.tasks.spawn(name, ...)` runs `plugin.tasks[name](...)` on the runtime's
+thread pool, in a **separate Lua state** created from the same file. It shares
+nothing with the plugin's main state: its arguments are copied there, and its
+results back. They can be `nil`, booleans, numbers, strings and tables of them
+(not functions, userdata or cycles). Only services marked `forge::any_thread`
+can be called there, and events and tasks aren't available. A worker state
+that runs out of budget is replaced.
+
+```lua
+function plugin.tasks.appraise(monster, level)
+    return { item = items.name(level), value = items.value(level) }
+end
+
+forge.tasks.spawn("appraise", "slime", 1):then_(function(ok, loot)
+    if ok then print(loot.item, loot.value) else print("failed: " .. tostring(loot)) end
+end)
+```
+
+When the task ends, at the host's next `Runtime::pump`, its continuation is
+called on the main state: `continuation(true, results...)`, or
+`continuation(false, err)` with a `forge.error` (the task's error code, or
+`failed`). A task gets one continuation; one that fails without any is logged.
+Spawning a task the plugin doesn't have raises a `not_found` error.
 
 ## The sandbox
 
@@ -195,8 +226,8 @@ A Lua plugin is as untrusted as a wasm plugin. Here is what it gets:
 
 A plugin that fails (an error, the budget, memory) fails *that call*, which is
 logged and reported like a wasm trap. The plugin stays loaded, and its next call
-gets a fresh budget. A plugin is never re-entered: events sent to it while it
-runs skip it.
+gets a fresh budget (each event handler and continuation gets its own). A
+plugin is never re-entered: events sent to it while it runs skip it.
 
 Lua's sandbox is narrower than wasmtime's in one way: a single C function call
 on a large input (say, `table.sort` of a million elements, or `string.rep`
@@ -206,7 +237,7 @@ cost is bounded by the memory limit, not by the budget.
 ## Editor support
 
 [lua-language-server](https://luals.github.io) completes and type-checks
-service calls from generated definitions:
+service calls, event handlers and emits from generated definitions:
 
 - your application's services: `forge::write_lua_definitions(registry, "app.lua")`,
   or `forge_add_lua_definitions(<target> COMMAND app --lua-definitions DEPENDS app)`;

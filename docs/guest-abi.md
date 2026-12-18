@@ -12,8 +12,11 @@ little-endian, and pointers are `i32` offsets into the plugin's exported `memory
 | `forge_alloc` | `(len i32) -> ptr i32` | when the host hands data to the plugin; the plugin owns the buffer |
 | `forge_scratch` | `() -> i64` | once, optional: `ptr << 32 \| size` of a block the host may write small data to instead of calling `forge_alloc`. The plugin copies it out at once |
 | `forge_on_load`, `forge_on_unload`, `forge_<hook>` | `() -> i32` | `Runtime::start`, `stop`, `call`, `broadcast`. 0 is success; otherwise `forge.error` says why |
-| `forge_on_event` | `(event i32, block ptr, block len, count i32) -> i32` | an event it subscribed to. Non-zero: handled. `INT32_MIN`: failed |
-| `forge_worker` | `(job ptr, job len, input ptr, input len) -> i32` | on a worker thread, in a separate instance. 0 with `forge.result` set, or an error |
+| `forge_dispatch` | `(handler i32, ptr, len) -> i32` | an event to a handler it subscribed, or a task's end to the handler it spawned it with: the payload below. Non-zero: handled (events). `INT32_MIN`: failed, `forge.error` says why |
+| `forge_task_<name>` | `(args ptr, args len) -> i32` | task `<name>`, which it spawned, on a worker thread, in a separate instance. 0 with `forge.result` set (its result, any bytes), or the error's code (`INT32_MIN`: `FAILED`) with `forge.error` set |
+
+A module that exports `forge_on_event` or `forge_worker` (the ABI before
+typed events) is refused when it loads.
 
 ## Imports
 
@@ -36,20 +39,44 @@ Core wasm lowering:
 - the return value is an `i64` status: 0, or `ptr << 32 | len` of an error (from `forge_alloc`):
   its code (`i32`, little-endian: `FORGE_ERROR_*` or a service's own), then its message.
 
-Variadic and event records are 16 bytes: `{u32 type; u32 0; u64 bits}`, with
+Variadic records are 16 bytes: `{u32 type; u32 0; u64 bits}`, with
 type 1 `i32`, 2 `i64`, 3 `f64` (bits), 4 `bool`, 5 `str` (`ptr | len << 32`).
-An event block is the records followed by the bytes of their strings.
 
 ### `forge`
 
 | Import | Signature | |
 | --- | --- | --- |
-| `error` | `(ptr, len)` | why the current hook failed |
-| `result` | `(ptr, len)` | a worker's output |
-| `subscribe` | `(name ptr, len) -> i32` | the event's id; delivered to `forge_on_event` from now on |
-| `unsubscribe` | `(name ptr, len)` | |
-| `emit` | `(name ptr, len, records ptr, count)` | posts an event to its subscribers (plugins and host) |
-| `spawn` | `(job ptr, len, input ptr, len) -> i64` | runs `forge_worker` on a worker; the task id. Its end arrives as event `forge.worker` with `(task i64, job str, ok bool, output str)` |
+| `error` | `(ptr, len)` | why the current hook, handler or task failed |
+| `result` | `(ptr, len)` | a task's result |
+| `subscribe` | `(name ptr, len, handler i32) -> i32` | from now on, event `name` goes to `forge_dispatch(handler, ...)`. The subscription's id, or -1 if no such event is declared |
+| `unsubscribe` | `(subscription i32)` | |
+| `emit` | `(name ptr, len, args ptr, len) -> i64` | posts event `name` to its subscribers (plugins and host), delivered at the host's next pump. A status, like a method's: `NOT_FOUND` for an undeclared event, `INVALID_ARGUMENT` for arguments that don't fit its declaration |
+| `spawn` | `(task ptr, len, args ptr, len, handler i32, out ptr) -> i64` | runs `forge_task_<task>(args)` on a worker, and its end goes to `forge_dispatch(handler, ...)`. A status (`NOT_FOUND` if the module exports no such task); the task's id (`i64`) is written at `out` |
 
-From a worker, `subscribe`, `unsubscribe` and `spawn` trap, and methods not
-marked `any_thread` return an error.
+From a worker, `subscribe` and `unsubscribe` trap, `spawn` returns `DENIED`,
+and methods not marked `any_thread` return an error.
+
+## Events
+
+Every event is declared by the host or a library, with a name (dotted
+identifiers: `app.player_joined`) and the types of its arguments; the schema
+and the generated bindings list them. A plugin only subscribes to and emits
+declared events, with arguments of their types.
+
+An event's arguments, emitted or delivered, are encoded one after the other
+like a record's fields ([encoding.md](encoding.md)): `app.player_joined(player
+str, score i64)` is the `u32` length and bytes of `player`, then 8 bytes of
+`score`. The host validates what a plugin emits before anyone gets it.
+
+## Tasks
+
+A task is a function of the plugin, exported as `forge_task_<name>` (`<name>`
+an identifier), which runs on the runtime's thread pool in a separate instance (its own memory: nothing is shared with
+the plugin's instance). Its arguments and result are bytes the host passes
+through unchanged (the Rust SDK encodes them like an event's). Spawning is
+refused while the plugin loads, and from a worker.
+
+Its end comes to the handler given to `spawn`, through `forge_dispatch`, once:
+`u8 1` followed by the result's bytes, or `u8 0`, the error's code (`i32`), a
+`u32` length and the error's message. If the plugin is unloaded first, it
+never comes.

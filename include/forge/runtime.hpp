@@ -2,13 +2,15 @@
 // plugins (WebAssembly and Lua, as this build enabled them, or your own
 // backends: see forge/backend.hpp), in the order they must be destroyed.
 //
+//     constexpr forge::event<int64_t> tick{"app.tick", {"dt"}};
+//
 //     forge::Runtime runtime(config);
-//     runtime.registry().add_library("app", register_app);   // your services
+//     runtime.registry().add_library("app", register_app);   // your services and events
 //     runtime.load_plugins("plugins");                       // *.wasm and *.lua, sandboxed
 //     runtime.start();                                       // on_load hooks
 //     while (running) {
-//         runtime.events().send("app.tick", dt);
-//         runtime.pump();                                    // posted events, workers' results
+//         tick.send(dt);                                     // to its handlers
+//         runtime.pump();                                    // posted events, tasks' results
 //     }
 //     runtime.stop();                                        // on_unload hooks
 //
@@ -17,7 +19,7 @@
 // Each Lua plugin runs in its own Lua state, with the safe standard libraries
 // only, under the same limits (see docs/lua.md). Either can call nothing but
 // the services in the registry (those Config::allow_service grants it) and a
-// few "forge" functions (errors, events, workers): no files, no network, no
+// few "forge" functions (errors, events, tasks): no files, no network, no
 // clock, unless a service provides them.
 //
 // A plugin that traps, runs out of fuel or time, or fails a hook is reported
@@ -80,7 +82,7 @@ public:
     size_t load_plugins(const std::filesystem::path& dir, const std::function<bool(std::string_view)>& filter = {});
 
     // Unloads a plugin: its on_unload hook if the runtime was started, then
-    // it is gone (its subscriptions, its pending worker tasks and their
+    // it is gone (its subscriptions, its pending tasks and their
     // results). Throws plugin_error if there is no such plugin or it is
     // running (unloading itself from a hook).
     void unload_plugin(std::string_view name);
@@ -104,7 +106,8 @@ public:
     // error), or the plugin is unknown.
     std::optional<int32_t> call(std::string_view plugin, std::string_view hook);
 
-    // Delivers posted events and workers' results. Call it from your loop.
+    // Delivers posted events, and tasks' results to their continuations.
+    // Call it from your loop.
     void pump();
 
     [[nodiscard]] std::vector<std::string> plugins() const;

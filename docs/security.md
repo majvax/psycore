@@ -23,7 +23,11 @@ and an out-of-bounds pointer traps the call. Memory returned by the plugin's own
   name that carries its full signature (`add(i64,i64)->i64`), so a plugin
   compiled against another signature fails to link rather than misbehaving;
 - `forge.error`, `forge.result`, `forge.subscribe`, `forge.unsubscribe`,
-  `forge.emit`, `forge.spawn`.
+  `forge.emit`, `forge.spawn` (events and tasks). A plugin can only subscribe
+  to and emit events the host or its libraries declared, and what it emits is
+  validated against the declaration (types, limits, encoded values) before
+  any handler sees it. Task arguments and results are opaque bytes that go
+  back to the same plugin only, bounded by `Limits::max_string_bytes`.
 
 There is no WASI. A plugin has no files, sockets, clock, randomness or
 environment unless a service gives it one. Treat every service method as an
@@ -44,8 +48,8 @@ attack surface: validate its arguments as you would any untrusted input.
 | variadic / event arguments | 1024 | checked before copying |
 | queued events | 65536 | further posts are dropped and logged |
 
-Budgets are reset before each call *from the host* (a hook, an event delivery,
-a worker task, instantiation). They are not reset on nested calls, so a
+Budgets are reset before each call *from the host* (a hook, an event handler,
+a task or its continuation, instantiation). They are not reset on nested calls, so a
 plugin can't extend its own deadline by calling the host.
 
 **Wasm features** that plugins don't need are disabled, both at compile time

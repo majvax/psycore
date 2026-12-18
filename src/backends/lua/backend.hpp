@@ -5,10 +5,12 @@
 // run in its own lua_State. The chunk returns a table of hooks:
 //
 //     local scores = require "scores"           -- a service (also a global)
-//     local plugin = {}
-//     function plugin.on_load() forge.subscribe("app.tick") end
-//     function plugin.on_event(name, ...) ... end       -- result: handled
-//     function plugin.worker(job, input) return output end   -- on a worker
+//     local plugin = { tasks = {} }
+//     function plugin.tasks.work(...) return ... end     -- on a worker
+//     function plugin.on_load()
+//         forge.events.on("app.tick", function(dt) ... end)  -- result: handled
+//         forge.tasks.spawn("work", 1, "a"):then_(function(ok, ...) end)
+//     end
 //     return plugin
 //
 // The sandbox:
@@ -16,14 +18,16 @@
 //     math (deterministic random), string (no dump), table, utf8. io, os,
 //     package and debug are not even compiled in (see vm/vm.cpp);
 //   - capabilities: the services Config::allow_service grants it, and the
-//     `forge` module (events, workers, logging);
+//     `forge` module (declared events, tasks, logging);
 //   - limits: its own allocator bounded by Limits::max_memory_bytes; a count
 //     hook enforcing Limits::fuel_per_call (VM instructions) and
 //     Limits::call_timeout, which a plugin cannot catch with pcall: once a
 //     budget is spent every instruction raises again until control is back
 //     in the host;
-//   - workers get their own state, made on the worker thread by running the
-//     chunk again; there only any-thread methods can be called.
+//   - tasks run in a worker's own state, made on the worker thread by running
+//     the chunk again; there only any-thread methods can be called. Their
+//     arguments and results are copied between states (a tagged encoding of
+//     Lua values).
 #pragma once
 
 #include <forge/backend.hpp>

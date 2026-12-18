@@ -88,17 +88,28 @@ constexpr const char* error_key = "forge.error";
 
 // Raises a forge.error: a table { code, message, where } whose tostring is
 // "plugin.lua:12: message". What a failed service call raises.
-int raise_error(lua_State* L, int32_t code, std::string_view message)
+// Pushes a forge.error value; `where` is the position of the calling Lua code
+// (level 1), or "" (level 0).
+void push_error(lua_State* L, int32_t code, std::string_view message, int level = 1)
 {
     lua_createtable(L, 0, 3);
     lua_pushinteger(L, code);
     lua_setfield(L, -2, "code");
     lua_pushlstring(L, message.data(), message.size());
     lua_setfield(L, -2, "message");
-    luaL_where(L, 1);
+    if (level > 0) {
+        luaL_where(L, level);
+    } else {
+        lua_pushliteral(L, "");
+    }
     lua_setfield(L, -2, "where");
     lua_getfield(L, LUA_REGISTRYINDEX, error_key);
     lua_setmetatable(L, -2);
+}
+
+int raise_error(lua_State* L, int32_t code, std::string_view message)
+{
+    push_error(L, code, message);
     return lua_error(L);
 }
 
@@ -314,27 +325,38 @@ public:
     [[nodiscard]] const std::string& last_error() const override { return error_; }
     int32_t deliver(int32_t event, std::span<const forge_value> args) override;
     [[nodiscard]] bool busy() const override { return depth_ > 0; }
-    [[nodiscard]] bool has_worker() const override { return has_worker_; }
+    [[nodiscard]] bool has_tasks() const override { return !tasks_.empty(); }
     std::unique_ptr<plugin_worker> make_worker() override;
+    void complete(int64_t task, task_outcome outcome) override;
 
     // For the Lua side.
     [[nodiscard]] plugin_host& owner() const { return host_; }
     [[nodiscard]] const Limits& limits() const { return host_.config().limits; }
     [[nodiscard]] const std::vector<const Service*>& allowed() const { return allowed_; }
-    void subscribed(int32_t id, std::string name) { names_.try_emplace(id, std::move(name)); }
+    [[nodiscard]] bool has_task(std::string_view name) const { return std::ranges::find(tasks_, name) != tasks_.end(); }
+    // forge.events.on: a subscription's id (> 0), or -1 if there is no such
+    // declared event. subscription:cancel.
+    int32_t subscribe(std::string_view event);
+    void unsubscribe(int32_t id);
 
     // A new state running the chunk. Throws plugin_error.
     std::unique_ptr<state> open(bool worker);
 
 private:
+    struct subscription {
+        int32_t id;
+        int32_t event;
+    };
+
     plugin_host& host_;
     std::string source_;
     std::vector<const Service*> allowed_;
     std::unique_ptr<state> main_;
-    std::unordered_map<int32_t, std::string> names_; // events it subscribed to, by id
+    std::vector<subscription> subscriptions_; // in subscription order
+    int32_t next_subscription_ = 1;
+    std::vector<std::string> tasks_; // the functions of plugin.tasks
     std::string error_;
     int depth_ = 0;
-    bool has_worker_ = false;
 };
 
 // Gives a state its budget for one call from the host.
@@ -611,9 +633,10 @@ void push_decoded(lua_State* L, const type_table& types, wire::reader& r, type_r
     r.leave();
 }
 
-// Argument `idx` (number `n` for messages) as a value of `type`.
-// Structured values are encoded into `storage`, which must outlive the call.
-forge_value to_param(lua_State* L, int idx, int n, const Method& method, type_ref type, const Limits& limits,
+// Argument `idx` (number `n` for messages) as a value of `type` (of
+// `types`). Structured values are encoded into `storage`, which must outlive
+// the call.
+forge_value to_param(lua_State* L, int idx, int n, const type_table* types, type_ref type, const Limits& limits,
                      std::string_view where, std::string_view param, std::deque<std::string>& storage)
 {
     auto bad = [&](std::string_view why) {
@@ -621,13 +644,13 @@ forge_value to_param(lua_State* L, int idx, int n, const Method& method, type_re
     };
     const int t = lua_type(L, idx);
     if (encoded_type(type)) {
-        if (method.types == nullptr) {
+        if (types == nullptr) {
             bad("no type table");
         }
         std::string& bytes = storage.emplace_back();
         std::string why;
         try {
-            lua_encoder(L, *method.types, limits, bytes).value(idx, type, 0);
+            lua_encoder(L, *types, limits, bytes).value(idx, type, 0);
         } catch (const codec_error& e) {
             why = e.what();
         }
@@ -744,6 +767,18 @@ state& usable(lua_State* L, std::string_view what)
     return s;
 }
 
+// While it lives, raise() raises forge.errors of `code` (values being converted).
+struct code_scope {
+    state& s;
+    int32_t previous;
+    code_scope(state& st, int32_t code) : s(st), previous(st.raise_code) { s.raise_code = code; }
+    ~code_scope() { s.raise_code = previous; }
+    code_scope(const code_scope&) = delete;
+    code_scope& operator=(const code_scope&) = delete;
+    code_scope(code_scope&&) = delete;
+    code_scope& operator=(code_scope&&) = delete;
+};
+
 // ---------------------------------------------------------------- services
 
 // upvalues: the Service, the Method, the service's table (for colon calls).
@@ -761,14 +796,6 @@ int call_method(lua_State* L)
     std::vector<forge_value> args;
     std::deque<std::string> storage; // encoded arguments
     // Errors converting the arguments are forge.errors (invalid_argument).
-    struct code_scope {
-        state& s;
-        int32_t previous;
-        code_scope(state& st, int32_t code) : s(st), previous(st.raise_code) { s.raise_code = code; }
-        ~code_scope() { s.raise_code = previous; }
-        code_scope(const code_scope&) = delete;
-        code_scope& operator=(const code_scope&) = delete;
-    };
     std::optional<code_scope> converting(std::in_place, s, FORGE_ERROR_INVALID_ARGUMENT);
     if (sig.variadic()) {
         args = to_values(L, first, limits, where);
@@ -781,7 +808,8 @@ int call_method(lua_State* L)
         args.reserve(sig.params.size());
         for (size_t i = 0; i < sig.params.size(); ++i) {
             const int n = static_cast<int>(i) + 1;
-            args.push_back(to_param(L, first + n - 1, n, method, sig.params[i], limits, where, sig.names[i], storage));
+            args.push_back(
+                to_param(L, first + n - 1, n, method.types, sig.params[i], limits, where, sig.names[i], storage));
         }
     }
 
@@ -846,63 +874,318 @@ void open_services(lua_State* L, const std::vector<const Service*>& services)
 
 // ---------------------------------------------------------------- the forge module
 
-int forge_subscribe(lua_State* L)
+// Registry fields: the plugin's event handlers by subscription id, its tasks'
+// continuations by task id, and the metatables of subscriptions and tasks.
+constexpr const char* handlers_key = "forge.handlers";
+constexpr const char* continuations_key = "forge.continuations";
+constexpr const char* subscription_key = "forge.subscription";
+constexpr const char* task_key = "forge.task";
+
+// Pushes the arguments of event `decl` as Lua values.
+void push_args(lua_State* L, const Event& decl, std::span<const forge_value> args)
 {
-    state& s = usable(L, "forge.subscribe");
-    const std::string_view name = host_string(L, (luaL_checktype(L, 1, LUA_TSTRING), 1), s.plugin->limits());
-    if (s.worker) {
-        return raise(L, "forge.subscribe: not from a worker");
+    luaL_checkstack(L, static_cast<int>(std::min<size_t>(args.size(), INT_MAX - 8)) + 2, "too many arguments");
+    for (size_t i = 0; i < args.size(); ++i) {
+        const forge_value& v = args[i];
+        if (v.type == FORGE_TYPE_ENCODED) {
+            wire::reader r(std::string_view(v.as.str.data, v.as.str.len), 1024);
+            push_decoded(L, *decl.types, r, decl.signature.params[i]);
+            r.finish();
+        } else {
+            push_value(L, v);
+        }
     }
-    Events& events = s.plugin->owner().events();
-    const int32_t id = events.intern(name);
-    events.subscribe(id, s.plugin);
-    s.plugin->subscribed(id, std::string(name));
+}
+
+// The id of the subscription or task (its metatable: `metatable`) at `idx`.
+lua_Integer id_field(lua_State* L, int idx, const char* metatable, std::string_view what)
+{
+    bool same = false;
+    if (lua_type(L, idx) == LUA_TTABLE && lua_getmetatable(L, idx) != 0) {
+        luaL_getmetatable(L, metatable);
+        same = lua_rawequal(L, -1, -2) != 0;
+        lua_pop(L, 2);
+    }
+    if (!same) {
+        raise(L, std::format("{} expected, got {}", what, luaL_typename(L, idx)));
+    }
+    lua_pushliteral(L, "id");
+    lua_rawget(L, idx);
+    const lua_Integer id = lua_tointeger(L, -1);
+    lua_pop(L, 1);
+    return id;
+}
+
+// forge.events.on(name, handler) -> subscription
+int events_on(lua_State* L)
+{
+    state& s = usable(L, "forge.events.on");
+    const std::string_view name = host_string(L, (luaL_checktype(L, 1, LUA_TSTRING), 1), s.plugin->limits());
+    luaL_checktype(L, 2, LUA_TFUNCTION);
+    if (s.worker) {
+        return raise(L, "forge.events.on: not from a task");
+    }
+    const int32_t id = s.plugin->subscribe(name);
+    if (id < 0) {
+        return raise_error(L, FORGE_ERROR_NOT_FOUND, std::format("forge.events.on: unknown event '{}'", name));
+    }
+    lua_getfield(L, LUA_REGISTRYINDEX, handlers_key);
+    lua_pushvalue(L, 2);
+    lua_rawseti(L, -2, id);
+    lua_pop(L, 1);
+    lua_createtable(L, 0, 2);
     lua_pushinteger(L, id);
+    lua_setfield(L, -2, "id");
+    lua_pushvalue(L, 1);
+    lua_setfield(L, -2, "event");
+    luaL_setmetatable(L, subscription_key);
     return 1;
 }
 
-int forge_unsubscribe(lua_State* L)
+// subscription:cancel()
+int subscription_cancel(lua_State* L)
 {
-    state& s = usable(L, "forge.unsubscribe");
-    const std::string_view name = host_string(L, (luaL_checktype(L, 1, LUA_TSTRING), 1), s.plugin->limits());
-    if (s.worker) {
-        return raise(L, "forge.unsubscribe: not from a worker");
+    state& s = usable(L, "subscription:cancel");
+    const lua_Integer id = id_field(L, 1, subscription_key, "a subscription");
+    if (id >= 0 && id <= INT32_MAX) {
+        s.plugin->unsubscribe(static_cast<int32_t>(id));
+        lua_getfield(L, LUA_REGISTRYINDEX, handlers_key);
+        lua_pushnil(L);
+        lua_rawseti(L, -2, id);
+        lua_pop(L, 1);
     }
-    Events& events = s.plugin->owner().events();
-    events.unsubscribe(events.intern(name), s.plugin);
     return 0;
 }
 
-int forge_emit(lua_State* L)
+// forge.events.emit(name, ...): posted, checked against its declaration.
+int events_emit(lua_State* L)
 {
-    state& s = usable(L, "forge.emit");
+    state& s = usable(L, "forge.events.emit");
     const Limits& limits = s.plugin->limits();
     const std::string_view name = host_string(L, (luaL_checktype(L, 1, LUA_TSTRING), 1), limits);
-    const std::vector<forge_value> values = to_values(L, 2, limits, "forge.emit");
     Events& events = s.plugin->owner().events();
-    events.post(events.intern(name), values);
+    const int32_t id = events.find(name);
+    const Event* decl = events.declaration(id);
+    if (decl == nullptr) {
+        return raise_error(L, FORGE_ERROR_NOT_FOUND, std::format("forge.events.emit: unknown event '{}'", name));
+    }
+    const std::string where = std::format("forge.events.emit '{}'", name);
+    const Signature& sig = decl->signature;
+    std::vector<forge_value> values;
+    std::deque<std::string> storage;
+    {
+        const code_scope converting(s, FORGE_ERROR_INVALID_ARGUMENT);
+        const int given = lua_gettop(L) - 1;
+        if (given != static_cast<int>(sig.params.size())) {
+            return raise(L, std::format("{} takes {} argument{}, got {}", where, sig.params.size(),
+                                        sig.params.size() == 1 ? "" : "s", given));
+        }
+        values.reserve(sig.params.size());
+        for (size_t i = 0; i < sig.params.size(); ++i) {
+            const int n = static_cast<int>(i) + 1;
+            values.push_back(to_param(L, n + 1, n, decl->types, sig.params[i], limits, where, sig.names[i], storage));
+        }
+    }
+    if (std::string why = events.check(id, values); !why.empty()) {
+        return raise_error(L, FORGE_ERROR_INVALID_ARGUMENT, std::format("{}: {}", where, why));
+    }
+    events.post(id, values);
     return 0;
 }
 
-int forge_spawn(lua_State* L)
-{
-    state& s = usable(L, "forge.spawn");
-    const Limits& limits = s.plugin->limits();
-    const std::string_view job = host_string(L, (luaL_checktype(L, 1, LUA_TSTRING), 1), limits);
-    std::string_view input;
-    if (!lua_isnoneornil(L, 2)) {
-        input = host_string(L, (luaL_checktype(L, 2, LUA_TSTRING), 2), limits);
+// ---------------------------------------------------------------- task values
+
+// A task's arguments and results go from one Lua state to another (the
+// plugin's and a worker's): any number of nil, booleans, numbers, strings,
+// and tables of those, written as tagged values. Both ends are the same
+// plugin; the reader still checks every bound.
+enum class lua_tag : uint8_t { nil, no, yes, integer, number, string, table };
+
+class lua_value_writer {
+public:
+    lua_value_writer(lua_State* L, const Limits& limits, std::string& out) : L_(L), limits_(limits), w_(out), out_(out)
+    {
     }
+
+    void values(int first, int count)
+    {
+        w_.u32(static_cast<uint32_t>(count));
+        for (int i = 0; i < count; ++i) {
+            value(first + i, 0);
+        }
+    }
+
+private:
+    void value(int idx, uint32_t depth)
+    {
+        idx = lua_absindex(L_, idx);
+        switch (lua_type(L_, idx)) {
+        case LUA_TNIL: tag(lua_tag::nil); break;
+        case LUA_TBOOLEAN: tag(lua_toboolean(L_, idx) != 0 ? lua_tag::yes : lua_tag::no); break;
+        case LUA_TNUMBER:
+            if (lua_isinteger(L_, idx) != 0) {
+                tag(lua_tag::integer);
+                w_.le(static_cast<int64_t>(lua_tointeger(L_, idx)));
+            } else {
+                tag(lua_tag::number);
+                w_.le(static_cast<double>(lua_tonumber(L_, idx)));
+            }
+            break;
+        case LUA_TSTRING: {
+            size_t len = 0;
+            const char* str = lua_tolstring(L_, idx, &len);
+            tag(lua_tag::string);
+            w_.length(len);
+            w_.raw(str, len);
+            break;
+        }
+        case LUA_TTABLE: {
+            if (depth >= limits_.max_value_depth) {
+                throw codec_error(std::format("tables nested deeper than {} (or a cycle)", limits_.max_value_depth));
+            }
+            luaL_checkstack(L_, 3, "nested tables");
+            tag(lua_tag::table);
+            const size_t at = out_.size();
+            w_.u32(0); // the number of pairs, once known
+            uint32_t pairs = 0;
+            lua_pushnil(L_);
+            while (lua_next(L_, idx) != 0) {
+                value(-2, depth + 1);
+                value(-1, depth + 1);
+                lua_pop(L_, 1);
+                ++pairs;
+            }
+            for (size_t i = 0; i < 4; ++i) {
+                out_[at + i] = static_cast<char>((pairs >> (8 * i)) & 0xFF);
+            }
+            break;
+        }
+        default:
+            throw codec_error(std::format("a {} cannot be passed to or from a task (nil, booleans, numbers, strings "
+                                          "and tables of those can)",
+                                          luaL_typename(L_, idx)));
+        }
+        if (out_.size() > limits_.max_string_bytes) {
+            throw codec_error(std::format("values of more than {} bytes", limits_.max_string_bytes));
+        }
+    }
+
+    void tag(lua_tag t) { w_.u8(static_cast<uint8_t>(t)); }
+
+    lua_State* L_;
+    const Limits& limits_;
+    wire::writer w_;
+    std::string& out_;
+};
+
+// Pushes the values lua_value_writer wrote; returns how many.
+int push_lua_values(lua_State* L, std::string_view bytes, const Limits& limits)
+{
+    wire::reader r(bytes, limits.max_value_depth + 1);
+    const size_t count = r.count();
+    luaL_checkstack(L, static_cast<int>(std::min<size_t>(count, INT_MAX - 8)) + 2, "too many values");
+    struct reader {
+        lua_State* L;
+        wire::reader& r;
+        void value()
+        {
+            switch (static_cast<lua_tag>(r.le<uint8_t>())) {
+            case lua_tag::nil: lua_pushnil(L); return;
+            case lua_tag::no: lua_pushboolean(L, 0); return;
+            case lua_tag::yes: lua_pushboolean(L, 1); return;
+            case lua_tag::integer: lua_pushinteger(L, r.le<int64_t>()); return;
+            case lua_tag::number: lua_pushnumber(L, r.le<double>()); return;
+            case lua_tag::string: {
+                const std::string_view s = r.take(r.u32());
+                lua_pushlstring(L, s.data(), s.size());
+                return;
+            }
+            case lua_tag::table: {
+                r.enter();
+                const size_t pairs = r.count();
+                luaL_checkstack(L, 3, "nested tables");
+                lua_createtable(L, 0, static_cast<int>(std::min<size_t>(pairs, 1024)));
+                for (size_t i = 0; i < pairs; ++i) {
+                    value();
+                    value();
+                    if (lua_isnil(L, -2)) {
+                        throw codec_error("a nil table key");
+                    }
+                    lua_rawset(L, -3);
+                }
+                r.leave();
+                return;
+            }
+            default: throw codec_error("invalid task value");
+            }
+        }
+    } read{L, r};
+    for (size_t i = 0; i < count; ++i) {
+        read.value();
+    }
+    r.finish();
+    return static_cast<int>(count);
+}
+
+// forge.tasks.spawn(name, ...) -> task: runs plugin.tasks[name](...) on a worker.
+int tasks_spawn(lua_State* L)
+{
+    state& s = usable(L, "forge.tasks.spawn");
+    const Limits& limits = s.plugin->limits();
+    const std::string_view name = host_string(L, (luaL_checktype(L, 1, LUA_TSTRING), 1), limits);
     if (s.worker) {
-        return raise(L, "forge.spawn: not from a worker");
+        return raise(L, "forge.tasks.spawn: not from a task");
     }
     if (s.loading) {
-        return raise(L, "forge.spawn: not while the plugin loads (spawn from on_load or later)");
+        return raise(L, "forge.tasks.spawn: not while the plugin loads (spawn from on_load or later)");
     }
-    if (!s.plugin->has_worker()) {
-        return raise(L, "forge.spawn: the plugin has no worker function");
+    if (!s.plugin->has_task(name)) {
+        return raise_error(L, FORGE_ERROR_NOT_FOUND,
+                           std::format("forge.tasks.spawn: the plugin has no task '{}' (in plugin.tasks)", name));
     }
-    lua_pushinteger(L, s.plugin->owner().spawn(*s.plugin, std::string(job), std::string(input)));
+    std::string args;
+    std::string why;
+    try {
+        lua_value_writer(L, limits, args).values(2, lua_gettop(L) - 1);
+    } catch (const codec_error& e) {
+        why = e.what();
+    }
+    if (!why.empty()) {
+        return raise_error(L, FORGE_ERROR_INVALID_ARGUMENT, std::format("forge.tasks.spawn '{}': {}", name, why));
+    }
+    int64_t id = 0;
+    try {
+        id = s.plugin->owner().spawn(*s.plugin, std::string(name), std::move(args));
+    } catch (const plugin_error& e) {
+        why = e.what();
+    }
+    if (!why.empty()) {
+        return raise_error(L, FORGE_ERROR_FAILED, why);
+    }
+    lua_createtable(L, 0, 2);
+    lua_pushinteger(L, id);
+    lua_setfield(L, -2, "id");
+    lua_pushvalue(L, 1);
+    lua_setfield(L, -2, "name");
+    luaL_setmetatable(L, task_key);
+    return 1;
+}
+
+// task:then_(continuation) -> task: continuation(true, results...) or
+// continuation(false, err) when it ends.
+int task_then(lua_State* L)
+{
+    usable(L, "task:then_");
+    const lua_Integer id = id_field(L, 1, task_key, "a task");
+    luaL_checktype(L, 2, LUA_TFUNCTION);
+    lua_getfield(L, LUA_REGISTRYINDEX, continuations_key);
+    if (lua_rawgeti(L, -1, id) != LUA_TNIL) {
+        return raise(L, "task:then_: the task has a continuation already");
+    }
+    lua_pop(L, 1);
+    lua_pushvalue(L, 2);
+    lua_rawseti(L, -2, id);
+    lua_settop(L, 1);
     return 1;
 }
 
@@ -1058,12 +1341,28 @@ void open_libraries(lua_State* L, state& s)
     lua_pushcfunction(L, &guarded<forge_require>);
     lua_setglobal(L, "require");
 
+    // Registry tables: event handlers, task continuations, and the
+    // (locked) metatables of subscriptions and tasks.
+    lua_newtable(L);
+    lua_setfield(L, LUA_REGISTRYINDEX, handlers_key);
+    lua_newtable(L);
+    lua_setfield(L, LUA_REGISTRYINDEX, continuations_key);
+    for (const auto& [key, method, function] : {
+             std::tuple{subscription_key, "cancel", &guarded<subscription_cancel>},
+             std::tuple{task_key, "then_", &guarded<task_then>},
+         }) {
+        luaL_newmetatable(L, key);
+        lua_createtable(L, 0, 1);
+        lua_pushcfunction(L, function);
+        lua_setfield(L, -2, method);
+        lua_setfield(L, -2, "__index");
+        lua_pushboolean(L, 0);
+        lua_setfield(L, -2, "__metatable");
+        lua_pop(L, 1);
+    }
+
     // The forge module.
-    static const std::array<luaL_Reg, 6> functions{{
-        {"subscribe", &guarded<forge_subscribe>},
-        {"unsubscribe", &guarded<forge_unsubscribe>},
-        {"emit", &guarded<forge_emit>},
-        {"spawn", &guarded<forge_spawn>},
+    static const std::array<luaL_Reg, 2> functions{{
         {"log", &guarded<forge_log>},
         {nullptr, nullptr},
     }};
@@ -1092,6 +1391,22 @@ void open_libraries(lua_State* L, state& s)
         lua_setfield(L, -2, name);
     }
     lua_setfield(L, -2, "errors");
+    // forge.events and forge.tasks.
+    static const std::array<luaL_Reg, 3> event_functions{{
+        {"on", &guarded<events_on>},
+        {"emit", &guarded<events_emit>},
+        {nullptr, nullptr},
+    }};
+    static const std::array<luaL_Reg, 2> task_functions{{
+        {"spawn", &guarded<tasks_spawn>},
+        {nullptr, nullptr},
+    }};
+    lua_createtable(L, 0, static_cast<int>(event_functions.size()));
+    luaL_setfuncs(L, event_functions.data(), 0);
+    lua_setfield(L, -2, "events");
+    lua_createtable(L, 0, static_cast<int>(task_functions.size()));
+    luaL_setfuncs(L, task_functions.data(), 0);
+    lua_setfield(L, -2, "tasks");
     lua_pushstring(L, s.plugin->name().c_str());
     lua_setfield(L, -2, "name");
     lua_pushboolean(L, s.worker ? 1 : 0);
@@ -1155,7 +1470,7 @@ std::unique_ptr<state> lua_plugin::open(bool worker)
     arm(*s);
 
     const std::string chunkname = std::format("={}.lua", name());
-    bool has_worker = false;
+    std::vector<std::string> tasks;
     const int status = protect(s->L, [&](lua_State* L) {
         open_libraries(L, *s);
         open_services(L, allowed_);
@@ -1170,8 +1485,29 @@ std::unique_ptr<state> lua_plugin::open(bool worker)
             raise(L,
                   std::format("the plugin must return a table of hooks (or nothing), not a {}", luaL_typename(L, -1)));
         }
-        lua_getfield(L, -1, "worker");
-        has_worker = lua_isfunction(L, -1);
+        // Hooks of the plugins before typed events: they would never be called.
+        for (const auto& [old, now] : {std::pair{"on_event", "subscribe with forge.events.on(name, handler)"},
+                                       std::pair{"worker", "put tasks in plugin.tasks, run them with "
+                                                           "forge.tasks.spawn(name, ...)"}}) {
+            if (lua_getfield(L, -1, old) != LUA_TNIL) {
+                raise(L, std::format("plugin.{} is no longer called: {} (see docs/lua.md)", old, now));
+            }
+            lua_pop(L, 1);
+        }
+        // plugin.tasks: functions by name.
+        const int t = lua_getfield(L, -1, "tasks");
+        if (t == LUA_TTABLE) {
+            lua_pushnil(L);
+            while (lua_next(L, -2) != 0) {
+                if (lua_type(L, -2) != LUA_TSTRING || !lua_isfunction(L, -1) || !valid_hook(lua_tostring(L, -2))) {
+                    raise(L, "plugin.tasks must map task names ([A-Za-z0-9_], at most 64 bytes) to functions");
+                }
+                tasks.emplace_back(lua_tostring(L, -2));
+                lua_pop(L, 1);
+            }
+        } else if (t != LUA_TNIL) {
+            raise(L, std::format("plugin.tasks is a {}, not a table", luaL_typename(L, -1)));
+        }
         lua_pop(L, 1);
         lua_setfield(L, LUA_REGISTRYINDEX, hooks_key);
     });
@@ -1180,7 +1516,7 @@ std::unique_ptr<state> lua_plugin::open(bool worker)
     }
     s->loading = false;
     if (!worker) {
-        has_worker_ = has_worker;
+        tasks_ = std::move(tasks);
     }
     return s;
 }
@@ -1252,48 +1588,110 @@ std::optional<int32_t> lua_plugin::call(std::string_view hook)
     return result;
 }
 
+int32_t lua_plugin::subscribe(std::string_view event)
+{
+    Events& events = host_.events();
+    const int32_t id = events.find(event);
+    if (id < 0) {
+        return -1;
+    }
+    if (next_subscription_ == INT32_MAX) {
+        throw plugin_error("too many subscriptions");
+    }
+    events.subscribe(id, this);
+    subscriptions_.push_back({next_subscription_, id});
+    return next_subscription_++;
+}
+
+void lua_plugin::unsubscribe(int32_t id)
+{
+    auto it = std::ranges::find(subscriptions_, id, &subscription::id);
+    if (it == subscriptions_.end()) {
+        return;
+    }
+    const int32_t event = it->event;
+    subscriptions_.erase(it);
+    if (std::ranges::find(subscriptions_, event, &subscription::event) == subscriptions_.end()) {
+        host_.events().unsubscribe(event, this);
+    }
+}
+
 int32_t lua_plugin::deliver(int32_t event, std::span<const forge_value> args)
 {
-    if (busy()) {
+    const Event* decl = host_.events().declaration(event);
+    if (busy() || decl == nullptr) {
         return 0;
     }
+    // A copy: a handler may subscribe or cancel.
+    const std::vector<subscription> subs = subscriptions_;
+    for (const subscription& sub : subs) {
+        if (sub.event != event
+            || std::ranges::find(subscriptions_, sub.id, &subscription::id) == subscriptions_.end()) {
+            continue;
+        }
+        const running run(depth_);
+        prepare(*main_);
+        int32_t handled = 0;
+        const int status = protect(main_->L, [&](lua_State* L) {
+            lua_getfield(L, LUA_REGISTRYINDEX, handlers_key);
+            if (lua_rawgeti(L, -1, sub.id) != LUA_TFUNCTION) {
+                return;
+            }
+            push_args(L, *decl, args);
+            lua_call(L, static_cast<int>(args.size()), 1);
+            if (lua_type(L, -1) == LUA_TBOOLEAN) {
+                handled = lua_toboolean(L, -1) != 0 ? 1 : 0;
+            } else if (!lua_isnil(L, -1)) {
+                int ok = 0;
+                const lua_Integer r = lua_tointegerx(L, -1, &ok);
+                if (ok == 0 || r < std::numeric_limits<int32_t>::min() || r > std::numeric_limits<int32_t>::max()) {
+                    raise(L, std::format("the handler of {} returned a {} (expected a boolean, nothing or an i32)",
+                                         decl->name, luaL_typename(L, -1)));
+                }
+                handled = static_cast<int32_t>(r);
+            }
+        });
+        if (status != LUA_OK) {
+            log(host_.log(), log_level::error, "Plugin {}: event {}: {}", name(), decl->name, failure(*main_, status));
+            continue;
+        }
+        if (handled != 0) {
+            return handled;
+        }
+    }
+    return 0;
+}
+
+void lua_plugin::complete(int64_t task, task_outcome outcome)
+{
     const running run(depth_);
     prepare(*main_);
-    int32_t handled = 0;
+    bool continued = false;
     const int status = protect(main_->L, [&](lua_State* L) {
-        lua_getfield(L, LUA_REGISTRYINDEX, hooks_key);
-        if (lua_getfield(L, -1, "on_event") == LUA_TNIL) {
+        lua_getfield(L, LUA_REGISTRYINDEX, continuations_key);
+        if (lua_rawgeti(L, -1, task) == LUA_TNIL) {
             return;
         }
-        luaL_checkstack(L, static_cast<int>(std::min<size_t>(args.size(), INT_MAX - 8)) + 2, "too many arguments");
-        if (auto it = names_.find(event); it != names_.end()) {
-            lua_pushlstring(L, it->second.data(), it->second.size());
-        } else if (event == host_.worker_event()) {
-            lua_pushliteral(L, "forge.worker");
+        lua_pushnil(L);
+        lua_rawseti(L, -3, task); // done with it
+        continued = true;
+        if (outcome.ok) {
+            lua_pushboolean(L, 1);
+            const int count = push_lua_values(L, outcome.data, limits());
+            lua_call(L, count + 1, 0);
         } else {
-            lua_pushinteger(L, event);
-        }
-        for (const forge_value& v : args) {
-            push_value(L, v);
-        }
-        lua_call(L, static_cast<int>(args.size()) + 1, 1);
-        if (lua_type(L, -1) == LUA_TBOOLEAN) {
-            handled = lua_toboolean(L, -1) != 0 ? 1 : 0;
-        } else if (!lua_isnil(L, -1)) {
-            int ok = 0;
-            const lua_Integer r = lua_tointegerx(L, -1, &ok);
-            if (ok == 0 || r < std::numeric_limits<int32_t>::min() || r > std::numeric_limits<int32_t>::max()) {
-                raise(L, std::format("on_event returned a {} (expected a boolean, nothing or an i32)",
-                                     luaL_typename(L, -1)));
-            }
-            handled = static_cast<int32_t>(r);
+            lua_pushboolean(L, 0);
+            push_error(L, outcome.code, outcome.data, 0);
+            lua_call(L, 2, 0);
         }
     });
     if (status != LUA_OK) {
-        log(host_.log(), log_level::error, "Plugin {}: on_event: {}", name(), failure(*main_, status));
-        return 0;
+        log(host_.log(), log_level::error, "Plugin {}: continuation of task {}: {}", name(), task,
+            failure(*main_, status));
+    } else if (!continued && !outcome.ok) {
+        log(host_.log(), log_level::warn, "Plugin {}: task {} failed, and has no continuation: {}", name(), task,
+            outcome.data);
     }
-    return handled;
 }
 
 // ---------------------------------------------------------------- workers
@@ -1302,30 +1700,41 @@ class lua_worker final : public plugin_worker {
 public:
     explicit lua_worker(std::unique_ptr<state> s) : s_(std::move(s)) { }
 
-    outcome run(const std::string& job, const std::string& input) override
+    task_outcome run(std::string_view task, std::string_view args) override
     {
         prepare(*s_);
         std::string output;
+        const Limits& limits = s_->plugin->limits();
         const int status = protect(s_->L, [&](lua_State* L) {
             lua_getfield(L, LUA_REGISTRYINDEX, hooks_key);
-            if (lua_getfield(L, -1, "worker") != LUA_TFUNCTION) {
-                raise(L, "the plugin has no worker function");
+            if (lua_getfield(L, -1, "tasks") != LUA_TTABLE) {
+                raise(L, "the plugin has no tasks");
             }
-            lua_pushlstring(L, job.data(), job.size());
-            lua_pushlstring(L, input.data(), input.size());
-            lua_call(L, 2, 1);
-            if (lua_type(L, -1) == LUA_TSTRING || lua_type(L, -1) == LUA_TNUMBER) {
-                output = host_string(L, -1, s_->plugin->limits());
-            } else if (!lua_isnil(L, -1)) {
-                raise(L, std::format("worker returned a {} (expected a string or nothing)", luaL_typename(L, -1)));
+            lua_pushlstring(L, task.data(), task.size());
+            if (lua_rawget(L, -2) != LUA_TFUNCTION) {
+                raise(L, std::format("the plugin has no task '{}'", task));
             }
+            const int base = lua_gettop(L) - 1;
+            const int count = push_lua_values(L, args, limits);
+            lua_call(L, count, LUA_MULTRET);
+            lua_value_writer(L, limits, output).values(base + 1, lua_gettop(L) - base);
         });
         if (status != LUA_OK) {
+            int32_t code = FORGE_ERROR_FAILED;
+            if (lua_gettop(s_->L) > 0 && is_forge_error(s_->L, -1)) {
+                lua_pushliteral(s_->L, "code");
+                lua_rawget(s_->L, -2);
+                if (lua_isinteger(s_->L, -1) != 0) {
+                    const lua_Integer c = lua_tointeger(s_->L, -1);
+                    code = c > 0 && c <= std::numeric_limits<int32_t>::max() ? static_cast<int32_t>(c) : code;
+                }
+                lua_pop(s_->L, 1);
+            }
             // After running out of time, fuel or memory, start afresh.
             const bool spent = s_->stopped != state::stop::none || status == LUA_ERRMEM;
-            return {false, failure(*s_, status), !spent};
+            return {false, code, failure(*s_, status), !spent};
         }
-        return {true, std::move(output), true};
+        return {true, 0, std::move(output), true};
     }
 
 private:

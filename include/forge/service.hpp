@@ -41,9 +41,12 @@
 // for variadic methods. Exceptions thrown by a method become errors returned
 // to the plugin (Rust `Err`, a Lua error); they never cross the ABI.
 //
-// Events call plugins back (see forge_events in <forge/abi.h>):
+// Events call plugins back (see forge_events in <forge/abi.h>). They are typed:
+// declared once, with the types of their arguments (the same as parameters'),
+// then checked at compile time where they are sent:
 //
-//     static const forge::event saved("notes.saved");
+//     inline constexpr forge::event<int64_t> saved{"notes.saved", {"id"}};
+//     r.event(saved);                             // declared with the library's services
 //     saved.post(id);                             // any thread, delivered on the host's next pump
 //     if (key.wanted()) handled = key.send(code) != 0; // now, main thread
 //
@@ -59,6 +62,7 @@
 
 #include <array>
 #include <atomic>
+#include <concepts>
 #include <cstdint>
 #include <cstring>
 #include <expected>
@@ -401,6 +405,9 @@ inline const forge_events*& events()
 
 } // namespace detail
 
+template <class... A>
+class event;
+
 // A service being registered: add its methods. T is the service's object, or
 // void for a service made of plain functions.
 template <class T>
@@ -477,6 +484,12 @@ public:
         return service_ref<T>(r_, id, name);
     }
 
+    // Declares event `e` (its name and the types of its arguments): plugins
+    // and the host can subscribe to it, and it can be sent. Throws if it is
+    // invalid, or was declared with other types.
+    template <class... A>
+    void event(const forge::event<A...>& e);
+
     [[nodiscard]] const forge_registrar* abi() const { return r_; }
 
 private:
@@ -496,58 +509,142 @@ int32_t run_library_init(const forge_registrar* r, F&& init) noexcept
     }
 }
 
-// An event this library (or host) sends to plugins; its name is interned on
-// first use. Arguments: int32_t, int64_t, double, bool, strings. Without a host
-// (tools loading the library), nothing is delivered.
+namespace detail {
+
+// What an event's argument of type A is as a forge_value: strings borrowed
+// from `arg`, structured values encoded into `storage`.
+template <class A, class B>
+forge_value event_value(const B& arg, std::string& storage)
+{
+    constexpr type_ref t = type_tag<A>();
+    if constexpr (t == structured_type) {
+        if constexpr (std::is_same_v<std::remove_cvref_t<B>, A>) {
+            storage = forge::encode(arg);
+        } else {
+            storage = forge::encode(A(arg));
+        }
+        forge_value v{FORGE_TYPE_ENCODED, {}};
+        v.as.str = {storage.data(), storage.size()};
+        return v;
+    } else if constexpr (t == FORGE_TYPE_STR) {
+        return to_abi(std::string_view(arg));
+    } else {
+        return to_abi(static_cast<A>(arg));
+    }
+}
+
+// The values of an event's arguments; `storage` holds the encoded ones.
+template <class... A, class... B>
+std::array<forge_value, sizeof...(A) + 1> event_values(std::array<std::string, sizeof...(A) + 1>& storage,
+                                                       const B&... args)
+{
+    static_assert(sizeof...(A) == sizeof...(B), "wrong number of event arguments");
+    return [&]<size_t... I>(std::index_sequence<I...>) {
+        return std::array<forge_value, sizeof...(A) + 1>{event_value<A>(args, storage[I])..., forge_value{}};
+    }(std::index_sequence_for<A...>{});
+}
+
+} // namespace detail
+
+// A typed event: its name, and the types of its arguments (int32_t, int64_t,
+// double, bool, std::string_view (or std::string), or an encodable type:
+// std::vector, std::optional, a record struct). Declare it with
+// registrar::event; plugins subscribe to it by name, and get its arguments
+// with these types. A constant expression:
+//
+//     inline constexpr forge::event<std::string_view, int64_t> joined{"app.joined", {"player", "level"}};
+//
+// send and post go to the host this binary registered with (detail::events():
+// a library, or the host application itself); Events::send(e, ...) to a
+// given runtime. Without a host (a bindings generator loading a library),
+// nothing is delivered.
+template <class... A>
 class event {
 public:
-    explicit constexpr event(std::string_view name) : name_(name) { }
+    // (Editors without reflection cannot tell records apart: not checked there.)
+    static_assert(!FORGE_HAS_REFLECTION
+                      || ((detail::type_tag<A>() != detail::invalid_type && detail::type_tag<A>() != FORGE_TYPE_VOID
+                           && detail::type_tag<A>() != FORGE_TYPE_ARGS)
+                          && ...),
+                  "unsupported event argument type: use int32_t, int64_t, double, bool, std::string_view, "
+                  "std::string, or an encodable type (std::vector, std::optional, a record struct)");
 
+    using names_type = std::array<std::string_view, sizeof...(A)>;
+    static constexpr size_t arity = sizeof...(A);
+
+    // `names` name the arguments in generated bindings (argN if empty).
+    constexpr explicit event(std::string_view name, names_type names = {}) : name_(name), names_(names) { }
+
+    [[nodiscard]] constexpr std::string_view name() const { return name_; }
+    [[nodiscard]] constexpr const names_type& names() const { return names_; }
+
+    // Whether anyone subscribed to it: skip building costly arguments.
     [[nodiscard]] bool wanted() const
     {
         const forge_events* e = detail::events();
-        return e && e->wanted(e->host, id(e));
+        return e != nullptr && e->wanted(e->host, id(e));
     }
 
     // Now, to the subscribers until one handles it: its result, or 0. Main
     // thread only; elsewhere it is posted.
-    template <class... A>
-    int32_t send(const A&... args) const
+    template <class... B>
+        requires(sizeof...(B) == sizeof...(A) && (std::constructible_from<A, const B&> && ...))
+    int32_t send(const B&... args) const
     {
         const forge_events* e = detail::events();
-        if (!e) {
+        if (e == nullptr) {
             return 0;
         }
-        const forge_value values[sizeof...(A) + 1] = {to_abi(args)..., {}};
-        return e->send(e->host, id(e), values, sizeof...(A));
+        std::array<std::string, sizeof...(A) + 1> storage;
+        const auto values = detail::event_values<A...>(storage, args...);
+        return e->send(e->host, id(e), values.data(), sizeof...(A));
     }
 
     // Queued for every subscriber, delivered on the host's next pump. Any thread.
-    template <class... A>
-    void post(const A&... args) const
+    template <class... B>
+        requires(sizeof...(B) == sizeof...(A) && (std::constructible_from<A, const B&> && ...))
+    void post(const B&... args) const
     {
         const forge_events* e = detail::events();
-        if (!e) {
+        if (e == nullptr) {
             return;
         }
-        const forge_value values[sizeof...(A) + 1] = {to_abi(args)..., {}};
-        e->post(e->host, id(e), values, sizeof...(A));
+        std::array<std::string, sizeof...(A) + 1> storage;
+        const auto values = detail::event_values<A...>(storage, args...);
+        e->post(e->host, id(e), values.data(), sizeof...(A));
     }
 
 private:
-    int32_t id(const forge_events* e) const
-    {
-        int32_t id = id_.load(std::memory_order_relaxed);
-        if (id < 0) {
-            id = e->intern(e->host, name_.data(), name_.size());
-            id_.store(id, std::memory_order_relaxed);
-        }
-        return id;
-    }
+    int32_t id(const forge_events* e) const { return e->intern(e->host, name_.data(), name_.size()); }
 
     std::string_view name_;
-    mutable std::atomic<int32_t> id_{-1};
+    names_type names_;
 };
+
+template <class... A>
+void registrar::event(const forge::event<A...>& e)
+{
+    if (r_->add_event == nullptr) {
+        throw std::runtime_error("this host cannot declare events");
+    }
+    const std::string name(e.name());
+    const std::array<type_ref, sizeof...(A) + 1> params{detail::type_ref_of<A>(r_)..., 0};
+    const std::vector<std::string> names = [&] {
+        std::vector<std::string> out;
+        for (size_t i = 0; i < sizeof...(A); ++i) {
+            out.push_back(e.names()[i].empty() ? std::format("arg{}", i) : std::string(e.names()[i]));
+        }
+        return out;
+    }();
+    std::array<const char*, sizeof...(A) + 1> ptrs{};
+    for (size_t i = 0; i < names.size(); ++i) {
+        ptrs[i] = names[i].c_str();
+    }
+    const forge_signature sig{params.data(), ptrs.data(), static_cast<uint32_t>(sizeof...(A)), FORGE_TYPE_VOID, 0};
+    if (r_->add_event(r_->host, name.c_str(), &sig) != 0) {
+        throw std::runtime_error(std::format("cannot declare event {} (invalid, or declared with other types)", name));
+    }
+}
 
 // Called from the posting thread after each post: lets an event loop that
 // sleeps wake up and pump.

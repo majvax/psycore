@@ -82,9 +82,8 @@ struct Runtime::impl final : plugin_host {
     explicit impl(Config c)
         : cfg(std::move(c))
         , log_(cfg.log ? cfg.log : stderr_sink(log_level::warn))
-        , events_(log_)
-        , registry_(events_.abi(), log_)
-        , worker_event_(events_.intern("forge.worker"))
+        , events_(log_, cfg.limits)
+        , registry_(events_, log_)
     {
 #if FORGE_WITH_WASM
         add(detail::make_wasm_backend(cfg));
@@ -111,17 +110,26 @@ struct Runtime::impl final : plugin_host {
     Events& events() override { return events_; }
     const forge::Config& config() const override { return cfg; }
     const log_sink& log() const override { return log_; }
-    int32_t worker_event() const override { return worker_event_; }
 
-    int64_t spawn(plugin& p, std::string job, std::string input) override
+    int64_t spawn(plugin& p, std::string task_name, std::string args) override
     {
         if (worker_count() == 0) {
-            throw std::runtime_error("plugin workers are disabled (Config::worker_threads = 0)");
+            throw plugin_error("plugin workers are disabled (Config::worker_threads = 0)");
+        }
+        if (!valid_hook(task_name)) {
+            throw plugin_error(std::format("invalid task name '{}'", task_name));
+        }
+        if (args.size() > cfg.limits.max_string_bytes) {
+            throw plugin_error(std::format("task {}: arguments of {} bytes exceed the limit ({})", task_name,
+                                           args.size(), cfg.limits.max_string_bytes));
         }
         const int64_t id = next_task++;
         {
             const std::scoped_lock lock(tasks_mutex);
-            tasks.push_back({&p, id, std::move(job), std::move(input)});
+            if (tasks.size() >= max_pending_tasks) {
+                throw plugin_error(std::format("task {}: {} tasks are waiting already", task_name, tasks.size()));
+            }
+            tasks.push_back({&p, id, std::move(task_name), std::move(args)});
         }
         start_workers(); // on first use: plugins that never spawn cost no thread
         tasks_ready.notify_one();
@@ -278,7 +286,11 @@ struct Runtime::impl final : plugin_host {
             const std::scoped_lock lock(tasks_mutex);
             std::erase_if(tasks, [&](const task& t) { return t.owner == p; });
         }
-        events_.forget(p); // also its queued results
+        events_.forget(p);
+        {
+            const std::scoped_lock lock(done_mutex);
+            std::erase_if(done, [&](const finished& f) { return f.owner == p; });
+        }
         std::filesystem::path source = std::move(it->source);
         plugins.erase(it);
         if (!tasks.empty()) {
@@ -290,10 +302,21 @@ struct Runtime::impl final : plugin_host {
 
     // ------------------------------------------------------------ workers
 
+    // Most tasks waiting for a worker: beyond, spawn fails (a plugin spawning
+    // in a loop cannot exhaust the host's memory).
+    static constexpr size_t max_pending_tasks = size_t{64} * 1024;
+
     struct task {
         plugin* owner = nullptr;
         int64_t id = 0;
-        std::string job, input;
+        std::string name, args;
+    };
+
+    // A task's outcome, waiting for the main thread.
+    struct finished {
+        plugin* owner = nullptr;
+        int64_t id = 0;
+        task_outcome outcome;
     };
 
     [[nodiscard]] unsigned worker_count() const
@@ -342,31 +365,68 @@ struct Runtime::impl final : plugin_host {
                 t = std::move(tasks.front());
                 tasks.pop_front();
             }
-            bool ok = false;
-            std::string output;
+            task_outcome outcome;
             try {
                 auto& w = instances[t.owner];
                 if (!w) {
                     w = t.owner->make_worker();
                 }
-                auto outcome = w->run(t.job, t.input);
-                ok = outcome.ok;
-                output = std::move(outcome.output);
+                outcome = w->run(t.name, t.args);
                 if (!outcome.reusable) {
                     instances.erase(t.owner); // after a trap, a fresh instance
                 }
             } catch (const std::exception& e) {
-                output = e.what();
+                outcome = {false, FORGE_ERROR_FAILED, e.what(), false};
                 instances.erase(t.owner);
             }
-            const forge_value values[] = {
-                to_abi(t.id),
-                to_abi(std::string_view(t.job)),
-                to_abi(ok),
-                to_abi(std::string_view(output)),
-            };
-            events_.post_to(t.owner, worker_event_, values);
+            if (!outcome.ok && outcome.code == 0) {
+                outcome.code = FORGE_ERROR_FAILED;
+            }
+            {
+                const std::scoped_lock lock(done_mutex);
+                done.push_back({t.owner, t.id, std::move(outcome)});
+            }
+            events_.wake();
         }
+    }
+
+    // Hands finished tasks to their plugins: those running now (a service
+    // they called pumps) get theirs at the next pump.
+    void complete_tasks()
+    {
+        std::vector<finished> ready;
+        {
+            const std::scoped_lock lock(done_mutex);
+            ready.swap(done);
+        }
+        std::vector<finished> later;
+        for (finished& f : ready) {
+            // A plugin unloaded meanwhile (by a hook of another) is gone.
+            if (std::ranges::find_if(plugins, [&](const entry& e) { return e.instance.get() == f.owner; })
+                == plugins.end()) {
+                continue;
+            }
+            if (f.owner->busy()) {
+                later.push_back(std::move(f));
+                continue;
+            }
+            try {
+                f.owner->complete(f.id, std::move(f.outcome));
+            } catch (const std::exception& e) {
+                detail::log(log_, log_level::error, "Plugin {}: task {}: {}", f.owner->name(), f.id, e.what());
+            }
+        }
+        if (!later.empty()) {
+            const std::scoped_lock lock(done_mutex);
+            done.insert(done.begin(), std::make_move_iterator(later.begin()), std::make_move_iterator(later.end()));
+        }
+    }
+
+    // Posted events, then finished tasks. Main thread.
+    void pump()
+    {
+        events_.pump();
+        complete_tasks();
     }
 
     // ------------------------------------------------------------ state
@@ -378,7 +438,6 @@ struct Runtime::impl final : plugin_host {
     log_sink log_;
     Events events_;
     Registry registry_;
-    int32_t worker_event_;
     std::vector<std::unique_ptr<backend>> backends;
     std::vector<entry> plugins;
     bool started = false;
@@ -387,6 +446,8 @@ struct Runtime::impl final : plugin_host {
     std::condition_variable_any tasks_ready;
     std::deque<task> tasks;
     std::atomic<int64_t> next_task{1};
+    std::mutex done_mutex;
+    std::vector<finished> done;
     std::mutex workers_mutex;
     std::vector<std::jthread> workers; // last: stopped first
 };
@@ -500,7 +561,7 @@ void Runtime::reload_plugin(std::string_view name)
     impl_->load_file(source);
     if (impl_->started) {
         impl_->invoke(impl_->get(name), "on_load");
-        impl_->events_.pump();
+        impl_->pump();
     }
 }
 
@@ -508,7 +569,7 @@ void Runtime::start()
 {
     for (auto& p : impl_->plugins) {
         impl_->invoke(*p.instance, "on_load");
-        impl_->events_.pump();
+        impl_->pump();
     }
     impl_->started = true;
 }
@@ -533,7 +594,7 @@ size_t Runtime::broadcast(std::string_view hook)
         if (!impl_->invoke(*impl_->plugins[i].instance, hook)) {
             ++failed;
         }
-        impl_->events_.pump();
+        impl_->pump();
     }
     return failed;
 }
@@ -545,7 +606,7 @@ std::optional<int32_t> Runtime::call(std::string_view plugin, std::string_view h
 
 void Runtime::pump()
 {
-    impl_->events_.pump();
+    impl_->pump();
 }
 
 std::vector<std::string> Runtime::plugins() const

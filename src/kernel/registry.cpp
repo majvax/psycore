@@ -1,3 +1,4 @@
+#include <forge/events.hpp>
 #include <forge/registry.hpp>
 #include <forge/version.hpp>
 
@@ -36,6 +37,14 @@ bool valid_identifier(std::string_view name)
     return alpha(name.front()) && std::ranges::all_of(name, [&](char c) { return alpha(c) || digit(c); });
 }
 
+bool valid_segment(std::string_view name)
+{
+    auto alpha = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; };
+    auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    return !name.empty() && alpha(name.front())
+           && std::ranges::all_of(name, [&](char c) { return alpha(c) || digit(c); });
+}
+
 // For registries without a runtime (bindings generators): events go nowhere.
 const forge_events no_events{
     nullptr,
@@ -47,6 +56,15 @@ const forge_events no_events{
 };
 
 } // namespace
+
+bool valid_event_name(std::string_view name)
+{
+    if (name.empty() || name.size() > 128) {
+        return false;
+    }
+    return std::ranges::all_of(std::views::split(name, '.'),
+                               [](auto segment) { return valid_segment(std::string_view(segment)); });
+}
 
 static std::string import_name(const type_table& types, std::string_view name, const Signature& sig)
 {
@@ -79,13 +97,29 @@ Registry::Registry(const forge_events* events, log_sink log)
 {
 }
 
+Registry::Registry(Events& events, log_sink log) : Registry(events.abi(), std::move(log))
+{
+    declare_to_ = &events;
+}
+
 Registry::~Registry()
 {
     // Services first (their code lives in the libraries), in reverse order.
     while (!services_.empty()) {
         services_.pop_back();
     }
-    libraries_.clear();
+    libraries_.clear(); // they may still post events while they go
+    if (declare_to_ != nullptr) {
+        for (const Event& e : events_list_) {
+            declare_to_->undeclare(e);
+        }
+    }
+}
+
+const Event* Registry::find_event(std::string_view name) const
+{
+    auto it = std::ranges::find(events_list_, name, &Event::name);
+    return it == events_list_.end() ? nullptr : &*it;
 }
 
 bool Registry::supports_shared_libraries()
@@ -135,8 +169,9 @@ void Registry::add_library_impl(std::string_view name, const std::function<int32
 
     const size_t before = services_.size();
     const size_t types_before = types_.types().size();
+    const size_t events_before = events_list_.size();
     current_library_ = name;
-    const forge_registrar registrar{FORGE_ABI_VERSION, this, events_, &add_service, &add_method, &add_type};
+    const forge_registrar registrar{FORGE_ABI_VERSION, this, events_, &add_service, &add_method, &add_type, &add_event};
     int32_t status = 1;
     try {
         status = init(&registrar);
@@ -148,6 +183,12 @@ void Registry::add_library_impl(std::string_view name, const std::function<int32
         // Nothing half-registered stays behind.
         while (services_.size() > before) {
             services_.pop_back();
+        }
+        while (events_list_.size() > events_before) {
+            if (declare_to_ != nullptr) {
+                declare_to_->undeclare(events_list_.back());
+            }
+            events_list_.pop_back();
         }
         types_.truncate(types_before);
         throw registry_error(std::format("library {} failed to initialize (status {})", name, status));
@@ -298,6 +339,50 @@ uint32_t Registry::add_type(void* host, const forge_type_desc* desc)
     } catch (const type_error& e) {
         return reject(e.what());
     }
+}
+
+int32_t Registry::add_event(void* host, const char* name, const forge_signature* sig)
+{
+    auto& self = *static_cast<Registry*>(host);
+    auto reject = [&](std::string_view why) {
+        detail::log(self.log_, log_level::error, "Library {}: cannot declare event '{}': {}", self.current_library_,
+                    name != nullptr ? name : "", why);
+        return -1;
+    };
+    if (sig == nullptr || self.sealed_) {
+        return reject("invalid call");
+    }
+    if (name == nullptr || !valid_event_name(name)) {
+        return reject("invalid name (segments of [A-Za-z_][A-Za-z0-9_]* joined by dots)");
+    }
+    if (sig->param_count > 64 || (sig->param_count > 0 && sig->params == nullptr) || sig->result != FORGE_TYPE_VOID
+        || sig->flags != 0) {
+        return reject("invalid parameters");
+    }
+    Signature signature;
+    signature.params.assign(sig->params, sig->params + sig->param_count);
+    for (uint32_t i = 0; i < sig->param_count; ++i) {
+        const char* param = sig->param_names != nullptr ? sig->param_names[i] : nullptr;
+        signature.names.emplace_back(param != nullptr && valid_identifier(param) ? std::string(param)
+                                                                                 : std::format("arg{}", i));
+    }
+    if (signature.variadic() || !valid_signature(self.types_, signature)) {
+        return reject("unsupported argument types");
+    }
+    if (const Event* other = self.find_event(name)) {
+        // The same event from another library: fine if it carries the same values.
+        if (other->signature.params != signature.params) {
+            return reject(std::format("declared by library {} with other types", other->library));
+        }
+        return 0;
+    }
+    self.events_list_.push_back({name, std::move(signature), self.current_library_, &self.types_});
+    if (self.declare_to_ != nullptr && !self.declare_to_->declare(self.events_list_.back())) {
+        self.events_list_.pop_back();
+        return reject("refused by the runtime's events");
+    }
+    detail::log(self.log_, log_level::debug, "  event {}", name);
+    return 0;
 }
 
 } // namespace forge

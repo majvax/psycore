@@ -3,8 +3,9 @@
 // FORGE_BACKEND_LUA); Runtime::add_backend adds your own.
 //
 // A backend loads plugins. A plugin is sandboxed code that calls the
-// registry's services, gets events, exposes hooks (on_load, on_unload,
-// anything the host calls) and may run jobs on workers. Backends never decide
+// registry's services, subscribes to declared events, exposes hooks (on_load,
+// on_unload, anything the host calls) and may run tasks on workers. Backends
+// never decide
 // whether a service call is allowed: they turn their language's values into
 // forge_values and back, and hand every call to forge::invoke, which applies
 // the rules (threads, types, limits) the same way for every language.
@@ -26,7 +27,7 @@
 namespace forge {
 
 // Bumped on any incompatible change to the classes below.
-inline constexpr uint32_t backend_api_version = 1;
+inline constexpr uint32_t backend_api_version = 2;
 
 // A plugin could not be loaded, or one of its calls failed.
 class plugin_error : public std::runtime_error {
@@ -35,6 +36,20 @@ public:
 };
 
 class plugin;
+
+// How a task ended: its result, or why it failed.
+struct task_outcome {
+    bool ok = false;
+    // When !ok: a FORGE_ERROR_* code, or the plugin's own.
+    int32_t code = 0;
+    // ok: the task's result, in whatever form its plugin's language wrote it
+    // (the kernel passes it on untouched, to the same plugin). Otherwise:
+    // what went wrong.
+    std::string data;
+    // false: the worker's instance is spent (it trapped, ran out of its
+    // budget): the next task needs a fresh one.
+    bool reusable = true;
+};
 
 // What plugins get from the runtime.
 class plugin_host {
@@ -48,10 +63,12 @@ public:
     virtual Events& events() = 0;
     [[nodiscard]] virtual const Config& config() const = 0;
     [[nodiscard]] virtual const log_sink& log() const = 0;
-    // A task for `p`'s workers; its id. Throws if there are no workers.
-    virtual int64_t spawn(plugin& p, std::string job, std::string input) = 0;
-    // The id of "forge.worker", the event a worker's end is posted as.
-    [[nodiscard]] virtual int32_t worker_event() const = 0;
+    // Runs task `task` of plugin `p` (a name, as valid_hook) on a worker,
+    // with `args` (in whatever form p's language wrote them: the kernel passes
+    // them on, at most Limits::max_string_bytes); its id (> 0). Its outcome
+    // comes back to p.complete() on the main thread, from Runtime::pump.
+    // Throws plugin_error if there are no workers, or too many tasks wait.
+    virtual int64_t spawn(plugin& p, std::string task, std::string args) = 0;
 
     // The services plugin `name` may call (Config::allow_service).
     [[nodiscard]] std::vector<const Service*> allowed_services(std::string_view name) const;
@@ -65,12 +82,8 @@ public:
     plugin_worker& operator=(const plugin_worker&) = delete;
     virtual ~plugin_worker() = default;
 
-    struct outcome {
-        bool ok = false;
-        std::string output; // the result, or why it failed
-        bool reusable = true; // false: it trapped, the next task needs a fresh instance
-    };
-    virtual outcome run(const std::string& job, const std::string& input) = 0;
+    // Runs task `task` with `args` (as plugin_host::spawn got them).
+    virtual task_outcome run(std::string_view task, std::string_view args) = 0;
 };
 
 class plugin : public detail::subscriber {
@@ -88,9 +101,13 @@ public:
     // Why the last hook failed (a non-zero result).
     [[nodiscard]] virtual const std::string& last_error() const = 0;
 
-    [[nodiscard]] virtual bool has_worker() const = 0;
+    // Whether it has tasks to run on workers.
+    [[nodiscard]] virtual bool has_tasks() const = 0;
     // A new instance for the calling worker thread. Thread-safe.
     virtual std::unique_ptr<plugin_worker> make_worker() = 0;
+    // How task `task` (an id plugin_host::spawn returned for it) ended. On
+    // the main thread, from Runtime::pump, never while it is running (busy()).
+    virtual void complete(int64_t task, task_outcome outcome) = 0;
 
 private:
     std::string name_;

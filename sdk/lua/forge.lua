@@ -4,13 +4,15 @@
 -- (forge::write_lua_definitions, forge-bindgen --lua), to Lua.workspace.library.
 -- See docs/lua.md.
 
----The host: events, workers and logging. Also `require("forge")`.
+---The host: events, tasks and logging. Also `require("forge")`.
 ---@class forge
 ---@field name string The plugin's name (its file's stem).
----@field worker boolean Whether this state is a worker's (see forge.spawn).
+---@field worker boolean Whether this state is a worker's (see forge.tasks).
 ---@field version string Forge's version.
 ---@field services forge.services Every service this plugin may call, by name.
 ---@field errors forge.errors The codes of forge.error values.
+---@field events forge.events
+---@field tasks forge.tasks
 forge = {}
 
 ---What a failed service call raises (catch it with pcall): `tostring(e)` is
@@ -27,29 +29,66 @@ forge = {}
 ---@field not_found integer What was asked for doesn't exist.
 ---@field user integer The first code of a service's own.
 
----Delivers event `name` to `on_event` from now on. Not from a worker.
----@param name string
----@return integer id The event's id.
-function forge.subscribe(name) end
+---Events: each is declared by the host or a library, with the types of its
+---arguments (the generated definitions describe them, as overloads of `on`
+---and `emit`).
+---@class forge.events
+forge.events = {}
 
----Stops delivering event `name`. Not from a worker.
----@param name string
-function forge.unsubscribe(name) end
+---@alias forge.event_name string
+
+---Calls `handler` with the arguments of every event `name` from now on, until
+---the subscription is cancelled. A handler that returns true or a non-zero
+---integer handled the event: the next subscribers don't get it when it was
+---sent (not posted). Raises a forge.error (not_found) if no such event is
+---declared. Not from a worker.
+---@param name forge.event_name
+---@param handler fun(...): boolean|integer|nil
+---@return forge.subscription
+function forge.events.on(name, handler) end
 
 ---Posts event `name` to its subscribers (plugins and the host), delivered on the
----host's next pump. Integers are sent as i64, other numbers as f64.
----@param name string
----@param ... integer|number|boolean|string
-function forge.emit(name, ...) end
+---host's next pump. Its arguments are checked against the event's declaration:
+---a forge.error (not_found, invalid_argument) if they don't fit.
+---@param name forge.event_name
+---@param ... any
+function forge.events.emit(name, ...) end
 
----Runs the plugin's `worker(job, input)` on a worker thread, in a state of its
----own. Its end comes back as the event "forge.worker": `on_event("forge.worker",
----task, job, ok, output)`, `output` being the result or the error. Not from a
----worker, nor from the top level (call it from on_load or later).
----@param job string
----@param input? string
----@return integer task
-function forge.spawn(job, input) end
+---A handler subscribed with forge.events.on.
+---@class forge.subscription
+---@field id integer
+---@field event string The event's name.
+local subscription = {}
+
+---No more events to this handler.
+function subscription:cancel() end
+
+---Tasks: the functions of `plugin.tasks`, run on worker threads.
+---@class forge.tasks
+forge.tasks = {}
+
+---Runs `plugin.tasks[name](...)` on a worker thread, in a state of its own:
+---its arguments (nil, booleans, numbers, strings and tables of them) are
+---copied there, and its results back. Add what to do with them with
+---`:then_`. Not from a worker, nor from the top level (call it from on_load or
+---later). Raises a forge.error (not_found) for a task the plugin doesn't have.
+---@param name string
+---@param ... any
+---@return forge.task
+function forge.tasks.spawn(name, ...) end
+
+---A running task.
+---@class forge.task
+---@field id integer
+---@field name string
+local task = {}
+
+---Calls `continuation(true, results...)` when the task returns, or
+---`continuation(false, err)` (a forge.error) when it fails. A failure without
+---a continuation goes to the host's log. Once per task.
+---@param continuation fun(ok: boolean, ...: any)
+---@return forge.task
+function task:then_(continuation) end
 
 ---Writes to the host's log, like print (which logs at "info").
 ---@param level "trace"|"debug"|"info"|"warn"|"error"
@@ -65,6 +104,5 @@ function forge.log(level, ...) end
 ---@class forge.plugin
 ---@field on_load? fun(): (boolean|integer|nil), string?
 ---@field on_unload? fun(): (boolean|integer|nil), string?
----@field on_event? fun(name: string|integer, ...: integer|number|boolean|string): boolean|integer|nil Handled: true or non-zero.
----@field worker? fun(job: string, input: string): string? Runs on a worker (see forge.spawn).
+---@field tasks? table<string, fun(...: any): ...: any> Functions run on workers (see forge.tasks.spawn).
 ---@field [string] fun(): (boolean|integer|nil), string? Other hooks the host calls (Runtime::call, broadcast).

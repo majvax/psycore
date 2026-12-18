@@ -51,8 +51,9 @@ public:
     [[nodiscard]] std::string_view type() const override { return "test"; }
     std::optional<int32_t> call(std::string_view) override { return std::nullopt; }
     [[nodiscard]] const std::string& last_error() const override { return error_; }
-    [[nodiscard]] bool has_worker() const override { return false; }
+    [[nodiscard]] bool has_tasks() const override { return false; }
     std::unique_ptr<forge::plugin_worker> make_worker() override { return nullptr; }
+    void complete(int64_t, forge::task_outcome) override { }
     int32_t deliver(int32_t, std::span<const forge_value>) override { return 0; }
 
 private:

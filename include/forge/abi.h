@@ -15,9 +15,11 @@
  * import `<service>.<method>(<params>)-><result>`, so a plugin calling a method
  * that does not exist, or with the wrong types, is rejected when it is loaded.
  *
- * Libraries call plugins back through events (forge_events): a plugin subscribes
- * to the names it wants ("app.tick"); an event nobody subscribed to costs a
- * lookup in an array.
+ * Libraries call plugins back through events (forge_events). An event is
+ * declared first (forge_registrar::add_event: its name and the types of its
+ * arguments), and every send or post is checked against that declaration.
+ * Plugins subscribe to the declared events they want ("app.tick"); an event
+ * nobody subscribed to costs a lookup in an array.
  *
  * This header is C99 and has no dependencies: native libraries can be written in
  * any language that can export a C function.
@@ -142,7 +144,10 @@ typedef void (*forge_method_fn)(void* instance, forge_call* call);
 
 /* Events, from libraries (and the host) to plugins. Ids come from `intern`
  * (the same name gives the same id, in every library); values are copied
- * before `post` returns, and only read during `send`. */
+ * before `post` returns, and only read during `send`. An event must have been
+ * declared (forge_registrar::add_event), and its values must match the
+ * declaration (structured ones as FORGE_TYPE_ENCODED): otherwise it is
+ * refused, and the host logs why. */
 typedef struct forge_events {
     void* host;
     /* The id of an event name ("app.tick"), >= 0. Any thread. */
@@ -176,6 +181,13 @@ typedef struct forge_registrar {
      * returns its reference, or 0 on error (invalid, or another record of
      * that name). The same type registered again gets the same reference. */
     uint32_t (*add_type)(void* host, const forge_type_desc* desc);
+    /* Declares an event: its name (segments of [A-Za-z_][A-Za-z0-9_]* joined
+     * by dots, such as "app.tick", at most 128 bytes) and its parameters
+     * (`signature`: params and param_names; result FORGE_TYPE_VOID, flags 0).
+     * Declaring it again with the same parameters is accepted (libraries may
+     * share an event). Returns 0, or -1 if it is invalid or was declared with
+     * other parameters. The signature is copied. */
+    int32_t (*add_event)(void* host, const char* name, const forge_signature* signature);
 } forge_registrar;
 
 /* Returns 0 on success. */

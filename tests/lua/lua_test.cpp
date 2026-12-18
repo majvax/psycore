@@ -69,6 +69,17 @@ void register_lua_probe(forge::registrar& r, lua_state& state)
         .method<&lua_probe::reenter>("reenter");
 }
 
+struct spot {
+    int32_t x = 0;
+    int32_t y = 0;
+};
+
+inline constexpr forge::event<int64_t, std::string_view> ping{"t.ping", {"n", "text"}};
+inline constexpr forge::event<int64_t, std::string_view, double, bool> pong{"t.pong", {"n", "text", "x", "flag"}};
+inline constexpr forge::event<> nothing{"t.x"};
+inline constexpr forge::event<std::vector<spot>> spots{"t.spots", {"spots"}};
+inline constexpr forge::event<spot, std::optional<std::string>> total{"t.total", {"sum", "label"}};
+
 struct lua_fixture {
     std::shared_ptr<std::mutex> log_mutex = std::make_shared<std::mutex>();
     lua_state state;
@@ -77,7 +88,14 @@ struct lua_fixture {
     explicit lua_fixture(forge::Config config = quiet()) : runtime(with_log(std::move(config)))
     {
         state.runtime = &runtime;
-        runtime.registry().add_library("probe", [this](forge::registrar& r) { register_lua_probe(r, state); });
+        runtime.registry().add_library("probe", [this](forge::registrar& r) {
+            register_lua_probe(r, state);
+            r.event(ping);
+            r.event(pong);
+            r.event(nothing);
+            r.event(spots);
+            r.event(total);
+        });
     }
 
     static forge::Config quiet()
@@ -100,6 +118,17 @@ struct lua_fixture {
     {
         const std::scoped_lock lock(*log_mutex);
         return std::ranges::any_of(state.log, [&](const std::string& l) { return l.contains(text); });
+    }
+
+    // The message of the plugin_error loading `source` throws.
+    std::string failure_to_load(std::string_view source)
+    {
+        try {
+            runtime.load_plugin("lua", "failing", source);
+        } catch (const forge::plugin_error& e) {
+            return e.what();
+        }
+        return "(loaded)";
     }
 
     // The message of the plugin_error a hook throws.
@@ -246,8 +275,9 @@ TEST_CASE("lua: load errors are reported, and nothing is left behind")
     }
     CHECK_THROWS_AS(f.runtime.load_plugin("lua", "number", "return 42"), forge::plugin_error);
     // It subscribed, then failed: no event reaches it any more.
-    CHECK_THROWS_AS(f.runtime.load_plugin("lua", "half", "forge.subscribe('t.x') error('no')"), forge::plugin_error);
-    CHECK_FALSE(f.runtime.events().wanted("t.x"));
+    CHECK_THROWS_AS(f.runtime.load_plugin("lua", "half", "forge.events.on('t.x', print) error('no')"),
+                    forge::plugin_error);
+    CHECK_FALSE(f.runtime.events().wanted(nothing));
     CHECK(f.runtime.plugins().empty());
 
     // A BOM and a #! line are fine.
@@ -351,30 +381,89 @@ TEST_CASE("lua: memory is limited per plugin")
     CHECK(f.runtime.call("p", "small") == 0); // the garbage is collected, the plugin goes on
 }
 
-TEST_CASE("lua: events go both ways")
+TEST_CASE("lua: events go both ways, to the handlers plugins subscribe")
 {
     lua_fixture f;
     f.runtime.load_plugin("lua", "p", R"lua(
         local plugin = {}
-        function plugin.on_load() forge.subscribe("t.ping") end
-        function plugin.on_event(name, n, text)
-            assert(name == "t.ping")
-            forge.emit("t.pong", n, text .. "?", 1.5, false)
-            return 40 + n
+        local first
+        function plugin.on_load()
+            first = forge.events.on("t.ping", function(n, text)
+                forge.events.emit("t.pong", n, text .. "?", 1.5, false)
+                return 40 + n -- handled: the next handler doesn't get it
+            end)
+            forge.events.on("t.ping", function(n) probe.record(n) end)
+        end
+        function plugin.stop() first:cancel() end
+        function plugin.errors()
+            local ok, e = pcall(forge.events.on, "t.none", print)
+            assert(not ok and e.code == forge.errors.not_found, tostring(e))
+            ok, e = pcall(forge.events.emit, "t.none")
+            assert(not ok and e.code == forge.errors.not_found, tostring(e))
+            ok, e = pcall(forge.events.emit, "t.pong", 1)
+            assert(not ok and e.code == forge.errors.invalid_argument, tostring(e))
+            assert(tostring(e):find("takes 4 arguments, got 1"), tostring(e))
+            ok, e = pcall(forge.events.emit, "t.pong", "one", "x", 1.5, false)
+            assert(not ok and e.code == forge.errors.invalid_argument, tostring(e))
+            assert(tostring(e):find("bad argument #1 %(n%)"), tostring(e))
+            assert(not pcall(first.cancel, {}))
         end
         return plugin
     )lua");
     f.runtime.start();
+    CHECK(f.runtime.call("p", "errors") == 0);
 
-    std::string pong;
-    auto sub = f.runtime.events().subscribe("t.pong", [&](const forge::args& a) {
-        pong = std::format("{} {} {} {}", a[0], a[1], a[2], a[3]);
-        return 0;
+    std::string got;
+    auto sub = f.runtime.events().subscribe(pong, [&](int64_t n, std::string_view text, double x, bool flag) {
+        got = std::format("{} {} {} {}", n, text, x, flag);
     });
-    CHECK(f.runtime.events().wanted("t.ping"));
-    CHECK(f.runtime.events().send("t.ping", int64_t{2}, "hi") == 42);
+    CHECK(f.runtime.events().wanted(ping));
+    CHECK(f.runtime.events().send(ping, int64_t{2}, "hi") == 42);
+    CHECK(f.state.records.empty());
     f.runtime.pump();
-    CHECK(pong == "2 hi? 1.5 false");
+    CHECK(got == "2 hi? 1.5 false");
+
+    // Cancelled: the second handler gets it now.
+    CHECK(f.runtime.call("p", "stop") == 0);
+    CHECK(f.runtime.events().send(ping, int64_t{3}, "x") == 0);
+    CHECK(f.state.records == std::vector<int64_t>{3});
+}
+
+TEST_CASE("lua: events carry structured values as tables")
+{
+    lua_fixture f;
+    f.runtime.load_plugin("lua", "p", R"lua(
+        forge.events.on("t.spots", function(list)
+            local sum = { x = 0, y = 0 }
+            for _, s in ipairs(list) do sum.x = sum.x + s.x; sum.y = sum.y + s.y end
+            forge.events.emit("t.total", sum, #list > 1 and "many" or nil)
+        end)
+        return {
+            wrong = function()
+                local ok, e = pcall(forge.events.emit, "t.total", { x = 1 }, nil)
+                assert(not ok and tostring(e):find("y"), tostring(e))
+            end,
+        }
+    )lua");
+    std::vector<std::string> got;
+    auto sub = f.runtime.events().subscribe(total, [&](const spot& sum, const std::optional<std::string>& label) {
+        got.push_back(std::format("{},{} {}", sum.x, sum.y, label.value_or("-")));
+    });
+    f.runtime.events().send(spots, std::vector<spot>{{1, 2}, {3, 4}});
+    f.runtime.events().send(spots, std::vector<spot>{{5, 6}});
+    f.runtime.pump();
+    CHECK(got == std::vector<std::string>{"4,6 many", "5,6 -"});
+    CHECK(f.runtime.call("p", "wrong") == 0);
+}
+
+TEST_CASE("lua: the hooks before typed events are refused")
+{
+    lua_fixture f;
+    CHECK(f.failure_to_load("return { on_event = function() end }").contains("forge.events.on"));
+    CHECK(f.failure_to_load("return { worker = function() end }").contains("plugin.tasks"));
+    CHECK(f.failure_to_load("return { tasks = 3 }").contains("not a table"));
+    CHECK(f.failure_to_load("return { tasks = { ['a b'] = print } }").contains("task names"));
+    CHECK(f.runtime.plugins().empty());
 }
 
 TEST_CASE("lua: print and forge.log go to the host's log")
@@ -389,34 +478,57 @@ TEST_CASE("lua: print and forge.log go to the host's log")
     CHECK(f.logged("[p] careful"));
 }
 
-TEST_CASE("lua: workers run in their own state, with only any-thread services")
+TEST_CASE("lua: tasks run in their own state, with only any-thread services")
 {
     forge::Config config = lua_fixture::quiet();
     config.worker_threads = 1;
     lua_fixture f(config);
     f.runtime.load_plugin("lua", "w", R"lua(
-        local plugin = {}
-        function plugin.on_load()
-            forge.spawn("x") -- the input defaults to ""
-        end
-        function plugin.worker(job, input)
+        local plugin = { tasks = {} }
+        assert(not pcall(forge.tasks.spawn, "work", "x", {})) -- not while loading
+
+        -- On a worker, in a state of its own: values are copied in and out.
+        function plugin.tasks.work(a, t)
             assert(forge.worker)
-            local refused = not pcall(probe.record, 1)          -- main thread only
-            return job .. ":" .. input .. ":" .. probe.twice(21) .. ":" .. tostring(refused)
+            local refused = not pcall(probe.record, 1) -- main thread only
+            return a .. ":" .. probe.twice(21) .. ":" .. tostring(refused), { n = t.n + 1, list = { 1, 2, 3 } }, nil, 7
         end
-        function plugin.on_event(name, task, job, ok, output)
-            if name == "forge.worker" then probe.take(output) end
+        function plugin.tasks.fail()
+            probe.record(1) -- raises a forge.error (denied)
+        end
+
+        function plugin.on_load()
+            forge.tasks.spawn("work", "x", { n = 1 }):then_(function(ok, s, t, none, seven)
+                assert(ok and none == nil and seven == 7, tostring(s))
+                assert(t.n == 2 and #t.list == 3)
+                probe.take(s)
+            end)
+            forge.tasks.spawn("fail"):then_(function(ok, e)
+                assert(not ok)
+                assert(tostring(e):find("main thread"), tostring(e))
+                probe.record(e.code)
+            end)
+            forge.tasks.spawn("fail") -- no continuation: its failure is logged
+            local ok, e = pcall(forge.tasks.spawn, "nothing")
+            assert(not ok and e.code == forge.errors.not_found, tostring(e))
+            ok, e = pcall(forge.tasks.spawn, "work", print)
+            assert(not ok and e.code == forge.errors.invalid_argument, tostring(e))
+            local task = forge.tasks.spawn("work", "y", { n = 0 })
+            task:then_(print)
+            assert(not pcall(task.then_, task, print)) -- one continuation
         end
         return plugin
     )lua");
     f.runtime.start();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (f.state.taken.empty() && std::chrono::steady_clock::now() < deadline) {
+    while ((f.state.taken.empty() || f.state.records.empty() || !f.logged("has no continuation"))
+           && std::chrono::steady_clock::now() < deadline) {
         f.runtime.pump();
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    CHECK(f.state.taken == "x::42:true");
-    CHECK(f.state.records.empty());
+    CHECK(f.state.taken == "x:42:true");
+    CHECK(f.state.records == std::vector<int64_t>{FORGE_ERROR_DENIED});
+    CHECK(f.logged("has no continuation"));
 }
 
 TEST_CASE("lua: plugins only see the services they may use")

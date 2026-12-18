@@ -17,6 +17,7 @@
 
 #include <concepts>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
@@ -57,6 +58,22 @@ struct Service {
     std::vector<Method> methods;
 };
 
+// A declared event: its name and the types of its arguments (the signature's
+// params and names; its result is void).
+struct Event {
+    std::string name;
+    Signature signature;
+    std::string library; // the first library that declared it
+    // The registry's types, which the signature's structured types refer to.
+    const type_table* types = nullptr;
+};
+
+// Event names: segments of [A-Za-z_][A-Za-z0-9_]* joined by dots ("app.tick"),
+// at most 128 bytes.
+[[nodiscard]] bool valid_event_name(std::string_view name);
+
+class Events;
+
 // A library or service could not be registered.
 class registry_error : public std::runtime_error {
 public:
@@ -69,6 +86,9 @@ public:
     // null: events go nowhere (e.g. a bindings generator). `log`: progress,
     // libraries at info, services and methods at debug.
     explicit Registry(const forge_events* events = nullptr, log_sink log = {});
+    // The same, declaring the libraries' events to `events` too (what a
+    // runtime does): they can be sent and subscribed to from then on.
+    explicit Registry(Events& events, log_sink log = {});
     ~Registry();
     Registry(const Registry&) = delete;
     Registry& operator=(const Registry&) = delete;
@@ -100,6 +120,9 @@ public:
     [[nodiscard]] const Service* find(std::string_view service) const;
     // The structured types (records, lists, options) of the services' methods.
     [[nodiscard]] const type_table& types() const { return types_; }
+    // The declared events, in declaration order.
+    [[nodiscard]] const std::deque<Event>& events() const { return events_list_; }
+    [[nodiscard]] const Event* find_event(std::string_view name) const;
 
     // No more libraries: plugins are being linked against these services.
     void seal() { sealed_ = true; }
@@ -115,8 +138,10 @@ private:
     static int32_t add_method(void* host, int32_t service, const char* name, const forge_signature* signature,
                               forge_method_fn fn);
     static uint32_t add_type(void* host, const forge_type_desc* desc);
+    static int32_t add_event(void* host, const char* name, const forge_signature* signature);
 
     const forge_events* events_;
+    Events* declare_to_ = nullptr;
     log_sink log_;
     bool sealed_ = false;
     std::string current_library_;
@@ -124,6 +149,7 @@ private:
     std::vector<std::unique_ptr<library_handle>> libraries_;
     std::vector<Service> services_;
     type_table types_;
+    std::deque<Event> events_list_; // stable addresses: Events points to them
 };
 
 } // namespace forge

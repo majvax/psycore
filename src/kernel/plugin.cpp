@@ -2,6 +2,8 @@
 // path every service call takes (invoke).
 #include <forge/backend.hpp>
 
+#include "kernel/check.hpp"
+
 #include <algorithm>
 #include <exception>
 #include <format>
@@ -40,10 +42,9 @@ forge_value call_result::value() const
     return value_;
 }
 
-namespace {
+namespace detail {
 
-// A value's type, in messages.
-constexpr std::string_view value_type_name(uint8_t type)
+std::string_view value_type_name(uint8_t type)
 {
     switch (type) {
     case FORGE_TYPE_VOID: return "void";
@@ -57,25 +58,65 @@ constexpr std::string_view value_type_name(uint8_t type)
     }
 }
 
-// Whether a parameter of type `t` is passed as FORGE_TYPE_ENCODED.
-bool encoded(type_ref t)
+namespace {
+
+std::string check_str(const Limits& limits, const forge_value& v)
 {
-    return t == bytes_type || t >= first_structured;
+    if (v.as.str.len > limits.max_string_bytes) {
+        return std::format("string of {} bytes exceeds the limit ({})", v.as.str.len, limits.max_string_bytes);
+    }
+    if (v.as.str.data == nullptr && v.as.str.len != 0) {
+        return "invalid string";
+    }
+    return {};
 }
+
+} // namespace
+
+std::string check_values(const Limits& limits, const type_table* types, std::span<const type_ref> params,
+                         std::span<const std::string> names, std::span<const forge_value> args)
+{
+    const auto expected = [&](type_ref t) {
+        return types != nullptr ? types->name_of(t) : std::string(value_type_name(static_cast<uint8_t>(t)));
+    };
+    if (args.size() != params.size()) {
+        return std::format("takes {} argument{}, got {}", params.size(), params.size() == 1 ? "" : "s", args.size());
+    }
+    for (size_t i = 0; i < args.size(); ++i) {
+        const type_ref t = params[i];
+        const std::string name = i < names.size() ? names[i] : std::string("?");
+        if (args[i].type != (encoded(t) ? type_ref{FORGE_TYPE_ENCODED} : t)) {
+            return std::format("argument {} ({}) is a {}, expected a {}", i + 1, name, value_type_name(args[i].type),
+                               expected(t));
+        }
+        if (args[i].type == FORGE_TYPE_STR || args[i].type == FORGE_TYPE_ENCODED) {
+            if (std::string why = check_str(limits, args[i]); !why.empty()) {
+                return why;
+            }
+        }
+        if (args[i].type == FORGE_TYPE_ENCODED) {
+            // Untrusted bytes: checked against the type before anyone sees them.
+            if (types == nullptr) {
+                return "no type table for a structured value";
+            }
+            const std::span bytes(reinterpret_cast<const std::byte*>(args[i].as.str.data), args[i].as.str.len);
+            if (std::string why = validate_value(*types, t, bytes, {limits.max_value_depth, limits.max_string_bytes});
+                !why.empty()) {
+                return std::format("argument {} ({}) is not a valid {}: {}", i + 1, name, expected(t), why);
+            }
+        }
+    }
+    return {};
+}
+
+} // namespace detail
+
+namespace {
 
 // Why `args` don't fit `method` under `limits`, or "" if they do.
 std::string check_args(const Limits& limits, const Method& method, std::span<const forge_value> args)
 {
     const Signature& sig = method.signature;
-    const auto check_str = [&](const forge_value& v) -> std::string {
-        if (v.as.str.len > limits.max_string_bytes) {
-            return std::format("string of {} bytes exceeds the limit ({})", v.as.str.len, limits.max_string_bytes);
-        }
-        if (v.as.str.data == nullptr && v.as.str.len != 0) {
-            return "invalid string";
-        }
-        return {};
-    };
     if (sig.variadic()) {
         if (args.size() > limits.max_variadic_args) {
             return std::format("{} arguments exceed the limit ({})", args.size(), limits.max_variadic_args);
@@ -85,47 +126,14 @@ std::string check_args(const Limits& limits, const Method& method, std::span<con
                 return std::format("argument of invalid type {}", v.type);
             }
             if (v.type == FORGE_TYPE_STR) {
-                if (std::string why = check_str(v); !why.empty()) {
+                if (std::string why = detail::check_str(limits, v); !why.empty()) {
                     return why;
                 }
             }
         }
         return {};
     }
-    const auto expected = [&](type_ref t) {
-        return method.types != nullptr ? method.types->name_of(t)
-                                       : std::string(value_type_name(static_cast<uint8_t>(t)));
-    };
-    if (args.size() != sig.params.size()) {
-        return std::format("takes {} argument{}, got {}", sig.params.size(), sig.params.size() == 1 ? "" : "s",
-                           args.size());
-    }
-    for (size_t i = 0; i < args.size(); ++i) {
-        const type_ref t = sig.params[i];
-        const std::string name = i < sig.names.size() ? sig.names[i] : std::string("?");
-        if (args[i].type != (encoded(t) ? type_ref{FORGE_TYPE_ENCODED} : t)) {
-            return std::format("argument {} ({}) is a {}, expected a {}", i + 1, name, value_type_name(args[i].type),
-                               expected(t));
-        }
-        if (args[i].type == FORGE_TYPE_STR || args[i].type == FORGE_TYPE_ENCODED) {
-            if (std::string why = check_str(args[i]); !why.empty()) {
-                return why;
-            }
-        }
-        if (args[i].type == FORGE_TYPE_ENCODED) {
-            // Untrusted bytes: checked against the type before the service sees them.
-            if (method.types == nullptr) {
-                return "no type table for a structured parameter";
-            }
-            const std::span bytes(reinterpret_cast<const std::byte*>(args[i].as.str.data), args[i].as.str.len);
-            if (std::string why =
-                    validate_value(*method.types, t, bytes, {limits.max_value_depth, limits.max_string_bytes});
-                !why.empty()) {
-                return std::format("argument {} ({}) is not a valid {}: {}", i + 1, name, expected(t), why);
-            }
-        }
-    }
-    return {};
+    return detail::check_values(limits, method.types, sig.params, sig.names, args);
 }
 
 } // namespace
@@ -180,7 +188,7 @@ call_result invoke(const plugin& caller, const Limits& limits, const Service& se
         const type_ref result = method.signature.result;
         if (result == FORGE_TYPE_STR) {
             out.value_ = forge_value{FORGE_TYPE_STR, {}};
-        } else if (encoded(result)) {
+        } else if (detail::encoded(result)) {
             // From the service (trusted): encoded by forge::codec.
             out.value_ = forge_value{FORGE_TYPE_ENCODED, {}};
         } else if (result == FORGE_TYPE_VOID) {

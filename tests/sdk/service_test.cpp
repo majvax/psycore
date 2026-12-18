@@ -231,3 +231,44 @@ TEST_CASE("std::expected results and forge::error carry a code")
     CHECK(r.code == FORGE_ERROR_FAILED);
     CHECK(r.error == "crashed");
 }
+
+namespace {
+
+struct spot {
+    int32_t x = 0;
+    int32_t y = 0;
+};
+
+inline constexpr forge::event<int64_t> ticked{"app.tick", {"dt"}};
+inline constexpr forge::event<std::string_view, std::vector<spot>> moved{"app.moved"}; // unnamed: argN
+inline constexpr forge::event<> quit{"app.quit"};
+
+} // namespace
+
+TEST_CASE("events are declared with the types of their arguments")
+{
+    static_assert(ticked.name() == "app.tick" && ticked.arity == 1);
+    fake_host host;
+    const forge_registrar r = host.registrar();
+    REQUIRE(forge::run_library_init(&r,
+                                    [](forge::registrar& reg) {
+                                        reg.event(ticked);
+                                        reg.event(moved);
+                                        reg.event(quit);
+                                    })
+            == 0);
+    REQUIRE(host.events.size() == 3);
+    CHECK(host.events[0].name == "app.tick");
+    CHECK(host.events[0].params == std::vector<forge::type_ref>{FORGE_TYPE_I64});
+    CHECK(host.events[0].names == std::vector<std::string>{"dt"});
+    // Structured types are registered first, like a method's.
+    REQUIRE(host.events[1].params.size() == 2);
+    CHECK(host.events[1].params[0] == FORGE_TYPE_STR);
+    CHECK(host.types.name_of(host.events[1].params[1]) == "list<spot>");
+    CHECK(host.events[1].names == std::vector<std::string>{"arg0", "arg1"});
+    CHECK(host.events[2].params.empty());
+
+    // Without a host's events (a bindings generator), sending does nothing.
+    CHECK(ticked.send(int64_t{1}) == 0);
+    CHECK_FALSE(ticked.wanted());
+}

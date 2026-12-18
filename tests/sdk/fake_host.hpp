@@ -28,7 +28,13 @@ struct fake_host {
         void (*destroy)(void*);
         std::vector<method> methods;
     };
+    struct event {
+        std::string name;
+        std::vector<forge::type_ref> params;
+        std::vector<std::string> names;
+    };
     std::vector<service> services;
+    std::vector<event> events;
     forge::type_table types;
 
     ~fake_host()
@@ -79,6 +85,15 @@ struct fake_host {
                     } catch (const forge::type_error&) {
                         return 0;
                     }
+                },
+                [](void* host, const char* name, const forge_signature* sig) -> int32_t {
+                    auto& self = *static_cast<fake_host*>(host);
+                    event e{name, {sig->params, sig->params + sig->param_count}, {}};
+                    for (uint32_t i = 0; i < sig->param_count; ++i) {
+                        e.names.emplace_back(sig->param_names[i]);
+                    }
+                    self.events.push_back(std::move(e));
+                    return 0;
                 }};
     }
 
