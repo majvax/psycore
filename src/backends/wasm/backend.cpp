@@ -1,9 +1,9 @@
 #include "backends/wasm/backend.hpp"
 
-#include "kernel/log_util.hpp"
-#include "backends/wasm/plugin.hpp"
-
 #include <forge/runtime.hpp>
+
+#include "backends/wasm/plugin.hpp"
+#include "kernel/log_util.hpp"
 
 #include <wasmtime.hh>
 
@@ -57,13 +57,13 @@ Engine make_engine(const forge::Config& config)
     return Engine(std::move(wc));
 }
 
-class wasm_backend final : public backend, public wasm_engine {
+class wasm_backend final
+    : public backend
+    , public wasm_engine {
 public:
     explicit wasm_backend(const forge::Config& config) : cfg_(config), engine_(make_engine(config))
     {
         if (cfg_.limits.call_timeout) {
-            const auto ticks = (*cfg_.limits.call_timeout + epoch_tick - std::chrono::milliseconds(1)) / epoch_tick;
-            deadline_ticks_ = static_cast<uint64_t>(std::max<int64_t>(1, ticks));
             ticker_ = std::jthread([this](const std::stop_token& stop) {
                 std::mutex m;
                 std::condition_variable_any cv;
@@ -83,29 +83,30 @@ public:
     [[nodiscard]] std::string_view type() const override { return "wasm"; }
     [[nodiscard]] std::string_view extension() const override { return ".wasm"; }
 
-    std::unique_ptr<plugin> load(plugin_host& h, std::string name, std::span<const uint8_t> bytes) override
+    std::unique_ptr<plugin> load(plugin_host& h, plugin_spec spec, std::span<const uint8_t> bytes) override
     {
-        const Module module = compile(h, name, bytes);
-        return std::make_unique<wasm_plugin>(h, *this, std::move(name), module);
+        const Module module = compile(h, spec.id, bytes);
+        return std::make_unique<wasm_plugin>(h, *this, std::move(spec), module);
     }
 
     // ------------------------------------------------------------ wasm_engine
 
     Engine& engine() override { return engine_; }
 
-    void arm(Store::Context cx) const override
+    // Fuel and timeouts are on in the engine only if the host's limits have
+    // them: a plugin's (lower) limits never turn them on.
+    void arm(Store::Context cx, const Limits& limits) const override
     {
-        if (cfg_.limits.fuel_per_call) {
-            static_cast<void>(cx.set_fuel(*cfg_.limits.fuel_per_call));
+        if (cfg_.limits.fuel_per_call && limits.fuel_per_call) {
+            static_cast<void>(cx.set_fuel(*limits.fuel_per_call));
         }
-        if (cfg_.limits.call_timeout) {
-            cx.set_epoch_deadline(deadline_ticks_);
+        if (cfg_.limits.call_timeout && limits.call_timeout) {
+            cx.set_epoch_deadline(ticks(*limits.call_timeout));
         }
     }
 
-    void limit(Store& store) const override
+    void limit(Store& store, const Limits& l) const override
     {
-        const Limits& l = cfg_.limits;
         store.limiter(static_cast<int64_t>(l.max_memory_bytes), static_cast<int64_t>(l.max_table_elements),
                       /*instances*/ 1, /*tables*/ 8, /*memories*/ 1);
     }
@@ -158,9 +159,15 @@ private:
         return module;
     }
 
+    // Epoch ticks in `timeout`, rounded up.
+    static uint64_t ticks(std::chrono::milliseconds timeout)
+    {
+        const auto n = (timeout + epoch_tick - std::chrono::milliseconds(1)) / epoch_tick;
+        return static_cast<uint64_t>(std::max<int64_t>(1, n));
+    }
+
     const forge::Config& cfg_;
     Engine engine_;
-    uint64_t deadline_ticks_ = 0;
     std::jthread ticker_; // last: stopped first
 };
 

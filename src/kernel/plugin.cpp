@@ -10,18 +10,6 @@
 
 namespace forge {
 
-std::vector<const Service*> plugin_host::allowed_services(std::string_view name) const
-{
-    const Config& cfg = config();
-    std::vector<const Service*> out;
-    for (const Service& service : registry().services()) {
-        if (!cfg.allow_service || cfg.allow_service(name, service.name)) {
-            out.push_back(&service);
-        }
-    }
-    return out;
-}
-
 bool valid_hook(std::string_view hook)
 {
     if (hook.empty() || hook.size() > 64) {

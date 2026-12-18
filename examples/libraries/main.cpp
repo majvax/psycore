@@ -38,6 +38,7 @@ int main(int argc, char** argv)
 
         forge::Config config;
         config.log = forge::stderr_sink(forge::log_level::info);
+        config.development_mode = true; // the plugins are bare files, as local.<name>
         forge::Runtime runtime(config);
 
         runtime.registry().add_library("app", register_app);

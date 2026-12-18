@@ -6,6 +6,7 @@
 #pragma once
 
 #include <forge/log.hpp>
+#include <forge/policy.hpp>
 
 #include <chrono>
 #include <cstddef>
@@ -13,6 +14,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace forge {
@@ -58,6 +60,21 @@ struct Config {
     // SECURITY: cached files are native code loaded without verification. Only
     // enable this with a directory that untrusted users and plugins cannot write.
     std::filesystem::path code_cache;
+
+    // The version of your application's API, as plugins see it: a semantic
+    // version ("2.1.0") that packages' [compatibility] api ranges are checked
+    // against. Empty: a package that states a range is incompatible.
+    std::string api_version;
+
+    // Loading bare plugin files (a .wasm, a .lua) without a package around
+    // them, as local.<file stem>: for development and modding. They have no
+    // manifest, so nothing to check them against and (phase 6) no permissions
+    // but what the policy grants them. Off: load_plugin(file) refuses them,
+    // load_plugins skips them.
+    bool development_mode = false;
+
+    // The host's decisions about plugins (forge/policy.hpp).
+    Policy policy;
 
     // Whether `plugin` may import (call) `service`. Called once per service
     // when a plugin is loaded; a plugin importing a denied service fails to

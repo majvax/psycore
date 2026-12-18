@@ -71,10 +71,11 @@ public:
     virtual ~wasm_engine() = default;
 
     virtual wasmtime::Engine& engine() = 0;
-    // Gives a store its budget for one call from the host (fuel, deadline).
-    virtual void arm(wasmtime::Store::Context cx) const = 0;
+    // Gives a store its budget for one call from the host (fuel, deadline),
+    // by its plugin's limits.
+    virtual void arm(wasmtime::Store::Context cx, const Limits& limits) const = 0;
     // Limits of a new store (memory, tables...).
-    virtual void limit(wasmtime::Store& store) const = 0;
+    virtual void limit(wasmtime::Store& store, const Limits& limits) const = 0;
 };
 
 // One instance of a plugin's module: its main one, or one of its workers'.
@@ -96,7 +97,7 @@ struct Guest {
 
 class wasm_plugin final : public plugin {
 public:
-    wasm_plugin(plugin_host& h, wasm_engine& engine, std::string name, const wasmtime::Module& module);
+    wasm_plugin(plugin_host& h, wasm_engine& engine, plugin_spec spec, const wasmtime::Module& module);
     ~wasm_plugin() override;
     wasm_plugin(const wasm_plugin&) = delete;
     wasm_plugin& operator=(const wasm_plugin&) = delete;
@@ -137,7 +138,6 @@ private:
     wasmtime::Store store_;
     Guest guest_;
     std::optional<wasmtime::Instance> instance_;
-    std::vector<const Service*> allowed_; // services it may import
     // Looked up and type-checked once.
     using hook_func = wasmtime::TypedFunc<std::tuple<>, int32_t>;
     using dispatch_func = wasmtime::TypedFunc<std::tuple<int32_t, int32_t, int32_t>, int32_t>;

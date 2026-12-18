@@ -196,8 +196,9 @@ int main(int argc, char** argv)
     config.log = forge::stderr_sink(forge::log_level::info);
     config.limits.call_timeout = std::chrono::milliseconds(250); // a stuck plugin is interrupted
     config.limits.max_memory_bytes = 16ull << 20; // 16 MiB per plugin
+    config.development_mode = true; // the plugins are bare files, as local.<name>
     config.allow_service = [](std::string_view plugin, std::string_view service) {
-        return service != "scores" || plugin == "greeter"; // only the greeter keeps score
+        return service != "scores" || plugin == "local.greeter"; // only the greeter keeps score
     };
 
     forge::Runtime runtime(config);

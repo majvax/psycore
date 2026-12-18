@@ -3,6 +3,7 @@
 // plugin lifecycle (unload, reload), whatever the language.
 
 #include <forge/runtime.hpp>
+#include <forge/version.hpp>
 
 #include <doctest/doctest.h>
 
@@ -41,13 +42,19 @@ struct journal {
 // probe.add, which is not any_thread; "sleep" sleeps.
 class fake_plugin final : public forge::plugin {
 public:
-    fake_plugin(forge::plugin_host& h, std::string name, std::string source, journal& j)
-        : plugin(std::move(name))
+    fake_plugin(forge::plugin_host& h, forge::plugin_spec spec, std::string source, journal& j)
+        : plugin(std::move(spec))
         , host_(h)
         , j_(j)
     {
         j_.write(std::format("{} load {}", this->name(), source));
-        for (const forge::Service* s : h.allowed_services(this->name())) {
+        std::string imports;
+        for (const forge::Service* s : services()) {
+            imports += imports.empty() ? s->name : "," + s->name;
+        }
+        j_.write(std::format("{} services {}", this->name(), imports));
+        j_.write(std::format("{} memory {}", this->name(), limits().max_memory_bytes));
+        for (const forge::Service* s : services()) {
             if (s->name == "probe") {
                 probe_ = s;
             }
@@ -111,7 +118,7 @@ public:
         if (probe_ == nullptr) {
             throw forge::plugin_error("no probe");
         }
-        return forge::invoke(*this, host_.config().limits, *probe_, probe_->methods.at(0), args, site);
+        return forge::invoke(*this, limits(), *probe_, probe_->methods.at(0), args, site);
     }
 
 private:
@@ -149,14 +156,14 @@ public:
     explicit fake_backend(journal& j) : j_(j) { }
     [[nodiscard]] std::string_view type() const override { return "fake"; }
     [[nodiscard]] std::string_view extension() const override { return ".fake"; }
-    std::unique_ptr<forge::plugin> load(forge::plugin_host& h, std::string name,
+    std::unique_ptr<forge::plugin> load(forge::plugin_host& h, forge::plugin_spec spec,
                                         std::span<const uint8_t> bytes) override
     {
         std::string source(bytes.begin(), bytes.end());
         if (source == "broken") {
             throw forge::plugin_error("this plugin is broken");
         }
-        return std::make_unique<fake_plugin>(h, std::move(name), std::move(source), j_);
+        return std::make_unique<fake_plugin>(h, std::move(spec), std::move(source), j_);
     }
 
 private:
@@ -181,6 +188,7 @@ struct fixture {
         forge::Config c;
         c.log = [](forge::log_level, std::string_view) { };
         c.worker_threads = 1;
+        c.development_mode = true;
         return c;
     }
 };
@@ -281,7 +289,7 @@ TEST_CASE("backends: forge::invoke checks the call site, types and limits")
         const forge::log_sink& log() const override { return sink; }
         int64_t spawn(forge::plugin&, std::string, std::string) override { return 0; }
     } h;
-    const auto caller = b.load(h, "caller", {});
+    const auto caller = b.load(h, forge::plugin_spec{"caller", {}, {}, {}}, {});
     forge::Limits limits;
 
     const forge_value two_ints[] = {forge::to_abi(int64_t{2}), forge::to_abi(int64_t{40})};
@@ -410,14 +418,14 @@ TEST_CASE("lifecycle: reload a plugin from its file")
     const auto path = dir.write("p.fake", "v1");
     f.runtime.load_plugin(path);
     f.runtime.start();
-    CHECK(f.j.has("p load v1"));
+    CHECK(f.j.has("local.p load v1"));
 
     dir.write("p.fake", "v2");
-    f.runtime.reload_plugin("p");
-    CHECK(f.j.has("p on_unload"));
-    CHECK(f.j.has("p load v2"));
-    CHECK(f.j.lines.back() == "p on_load");
-    CHECK(f.runtime.has_plugin("p"));
+    f.runtime.reload_plugin("local.p");
+    CHECK(f.j.has("local.p on_unload"));
+    CHECK(f.j.has("local.p load v2"));
+    CHECK(f.j.lines.back() == "local.p on_load");
+    CHECK(f.runtime.has_plugin("local.p"));
 
     // A plugin loaded from memory has no file to reload.
     f.runtime.load_plugin("fake", "mem", "v1");
@@ -426,8 +434,8 @@ TEST_CASE("lifecycle: reload a plugin from its file")
 
     // A new version that fails: the plugin is gone.
     dir.write("p.fake", "broken");
-    CHECK_THROWS_AS(f.runtime.reload_plugin("p"), forge::plugin_error);
-    CHECK_FALSE(f.runtime.has_plugin("p"));
+    CHECK_THROWS_AS(f.runtime.reload_plugin("local.p"), forge::plugin_error);
+    CHECK_FALSE(f.runtime.has_plugin("local.p"));
 }
 
 TEST_CASE("lifecycle: load_plugins finds every backend's files")
@@ -438,5 +446,222 @@ TEST_CASE("lifecycle: load_plugins finds every backend's files")
     dir.write("notes.txt", "not a plugin");
     fixture f;
     CHECK(f.runtime.load_plugins(dir.path) == 2);
-    CHECK(f.runtime.plugins() == std::vector<std::string>{"one", "two"});
+    CHECK(f.runtime.plugins() == std::vector<std::string>{"local.one", "local.two"});
 }
+
+// ---------------------------------------------------------------- packages and development mode
+
+TEST_CASE("development mode: plugin files load only when it is on")
+{
+    temp_dir dir;
+    const auto path = dir.write("one.fake", "v1");
+    std::vector<std::string> logged;
+    forge::Config config = fixture::quiet();
+    config.development_mode = false;
+    config.log = [&](forge::log_level, std::string_view line) { logged.emplace_back(line); };
+    fixture f(config);
+    CHECK_THROWS_WITH_AS(f.runtime.load_plugin(path), doctest::Contains("development mode"), forge::plugin_error);
+    CHECK(f.runtime.load_plugins(dir.path) == 0);
+    CHECK(std::ranges::any_of(logged, [](const std::string& l) { return l.contains("1 plugin file(s)"); }));
+
+    // On: as local.<stem>, which must make an id.
+    fixture g;
+    g.runtime.load_plugin(path);
+    CHECK(g.runtime.has_plugin("local.one"));
+    CHECK(g.runtime.plugin_manifest("local.one") == nullptr);
+    CHECK(g.j.has("local.one services probe,text"));
+    CHECK_THROWS_WITH_AS(g.runtime.load_plugin(dir.write("Two.fake", "v1")), doctest::Contains("not a plugin id"),
+                         forge::plugin_error);
+}
+
+#if FORGE_MANIFEST_TOML
+namespace {
+
+// A package of the fake backend: <dir>/<name>/forge.toml and main.fake.
+std::filesystem::path package(const temp_dir& dir, std::string_view name, std::string_view id,
+                              std::string_view extra = {}, std::string_view source = "v1")
+{
+    const auto root = dir.path / name;
+    std::filesystem::create_directories(root);
+    std::ofstream(root / "forge.toml", std::ios::binary)
+        << std::format("manifest_version = 1\n[plugin]\nid = \"{}\"\nversion = \"1.0.0\"\n"
+                       "[runtime]\ntype = \"fake\"\nentrypoint = \"main.fake\"\n{}",
+                       id, extra);
+    std::ofstream(root / "main.fake", std::ios::binary) << source;
+    return root;
+}
+
+} // namespace
+
+TEST_CASE("packages: id, manifest, imports and limits")
+{
+    temp_dir dir;
+    fixture f;
+    f.runtime.load_plugin(
+        package(dir, "p", "com.example.p", "memory_limit = \"1MiB\"\n[integration]\nservices = [\"probe\"]\n"));
+    REQUIRE(f.runtime.has_plugin("com.example.p"));
+    const forge::manifest* m = f.runtime.plugin_manifest("com.example.p");
+    REQUIRE(m != nullptr);
+    CHECK(m->plugin.version == "1.0.0");
+    // Only the services it lists; limits lowered.
+    CHECK(f.j.has("com.example.p services probe"));
+    CHECK(f.j.has(std::format("com.example.p memory {}", 1 << 20)));
+    CHECK(f.runtime.call("com.example.p", "add") == 0);
+
+    // Never raised. No services listed: none.
+    f.runtime.load_plugin(package(dir, "q", "com.example.q", "memory_limit = \"1GiB\"\n"));
+    CHECK(f.j.has(std::format("com.example.q memory {}", forge::Limits{}.max_memory_bytes)));
+    CHECK(f.j.has("com.example.q services "));
+    CHECK_THROWS_WITH(f.runtime.call("com.example.q", "add"), "no probe");
+
+    // The same id twice.
+    CHECK_THROWS_WITH_AS(f.runtime.load_plugin(package(dir, "p2", "com.example.p")),
+                         doctest::Contains("already loaded"), forge::plugin_error);
+}
+
+TEST_CASE("packages: what is refused")
+{
+    temp_dir dir;
+    fixture f;
+    const auto refused = [&](const std::filesystem::path& path, std::string_view why) {
+        CAPTURE(why);
+        CHECK_THROWS_WITH_AS(f.runtime.load_plugin(path), doctest::Contains(std::string(why).c_str()),
+                             forge::plugin_error);
+    };
+    std::filesystem::create_directories(dir.path / "empty");
+    refused(dir.path / "empty", "is not a package");
+    refused(package(dir, "bad", "com.example.bad", "nonsense = 1\n"), "unknown key");
+    {
+        const auto p = package(dir, "type", "com.example.type");
+        std::ofstream(p / "forge.toml", std::ios::binary)
+            << "manifest_version = 1\n[plugin]\nid = \"com.example.type\"\nversion = \"1.0.0\"\n"
+               "[runtime]\ntype = \"cobol\"\nentrypoint = \"main.fake\"\n";
+        refused(p, "no cobol backend");
+    }
+    {
+        const auto p = package(dir, "noentry", "com.example.noentry");
+        std::filesystem::remove(p / "main.fake");
+        refused(p, "not a file in its package");
+    }
+#ifndef _WIN32
+    {
+        const auto p = package(dir, "escape", "com.example.escape");
+        std::filesystem::remove(p / "main.fake");
+        std::filesystem::create_symlink(dir.write("outside.fake", "v1"), p / "main.fake");
+        refused(p, "not a file in its package");
+    }
+#endif
+    if (forge::manifest_format_enabled(forge::manifest_format::json)) {
+        const auto p = package(dir, "two", "com.example.two");
+        std::ofstream(p / "forge.json") << "{}";
+        refused(p, "has both forge.toml and forge.json");
+    }
+    refused(package(dir, "missing", "com.example.missing", "[integration]\nservices = [\"nope\"]\n"),
+            "needs service nope");
+
+    forge::Config config = fixture::quiet();
+    config.allow_service = [](std::string_view, std::string_view service) { return service != "text"; };
+    fixture g(config);
+    CHECK_THROWS_WITH_AS(
+        g.runtime.load_plugin(package(dir, "denied", "com.example.denied", "[integration]\nservices = [\"text\"]\n")),
+        doctest::Contains("may not use service text"), forge::plugin_error);
+    CHECK(g.runtime.plugins().empty());
+}
+
+TEST_CASE("packages: compatibility, and the host's policy")
+{
+    temp_dir dir;
+    const auto future = package(dir, "future", "com.example.future", "[compatibility]\nforge = \">=99\"\n");
+    const auto api2 = package(dir, "api2", "com.example.api2", "[compatibility]\napi = \"^2.0\"\n");
+    const auto api3 = package(dir, "api3", "com.example.api3", "[compatibility]\napi = \"^3\"\n");
+    const auto now =
+        package(dir, "now", "com.example.now", std::format("[compatibility]\nforge = \"={}\"\n", FORGE_VERSION_STRING));
+
+    fixture f;
+    CHECK_THROWS_WITH_AS(f.runtime.load_plugin(future), doctest::Contains("needs Forge >=99"), forge::plugin_error);
+    CHECK_THROWS_WITH_AS(f.runtime.load_plugin(api2), doctest::Contains("declares none"), forge::plugin_error);
+    f.runtime.load_plugin(now);
+
+    forge::Config config = fixture::quiet();
+    config.api_version = "2.1.0";
+    std::vector<std::string> asked;
+    config.policy.on_incompatible = [&](const forge::manifest& m, std::string_view why) {
+        asked.push_back(std::format("{}: {}", m.plugin.id, why));
+        return m.plugin.id == "com.example.future";
+    };
+    fixture g(config);
+    g.runtime.load_plugin(api2);
+    CHECK_THROWS_WITH_AS(g.runtime.load_plugin(api3), doctest::Contains("this host's is 2.1.0"), forge::plugin_error);
+    g.runtime.load_plugin(future); // the policy says yes
+    CHECK(g.runtime.has_plugin("com.example.future"));
+    CHECK(asked.size() == 2);
+
+    forge::Config bad = fixture::quiet();
+    bad.api_version = "two";
+    fixture h(bad);
+    CHECK_THROWS_WITH_AS(h.runtime.load_plugin(api2), doctest::Contains("not a semantic version"), forge::plugin_error);
+}
+
+TEST_CASE("packages: extensions go to the host, which may refuse the plugin")
+{
+    temp_dir dir;
+    const auto ui = package(dir, "ui", "com.example.ui", "[extensions.ui]\npanels = [\"dash\"]\n");
+    fixture f; // no hook: ignored
+    f.runtime.load_plugin(ui);
+
+    forge::Config config = fixture::quiet();
+    std::string seen;
+    bool accept = false;
+    config.policy.on_extension = [&](const forge::manifest& m, std::string_view name, std::string_view json) {
+        seen = std::format("{} {} {}", m.plugin.id, name, json);
+        return accept;
+    };
+    fixture g(config);
+    CHECK_THROWS_WITH_AS(g.runtime.load_plugin(ui), doctest::Contains("refused plugin com.example.ui's extension ui"),
+                         forge::plugin_error);
+    CHECK(seen == R"(com.example.ui ui {"panels":["dash"]})");
+    accept = true;
+    g.runtime.load_plugin(ui);
+    CHECK(g.runtime.has_plugin("com.example.ui"));
+}
+
+TEST_CASE("packages: load_plugins, filters and reloading")
+{
+    temp_dir dir;
+    package(dir, "b", "com.example.b");
+    package(dir, "a", "com.example.a", "", "v1");
+    package(dir, "broken", "com.example.broken", "", "broken");
+    std::filesystem::create_directories(dir.path / "not-a-package");
+    dir.write("dev.fake", "v1");
+    fixture f;
+    CHECK(f.runtime.load_plugins(dir.path, [](std::string_view id) { return id != "com.example.b"; }) == 2);
+    CHECK(f.runtime.plugins() == std::vector<std::string>{"com.example.a", "local.dev"});
+
+    // Reloading reads the package again.
+    package(dir, "a", "com.example.a", "", "v2");
+    f.runtime.reload_plugin("com.example.a");
+    CHECK(f.j.has("com.example.a load v2"));
+    // A package that became another plugin.
+    package(dir, "a", "com.example.renamed");
+    CHECK_THROWS_WITH_AS(f.runtime.reload_plugin("com.example.a"),
+                         doctest::Contains("is now plugin com.example.renamed"), forge::plugin_error);
+    CHECK(f.runtime.plugins() == std::vector<std::string>{"local.dev"});
+}
+
+TEST_CASE("packages: from memory, with a manifest")
+{
+    fixture f;
+    forge::manifest m;
+    m.plugin = {"com.example.mem", "1.0.0", {}, {}, {}};
+    m.runtime.type = "fake";
+    m.runtime.entrypoint = "main.fake";
+    m.integration.services = {"text"};
+    f.runtime.load_plugin(m, "v1");
+    CHECK(f.j.has("com.example.mem services text"));
+    REQUIRE(f.runtime.plugin_manifest("com.example.mem") != nullptr);
+    CHECK(*f.runtime.plugin_manifest("com.example.mem") == m);
+
+    m.plugin.id = "nope";
+    CHECK_THROWS_WITH_AS(f.runtime.load_plugin(m, "v1"), doctest::Contains("plugin.id"), forge::plugin_error);
+}
+#endif

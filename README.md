@@ -24,7 +24,7 @@ runtime.registry().add_library("app", [&](forge::registrar& r) {
     forge::bind<scoreboard>(r, "scores");  // add(player, points), leader()
     r.event(tick);
 });
-runtime.load_plugins("plugins");           // *.wasm and *.lua, each in its own sandbox
+runtime.load_plugins("plugins");           // packages: wasm and Lua, each in its own sandbox
 runtime.start();                           // their on_load hooks
 tick.send(1);                              // to every handler of app.tick
 ```
@@ -50,7 +50,7 @@ impl MyPlugin {
 impl Plugin for MyPlugin {}           // on_load, on_unload: optional
 ```
 
-The same in Lua, as a plain `.lua` file:
+The same in Lua, the `main.lua` of its package:
 
 ```lua
 local scores <const> = forge.service.scores   -- a misspelled name is an error, not a nil
@@ -90,6 +90,11 @@ return plugin
   handler per event and get its arguments typed, and what anyone emits is
   checked against the declaration. Work for the thread pool goes to tasks,
   functions with typed arguments whose result comes back to a continuation.
+- **Packages with a manifest.** A plugin is a directory with a `forge.toml`
+  (or JSON, YAML): its id, version, the Forge and application versions it is
+  made for, the services it imports, the events it emits, lower limits, and
+  sections for your application. Manifests are read strictly and fuzzed; see
+  [docs/packages.md](docs/packages.md). Bare files load in development mode.
 - **Secure by default.** See [Security](#security).
 - **Events** in both directions: the host and libraries call plugins back, and
   plugins notify the host and each other, whatever their language.

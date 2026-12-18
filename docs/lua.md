@@ -32,9 +32,10 @@ return plugin
 ```
 
 ```cpp
-runtime.load_plugins("plugins");               // *.wasm and *.lua
-runtime.load_plugin("plugins/announcer.lua");  // one file
-runtime.load_plugin("lua", "inline", source);  // from memory
+runtime.load_plugins("plugins");                       // packages (docs/packages.md)
+runtime.load_plugin("plugins/com.example.announcer");  // one
+runtime.load_plugin("plugins/announcer.lua");          // a bare file: development mode only
+runtime.load_plugin("lua", "inline", source);          // from memory
 runtime.supports("lua");                       // false if built with FORGE_BACKEND_LUA=OFF
 ```
 

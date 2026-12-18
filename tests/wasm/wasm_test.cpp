@@ -255,6 +255,37 @@ TEST_CASE("memory is limited per plugin")
     CHECK_THROWS_AS(f.runtime.load_plugin("wasm", "huge", wasm("(module (memory 100))")), forge::plugin_error);
 }
 
+TEST_CASE("a manifest lowers the limits and chooses the imports")
+{
+    forge::Config config = fixture::quiet();
+    config.limits.fuel_per_call = 100'000'000;
+    fixture f(config); // 64 MiB, 5 s
+    forge::manifest m;
+    m.plugin = {"com.example.small", "1.0.0", {}, {}, {}};
+    m.runtime.type = "wasm";
+    m.runtime.entrypoint = "plugin.wasm";
+    m.runtime.memory_limit = 1 << 20;
+    m.runtime.call_timeout_ms = 50;
+    m.runtime.fuel_per_call = 1'000'000;
+    f.runtime.load_plugin(m, wasm(R"wat((module
+      (memory (export "memory") 1)
+      (func (export "forge_grow_small") (result i32) (memory.grow (i32.const 4)))
+      (func (export "forge_grow_big") (result i32) (memory.grow (i32.const 100)))
+      (func (export "forge_spin") (result i32) (loop (br 0)) (i32.const 0))))wat"));
+    CHECK(f.runtime.call("com.example.small", "grow_small") == 1);
+    CHECK(f.runtime.call("com.example.small", "grow_big") == -1);
+    const auto start = std::chrono::steady_clock::now();
+    CHECK_THROWS_WITH_AS(f.runtime.call("com.example.small", "spin"), doctest::Contains("fuel"), forge::plugin_error);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+
+    // Importing a service it doesn't list fails to link; listing it works.
+    m.plugin.id = "com.example.prober";
+    CHECK_THROWS_AS(f.runtime.load_plugin(m, plugin("")), forge::plugin_error);
+    m.integration.services = {"probe"};
+    f.runtime.load_plugin(m, plugin(""));
+    CHECK(f.runtime.has_plugin("com.example.prober"));
+}
+
 namespace {
 
 inline constexpr forge::event<int64_t> ping{"t.ping", {"n"}};

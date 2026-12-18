@@ -312,7 +312,7 @@ void push_value(lua_State* L, const forge_value& v)
 
 class lua_plugin final : public plugin {
 public:
-    lua_plugin(plugin_host& h, std::string name, std::string_view source);
+    lua_plugin(plugin_host& h, plugin_spec spec, std::string_view source);
     ~lua_plugin() override;
     lua_plugin(const lua_plugin&) = delete;
     lua_plugin& operator=(const lua_plugin&) = delete;
@@ -330,8 +330,6 @@ public:
 
     // For the Lua side.
     [[nodiscard]] plugin_host& owner() const { return host_; }
-    [[nodiscard]] const Limits& limits() const { return host_.config().limits; }
-    [[nodiscard]] const std::vector<const Service*>& allowed() const { return allowed_; }
     [[nodiscard]] bool has_task(std::string_view name) const { return std::ranges::find(tasks_, name) != tasks_.end(); }
     // forge.events.on: a subscription's id (> 0), or -1 if there is no such
     // declared event. subscription:cancel.
@@ -349,7 +347,6 @@ private:
 
     plugin_host& host_;
     std::string source_;
-    std::vector<const Service*> allowed_;
     std::unique_ptr<state> main_;
     std::vector<subscription> subscriptions_; // in subscription order
     int32_t next_subscription_ = 1;
@@ -1607,11 +1604,10 @@ std::string chunk_source(std::string_view source)
 
 // ---------------------------------------------------------------- plugin
 
-lua_plugin::lua_plugin(plugin_host& h, std::string name, std::string_view source)
-    : plugin(std::move(name))
+lua_plugin::lua_plugin(plugin_host& h, plugin_spec spec, std::string_view source)
+    : plugin(std::move(spec))
     , host_(h)
     , source_(chunk_source(source))
-    , allowed_(h.allowed_services(this->name()))
 {
     try {
         const running run(depth_);
@@ -1643,7 +1639,7 @@ std::unique_ptr<state> lua_plugin::open(bool worker)
     std::vector<std::string> tasks;
     const int status = protect(s->L, [&](lua_State* L) {
         open_libraries(L, *s);
-        open_services(L, allowed_);
+        open_services(L, services());
         if (host_.config().lua.strict_globals) {
             strict_globals(L);
         }
@@ -1924,10 +1920,10 @@ public:
     [[nodiscard]] std::string_view type() const override { return "lua"; }
     [[nodiscard]] std::string_view extension() const override { return ".lua"; }
 
-    std::unique_ptr<plugin> load(plugin_host& h, std::string name, std::span<const uint8_t> bytes) override
+    std::unique_ptr<plugin> load(plugin_host& h, plugin_spec spec, std::span<const uint8_t> bytes) override
     {
         const std::string_view source(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        return std::make_unique<lua_plugin>(h, std::move(name), source);
+        return std::make_unique<lua_plugin>(h, std::move(spec), source);
     }
 };
 

@@ -108,8 +108,14 @@ bounded by the size of their input (`table.sort`, `table.concat`,
   loaded *without verification* on the next run. It is off by default. Only
   point it at a directory that only the host can write.
 - **Plugin provenance.** Forge contains plugins but doesn't authenticate
-  them. If you download plugins, verify signatures or hashes yourself before
-  `load_plugin(type, name, bytes)`.
+  them yet (signing is phase 7). If you download plugins, verify signatures or
+  hashes yourself before loading them.
+- **Manifests** ([packages.md](packages.md)) are read strictly, with size and
+  depth limits, and fuzzed in each format. A manifest can only lower the
+  host's limits, and a plugin links only the services its manifest lists.
+- **Development mode** (`Config::development_mode`) loads bare plugin files
+  without a manifest. It is off by default: keep it off where users can put
+  files in your plugin directory.
 - **Service design.** Thread-safety matters only for methods marked
   `any_thread` (workers may call them concurrently). Everything else runs on the
   main thread. Don't hand plugins capabilities you wouldn't hand a stranger.

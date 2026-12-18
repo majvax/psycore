@@ -7,6 +7,16 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
 
 ### Breaking
 
+- Plugins are packages: a directory with a manifest and its entrypoint
+  (docs/packages.md), known by their manifest's `plugin.id`.
+  `load_plugin(path)` and `load_plugins(dir)` load packages; bare `.wasm` and
+  `.lua` files load only with `Config::development_mode` (off by default), as
+  `local.<file stem>`. `load_plugins`' filter gets ids.
+- Backend interface version 3 (`forge::backend_api_version`):
+  `backend::load(host, plugin_spec, bytes)`. `forge::plugin` is constructed
+  from the `plugin_spec` (its id, limits, the services it may import, its
+  manifest) and has `limits()`, `services()` and `manifest()`.
+  `plugin_host::allowed_services` is gone: use `plugin::services()`.
 - `Runtime::load_plugin(name, wasm_bytes)` and `Runtime::load_lua_plugin(name, source)`
   are replaced by `Runtime::load_plugin(type, name, bytes)` and
   `Runtime::load_plugin(type, name, source)`: `load_plugin("wasm", "p", bytes)`,
@@ -83,6 +93,12 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
 
 ### Added
 
+- Packages: `Config::api_version`, compatibility ranges checked when a
+  package loads, `forge::Policy` (`Config::policy`) with `on_incompatible`
+  and `on_extension`, limits a manifest lowers (never raises), and imports
+  limited to the services a manifest lists. `Runtime::plugin_manifest(id)`,
+  and `load_plugin(manifest, bytes)` for a plugin from memory with its
+  manifest.
 - Plugin manifests (`<forge/manifest.hpp>`): `forge::read_manifest` reads a
   `forge.toml`, `forge.json` or `forge.yaml` strictly (unknown keys, wrong
   types, size and depth are errors) and validates it (`forge::validate`): the

@@ -330,10 +330,10 @@ void bind_guest(Store::Context cx, Instance& instance, Guest& guest)
 
 void wasm_plugin::define_imports(Linker& linker, bool worker)
 {
-    const Limits& limits = host_.config().limits;
+    const Limits& limits = this->limits();
 
-    // Only the services it is allowed: importing another fails instantiation.
-    for (const Service* service : allowed_) {
+    // Only the services it may import: importing another fails instantiation.
+    for (const Service* service : services()) {
         for (const Method& method : service->methods) {
             expect(linker.func_new(service->name, method.import_name(), lower(method.signature),
                                    [service, &method, &limits](Caller caller, Span<const Val> in, Span<Val> out) {
@@ -492,23 +492,22 @@ void wasm_plugin::unsubscribe(int32_t id)
 
 // ---------------------------------------------------------------- plugin
 
-wasm_plugin::wasm_plugin(plugin_host& h, wasm_engine& engine, std::string name, const Module& module)
-    : plugin(std::move(name))
+wasm_plugin::wasm_plugin(plugin_host& h, wasm_engine& engine, plugin_spec spec, const Module& module)
+    : plugin(std::move(spec))
     , host_(h)
     , engine_(engine)
     , module_(module)
     , store_(engine.engine())
-    , allowed_(h.allowed_services(this->name()))
 {
     guest_.plugin = this;
     store_.context().set_data(&guest_);
-    engine_.limit(store_);
+    engine_.limit(store_, limits());
 
     try {
         Linker linker(engine_.engine());
         define_imports(linker, false);
         // Fails here if an import is missing, denied or has the wrong signature.
-        engine_.arm(store_.context()); // its start function runs now
+        engine_.arm(store_.context(), limits()); // its start function runs now
         const running run(depth_);
         instance_ = expect(linker.instantiate(store_, module_));
         bind_guest(store_.context(), *instance_, guest_);
@@ -556,12 +555,12 @@ public:
         guest_.plugin = &p;
         guest_.worker = true;
         store_.context().set_data(&guest_);
-        engine_.limit(store_);
+        engine_.limit(store_, p.limits());
     }
 
     void instantiate(Linker& linker, const Module& module)
     {
-        engine_.arm(store_.context());
+        engine_.arm(store_.context(), guest_.plugin->limits());
         instance_ = expect(linker.instantiate(store_, module));
     }
 
@@ -571,7 +570,7 @@ public:
     {
         guest_.error.clear();
         guest_.result.clear();
-        engine_.arm(store_.context());
+        engine_.arm(store_.context(), guest_.plugin->limits());
         if (!guest_.alloc || !guest_.memory) {
             return {false, FORGE_ERROR_FAILED, "plugin exports no memory or forge_alloc", false};
         }
@@ -657,7 +656,7 @@ std::optional<int32_t> wasm_plugin::call(std::string_view hook)
     }
 
     guest_.error.clear();
-    engine_.arm(store_.context());
+    engine_.arm(store_.context(), limits());
     const running run(depth_);
     auto result = it->second->call(store_, {});
     if (!result) {
@@ -669,7 +668,7 @@ std::optional<int32_t> wasm_plugin::call(std::string_view hook)
 int32_t wasm_plugin::dispatch(int32_t handler, std::string_view payload, std::string_view what)
 {
     guest_.error.clear();
-    engine_.arm(store_.context());
+    engine_.arm(store_.context(), limits());
     const running run(depth_);
     try {
         GuestMemory mem(store_.context(), guest_);

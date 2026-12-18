@@ -381,6 +381,35 @@ TEST_CASE("lua: memory is limited per plugin")
     CHECK(f.runtime.call("p", "small") == 0); // the garbage is collected, the plugin goes on
 }
 
+TEST_CASE("lua: a manifest lowers the limits and chooses the services")
+{
+    lua_fixture f; // 64 MiB, 5 s
+    forge::manifest m;
+    m.plugin = {"com.example.small", "1.0.0", {}, {}, {}};
+    m.runtime.type = "lua";
+    m.runtime.entrypoint = "main.lua";
+    m.runtime.memory_limit = 2u << 20;
+    m.runtime.call_timeout_ms = 50;
+    f.runtime.load_plugin(m, R"lua(
+        return {
+            big = function() local s = string.rep("x", 4 * 1024 * 1024) end,
+            spin = function() while true do end end,
+            probe = function() return forge.service.probe.twice(2) end,
+        }
+    )lua");
+    CHECK(f.failure("com.example.small", "big").contains("out of memory"));
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(f.failure("com.example.small", "spin").contains("time limit exceeded"));
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+    // It lists no service: probe, which the host has, is not there for it.
+    CHECK(f.failure("com.example.small", "probe").contains("probe"));
+
+    m.plugin.id = "com.example.prober";
+    m.integration.services = {"probe"};
+    f.runtime.load_plugin(m, R"lua(return { probe = function() return forge.service.probe.twice(2) end })lua");
+    CHECK(f.runtime.call("com.example.prober", "probe") == 4);
+}
+
 TEST_CASE("lua: events go both ways, to the handlers plugins subscribe")
 {
     lua_fixture f;
@@ -559,9 +588,11 @@ TEST_CASE("lua: a plugin is never re-entered")
     CHECK(f.runtime.call("re", "ping") == 5);
 }
 
-TEST_CASE("lua: load_plugins loads .lua files next to .wasm ones")
+TEST_CASE("lua: load_plugins loads .lua files next to .wasm ones (development mode)")
 {
-    lua_fixture f;
+    forge::Config config = lua_fixture::quiet();
+    config.development_mode = true;
+    lua_fixture f(config);
     const auto dir = std::filesystem::current_path() / "lua_test_plugins";
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
@@ -569,8 +600,8 @@ TEST_CASE("lua: load_plugins loads .lua files next to .wasm ones")
     std::ofstream(dir / "b.lua") << "this is not lua";
     std::ofstream(dir / "c.txt") << "ignored";
     CHECK(f.runtime.load_plugins(dir) == 1);
-    CHECK(f.runtime.call("a", "ping") == 1);
-    CHECK(f.logged("cannot load plugin b"));
+    CHECK(f.runtime.call("local.a", "ping") == 1);
+    CHECK(f.logged("cannot load plugin local.b"));
     std::filesystem::remove_all(dir);
 }
 

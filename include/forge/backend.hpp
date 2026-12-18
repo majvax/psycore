@@ -13,6 +13,7 @@
 
 #include <forge/config.hpp>
 #include <forge/events.hpp>
+#include <forge/manifest.hpp>
 #include <forge/registry.hpp>
 
 #include <cstdint>
@@ -27,7 +28,7 @@
 namespace forge {
 
 // Bumped on any incompatible change to the classes below.
-inline constexpr uint32_t backend_api_version = 2;
+inline constexpr uint32_t backend_api_version = 3;
 
 // A plugin could not be loaded, or one of its calls failed.
 class plugin_error : public std::runtime_error {
@@ -69,9 +70,22 @@ public:
     // comes back to p.complete() on the main thread, from Runtime::pump.
     // Throws plugin_error if there are no workers, or too many tasks wait.
     virtual int64_t spawn(plugin& p, std::string task, std::string args) = 0;
+};
 
-    // The services plugin `name` may call (Config::allow_service).
-    [[nodiscard]] std::vector<const Service*> allowed_services(std::string_view name) const;
+// What the runtime decided about a plugin before its backend loads it.
+struct plugin_spec {
+    // Its id: the manifest's plugin.id, local.<stem> for a development-mode
+    // file, or the name the host gave load_plugin.
+    std::string id;
+    // Config::limits, lowered by its manifest's [runtime].
+    Limits limits;
+    // The services it may import, in the registry's order: those its
+    // manifest lists (all of them, without a manifest) that
+    // Config::allow_service grants. Importing another fails to load.
+    std::vector<const Service*> services;
+    // Its manifest; null for a development-mode file or a plugin loaded
+    // from memory without one.
+    std::shared_ptr<const forge::manifest> manifest;
 };
 
 // One worker's instance of a plugin, made and used on one worker thread.
@@ -88,9 +102,15 @@ public:
 
 class plugin : public detail::subscriber {
 public:
-    explicit plugin(std::string name) : name_(std::move(name)) { }
+    explicit plugin(plugin_spec spec) : spec_(std::move(spec)) { }
 
-    [[nodiscard]] const std::string& name() const { return name_; }
+    // Its id (plugin_spec::id).
+    [[nodiscard]] const std::string& name() const { return spec_.id; }
+    [[nodiscard]] const Limits& limits() const { return spec_.limits; }
+    // The services it may import.
+    [[nodiscard]] const std::vector<const Service*>& services() const { return spec_.services; }
+    // Null if it has none.
+    [[nodiscard]] const forge::manifest* manifest() const { return spec_.manifest.get(); }
     // Its backend's type: "wasm", "lua".
     [[nodiscard]] virtual std::string_view type() const = 0;
 
@@ -110,7 +130,7 @@ public:
     virtual void complete(int64_t task, task_outcome outcome) = 0;
 
 private:
-    std::string name_;
+    plugin_spec spec_;
 };
 
 // A language: loads the plugins written in it. The runtime owns its
@@ -126,9 +146,10 @@ public:
     [[nodiscard]] virtual std::string_view type() const = 0;
     // The extension of its plugin files: ".wasm", ".lua".
     [[nodiscard]] virtual std::string_view extension() const = 0;
-    // Plugin `name`, from its bytes (size already checked), for `host`.
-    // Throws (plugin_error or another exception) if it cannot be loaded.
-    virtual std::unique_ptr<plugin> load(plugin_host& host, std::string name, std::span<const uint8_t> bytes) = 0;
+    // The plugin `spec` describes, from its bytes (size already checked),
+    // for `host`. Throws (plugin_error or another exception) if it cannot be
+    // loaded.
+    virtual std::unique_ptr<plugin> load(plugin_host& host, plugin_spec spec, std::span<const uint8_t> bytes) = 0;
 };
 
 // ---------------------------------------------------------------- the call path

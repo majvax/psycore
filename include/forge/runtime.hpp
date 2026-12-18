@@ -29,6 +29,7 @@
 #include <forge/backend.hpp>
 #include <forge/config.hpp>
 #include <forge/events.hpp>
+#include <forge/manifest.hpp>
 #include <forge/registry.hpp>
 
 #include <cstdint>
@@ -64,21 +65,36 @@ public:
     // The types of the backends, in the order they were added.
     [[nodiscard]] std::vector<std::string> backend_types() const;
 
-    // Loads a plugin from a file, by the backend of its extension (.wasm: a
-    // WebAssembly module, compiled, linked, instantiated; .lua: a Lua script,
-    // see docs/lua.md). Its name is the file's stem. Seals the registry.
+    // Loads a plugin package: a directory with a manifest (forge.toml, or
+    // forge.json, forge.yaml: see forge/manifest.hpp) and its entrypoint,
+    // loaded by the backend of its runtime.type, as its plugin.id. Its
+    // compatibility is checked (Config::policy.on_incompatible), its
+    // extensions shown to the host (on_extension), its limits lowered, and it
+    // may import only the services it lists. Seals the registry.
+    //
+    // In development mode (Config::development_mode), `path` may be a plugin
+    // file instead (.wasm: a WebAssembly module; .lua: a Lua script, see
+    // docs/lua.md), loaded by the backend of its extension as
+    // local.<file stem>, without a manifest.
+    //
     // Throws plugin_error; the runtime is unchanged then.
     void load_plugin(const std::filesystem::path& path);
-    // A plugin of type `type` from bytes (an embedded resource, a download
-    // you verified...): a .wasm module, a Lua source (text only: bytecode is
-    // refused)... Throws plugin_error, also when !supports(type).
+    // A plugin of type `type` from bytes your application trusts (an embedded
+    // resource...): a .wasm module, a Lua source (text only: bytecode is
+    // refused)... Its name is its id. It has no manifest, and may import
+    // every service (Config::allow_service). Throws plugin_error, also when
+    // !supports(type).
     void load_plugin(std::string_view type, std::string_view name, std::span<const uint8_t> bytes);
     // The same from text (a Lua source).
     void load_plugin(std::string_view type, std::string_view name, std::string_view source);
+    // A plugin from bytes with its manifest, checked as a package's is.
+    void load_plugin(const manifest& m, std::span<const uint8_t> bytes);
+    void load_plugin(const manifest& m, std::string_view source);
 
-    // Loads every plugin file in `dir` (those with a backend's extension) in
-    // name order, for which `filter(name)` is true (all if null). A plugin
-    // that fails is logged and skipped. Returns how many were loaded.
+    // Loads every package in `dir` (its subdirectories) in name order, then,
+    // in development mode, its plugin files (those with a backend's
+    // extension), for which `filter(id)` is true (all if null). A plugin that
+    // fails is logged and skipped. Returns how many were loaded.
     size_t load_plugins(const std::filesystem::path& dir, const std::function<bool(std::string_view)>& filter = {});
 
     // Unloads a plugin: its on_unload hook if the runtime was started, then
@@ -86,9 +102,9 @@ public:
     // results). Throws plugin_error if there is no such plugin or it is
     // running (unloading itself from a hook).
     void unload_plugin(std::string_view name);
-    // Unloads a plugin loaded from a file and loads that file again, then
-    // calls its on_load if the runtime was started. If the new version fails
-    // to load, the plugin is gone and plugin_error is thrown.
+    // Unloads a plugin loaded from a package (or file) and loads it again,
+    // then calls its on_load if the runtime was started. If the new version
+    // fails to load, the plugin is gone and plugin_error is thrown.
     void reload_plugin(std::string_view name);
 
     // Calls forge_on_load on every plugin, in load order; then forge_on_unload
@@ -114,6 +130,9 @@ public:
     [[nodiscard]] bool has_plugin(std::string_view name) const;
     // Its backend's type: "wasm", "lua"... Throws plugin_error if there is no such plugin.
     [[nodiscard]] std::string_view plugin_type(std::string_view name) const;
+    // Its manifest, or null if it has none (development mode, or loaded from
+    // memory without one). Throws plugin_error if there is no such plugin.
+    [[nodiscard]] const manifest* plugin_manifest(std::string_view name) const;
 
 private:
     struct impl;

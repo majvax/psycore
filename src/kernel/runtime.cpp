@@ -1,3 +1,4 @@
+#include <forge/manifest.hpp>
 #include <forge/runtime.hpp>
 #include <forge/version.hpp>
 
@@ -74,6 +75,81 @@ std::span<const uint8_t> as_bytes(std::string_view text)
     return {reinterpret_cast<const uint8_t*>(text.data()), text.size()};
 }
 
+// Whether `path` names a regular file that is not a symbolic link.
+bool plain_file(const std::filesystem::path& path)
+{
+    std::error_code ec;
+    return std::filesystem::symlink_status(path, ec).type() == std::filesystem::file_type::regular;
+}
+
+// The manifest of package `dir`: exactly one of forge.toml, forge.json, forge.yaml.
+manifest read_package_manifest(const std::filesystem::path& dir)
+{
+    std::optional<manifest_format> found;
+    for (auto format : {manifest_format::toml, manifest_format::json, manifest_format::yaml}) {
+        std::error_code ec;
+        const auto path = dir / manifest_file_name(format);
+        if (!std::filesystem::exists(std::filesystem::symlink_status(path, ec))) {
+            continue;
+        }
+        if (found) {
+            throw plugin_error(std::format("package {} has both {} and {}: a package has one manifest", dir.string(),
+                                           manifest_file_name(*found), manifest_file_name(format)));
+        }
+        found = format;
+    }
+    if (!found) {
+        throw plugin_error(
+            std::format("{} is not a package: it has no forge.toml (or forge.json, forge.yaml)", dir.string()));
+    }
+    const auto path = dir / manifest_file_name(*found);
+    if (!plain_file(path)) {
+        throw plugin_error(std::format("{} is not a regular file", path.string()));
+    }
+    const auto bytes = read_file(path, max_manifest_bytes);
+    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    const std::string source = (dir.filename() / manifest_file_name(*found)).generic_string();
+    try {
+        return read_manifest(text, *found, source);
+    } catch (const manifest_error& e) {
+        throw plugin_error(e.what());
+    }
+}
+
+// Why `m` is not for this Forge or host API ("" if it is).
+std::string incompatibility(const manifest& m, const Config& cfg)
+{
+    if (!m.compatibility.forge.empty()) {
+        const auto forge_version = semver::parse(FORGE_VERSION_STRING);
+        if (forge_version && !version_matches(m.compatibility.forge, *forge_version)) {
+            return std::format("it needs Forge {}, this is {}", m.compatibility.forge, FORGE_VERSION_STRING);
+        }
+    }
+    if (!m.compatibility.api.empty()) {
+        if (cfg.api_version.empty()) {
+            return std::format("it needs API {}, and this host declares none (Config::api_version)",
+                               m.compatibility.api);
+        }
+        const auto api = semver::parse(cfg.api_version);
+        if (!api) {
+            throw plugin_error(std::format("Config::api_version '{}' is not a semantic version", cfg.api_version));
+        }
+        if (!version_matches(m.compatibility.api, *api)) {
+            return std::format("it needs API {}, this host's is {}", m.compatibility.api, cfg.api_version);
+        }
+    }
+    return {};
+}
+
+// `limit` lowered to `wanted` (0: not lowered).
+template <class T>
+void lower(T& limit, uint64_t wanted)
+{
+    if (wanted != 0 && wanted < limit) {
+        limit = static_cast<T>(wanted);
+    }
+}
+
 } // namespace
 
 // The runtime, whatever the plugins' languages: the plugins, their workers,
@@ -119,9 +195,9 @@ struct Runtime::impl final : plugin_host {
         if (!valid_hook(task_name)) {
             throw plugin_error(std::format("invalid task name '{}'", task_name));
         }
-        if (args.size() > cfg.limits.max_string_bytes) {
+        if (args.size() > p.limits().max_string_bytes) {
             throw plugin_error(std::format("task {}: arguments of {} bytes exceed the limit ({})", task_name,
-                                           args.size(), cfg.limits.max_string_bytes));
+                                           args.size(), p.limits().max_string_bytes));
         }
         const int64_t id = next_task++;
         {
@@ -183,48 +259,163 @@ struct Runtime::impl final : plugin_host {
 
     struct entry {
         std::unique_ptr<plugin> instance;
-        std::filesystem::path source; // the file it was loaded from, if any
+        std::filesystem::path source; // the package or file it was loaded from, if any
     };
 
-    // Checks shared by every kind of plugin, then the backend's load (which may throw).
-    void load(backend& b, std::string_view name, std::span<const uint8_t> bytes, std::filesystem::path source = {})
+    // What the runtime decides for plugin `id`, with manifest `m` (or none):
+    // its limits, the services it may import, the host's say on its
+    // compatibility and extensions. Throws plugin_error.
+    plugin_spec decide(std::string id, std::shared_ptr<const manifest> m)
     {
-        if (!valid_plugin_name(name)) {
-            throw plugin_error(std::format("invalid plugin name '{}'", name));
+        plugin_spec spec{std::move(id), cfg.limits, {}, std::move(m)};
+        const manifest* man = spec.manifest.get();
+        auto allowed = [&](const Service& s) { return !cfg.allow_service || cfg.allow_service(spec.id, s.name); };
+        if (man == nullptr) {
+            for (const Service& s : registry_.services()) {
+                if (allowed(s)) {
+                    spec.services.push_back(&s);
+                }
+            }
+            return spec;
         }
-        if (find(name) != nullptr) {
-            throw plugin_error(std::format("a plugin named {} is already loaded", name));
+
+        if (std::string why = incompatibility(*man, cfg); !why.empty()) {
+            if (!cfg.policy.on_incompatible || !cfg.policy.on_incompatible(*man, why)) {
+                throw plugin_error(std::format("plugin {} is incompatible: {}", spec.id, why));
+            }
+            detail::log(log_, log_level::warn, "Plugin {} is incompatible ({}), loaded anyway by the host's policy",
+                        spec.id, why);
+        }
+        for (const auto& [name, json] : man->extensions) {
+            if (cfg.policy.on_extension && !cfg.policy.on_extension(*man, name, json)) {
+                throw plugin_error(std::format("the host refused plugin {}'s extension {}", spec.id, name));
+            }
+        }
+
+        // Lower only: a manifest never raises the host's limits, and cannot
+        // turn on fuel or timeouts the host doesn't use.
+        Limits& l = spec.limits;
+        lower(l.max_memory_bytes, man->runtime.memory_limit);
+        if (l.call_timeout && man->runtime.call_timeout_ms != 0) {
+            l.call_timeout = std::min(*l.call_timeout, std::chrono::milliseconds(man->runtime.call_timeout_ms));
+        }
+        if (l.fuel_per_call) {
+            lower(*l.fuel_per_call, man->runtime.fuel_per_call);
+        }
+
+        // Only what it lists, in the registry's order.
+        for (const std::string& name : man->integration.services) {
+            const Service* s = registry_.find(name);
+            if (s == nullptr) {
+                throw plugin_error(
+                    std::format("plugin {} needs service {}, which this host doesn't provide", spec.id, name));
+            }
+            if (!allowed(*s)) {
+                throw plugin_error(std::format("plugin {} may not use service {}", spec.id, name));
+            }
+        }
+        for (const Service& s : registry_.services()) {
+            if (std::ranges::contains(man->integration.services, s.name)) {
+                spec.services.push_back(&s);
+            }
+        }
+        return spec;
+    }
+
+    // Checks shared by every kind of plugin, then the backend's load (which may throw).
+    void load(backend& b, std::string id, std::shared_ptr<const manifest> m, std::span<const uint8_t> bytes,
+              std::filesystem::path source = {})
+    {
+        if (!valid_plugin_name(id)) {
+            throw plugin_error(std::format("invalid plugin name '{}'", id));
+        }
+        if (find(id) != nullptr) {
+            throw plugin_error(std::format("a plugin named {} is already loaded", id));
         }
         if (bytes.size() > cfg.limits.max_module_bytes) {
-            throw plugin_error(std::format("plugin {} is {} bytes, more than the limit ({})", name, bytes.size(),
+            throw plugin_error(std::format("plugin {} is {} bytes, more than the limit ({})", id, bytes.size(),
                                            cfg.limits.max_module_bytes));
         }
-        registry_.seal();
+        registry_.seal(); // before decide(): the services it may import are final
+        plugin_spec spec = decide(std::move(id), std::move(m));
+        const std::string name = spec.id;
         try {
-            plugins.push_back({b.load(*this, std::string(name), bytes), std::move(source)});
+            plugins.push_back({b.load(*this, std::move(spec), bytes), std::move(source)});
         } catch (const std::exception& e) {
             throw plugin_error(std::format("cannot load plugin {}: {}", name, e.what()));
         }
         detail::log(log_, log_level::info, "Loaded plugin {} ({})", name, b.type());
     }
 
-    void load(std::string_view type, std::string_view name, std::span<const uint8_t> bytes)
+    void load(std::string_view type, std::string_view name, std::span<const uint8_t> bytes,
+              std::shared_ptr<const manifest> m = nullptr)
     {
         backend* b = backend_of_type(type);
         if (b == nullptr) {
             throw plugin_error(std::format("cannot load plugin {}: this runtime has no {} backend", name, type));
         }
-        load(*b, name, bytes);
+        load(*b, std::string(name), std::move(m), bytes);
     }
 
+    // A package directory, or (development mode) a plugin file.
+    void load_path(const std::filesystem::path& path)
+    {
+        std::error_code ec;
+        if (std::filesystem::is_directory(path, ec)) {
+            load_package(path);
+        } else {
+            load_file(path);
+        }
+    }
+
+    // Package `dir`, whose manifest is `m` if it was read already.
+    void load_package(const std::filesystem::path& dir, std::shared_ptr<const manifest> m = nullptr)
+    {
+        if (!m) {
+            m = std::make_shared<const manifest>(read_package_manifest(dir));
+        }
+        backend* b = backend_of_type(m->runtime.type);
+        if (b == nullptr) {
+            throw plugin_error(
+                std::format("cannot load plugin {}: this runtime has no {} backend", m->plugin.id, m->runtime.type));
+        }
+        // The entrypoint: a regular file, inside the package (no symbolic
+        // link out of it).
+        const std::filesystem::path main_file = dir / m->runtime.entrypoint;
+        std::error_code ec;
+        const auto root = std::filesystem::canonical(dir, ec);
+        const auto real = std::filesystem::weakly_canonical(main_file, ec);
+        const auto inside = std::ranges::mismatch(root, real).in1 == root.end();
+        if (ec || !plain_file(main_file) || !inside) {
+            throw plugin_error(std::format("cannot load plugin {}: its entrypoint {} is not a file in its package",
+                                           m->plugin.id, m->runtime.entrypoint));
+        }
+        const auto bytes = read_file(main_file, cfg.limits.max_module_bytes);
+        std::string id = m->plugin.id;
+        load(*b, std::move(id), std::move(m), bytes, dir);
+    }
+
+    // Development mode: a bare file, as local.<stem>.
     void load_file(const std::filesystem::path& path)
     {
         backend* b = backend_of_extension(path.extension().string());
         if (b == nullptr) {
-            throw plugin_error(std::format("cannot load {}: plugins are {} files", path.string(), extensions()));
+            throw plugin_error(std::format("cannot load {}: plugins are packages (directories with a forge.toml), "
+                                           "or {} files in development mode",
+                                           path.string(), extensions()));
+        }
+        if (!cfg.development_mode) {
+            throw plugin_error(std::format("cannot load {}: plugin files load in development mode only "
+                                           "(Config::development_mode); otherwise, plugins are packages",
+                                           path.string()));
+        }
+        const std::string id = "local." + path.stem().string();
+        if (!valid_plugin_id(id)) {
+            throw plugin_error(
+                std::format("cannot load {}: '{}' is not a plugin id (file names are [a-z0-9_-])", path.string(), id));
         }
         const auto bytes = read_file(path, cfg.limits.max_module_bytes);
-        load(*b, path.stem().string(), bytes, path);
+        load(*b, id, nullptr, bytes, path);
     }
 
     [[nodiscard]] auto find_entry(std::string_view name)
@@ -497,7 +688,7 @@ std::vector<std::string> Runtime::backend_types() const
 
 void Runtime::load_plugin(const std::filesystem::path& path)
 {
-    impl_->load_file(path);
+    impl_->load_path(path);
 }
 
 void Runtime::load_plugin(std::string_view type, std::string_view name, std::span<const uint8_t> bytes)
@@ -510,33 +701,75 @@ void Runtime::load_plugin(std::string_view type, std::string_view name, std::str
     impl_->load(type, name, as_bytes(source));
 }
 
+void Runtime::load_plugin(const manifest& m, std::span<const uint8_t> bytes)
+{
+    if (std::string why = validate(m); !why.empty()) {
+        throw plugin_error(std::format("cannot load plugin {}: {}", m.plugin.id, why));
+    }
+    impl_->load(m.runtime.type, m.plugin.id, bytes, std::make_shared<const manifest>(m));
+}
+
+void Runtime::load_plugin(const manifest& m, std::string_view source)
+{
+    load_plugin(m, as_bytes(source));
+}
+
 size_t Runtime::load_plugins(const std::filesystem::path& dir, const std::function<bool(std::string_view)>& filter)
 {
-    std::vector<std::filesystem::path> paths;
+    // Packages (directories), and plugin files in development mode.
+    std::vector<std::filesystem::path> packages;
+    std::vector<std::filesystem::path> files;
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        if (entry.is_regular_file() && impl_->backend_of_extension(entry.path().extension().string()) != nullptr) {
-            paths.push_back(entry.path());
+        if (entry.is_symlink(ec)) {
+            continue; // a package is where it is
+        }
+        if (entry.is_directory(ec)) {
+            packages.push_back(entry.path());
+        } else if (entry.is_regular_file(ec)
+                   && impl_->backend_of_extension(entry.path().extension().string()) != nullptr) {
+            files.push_back(entry.path());
         }
     }
     if (ec) {
         detail::log(impl_->log_, log_level::error, "Cannot list plugins in {}: {}", dir.string(), ec.message());
         return 0;
     }
-    std::ranges::sort(paths); // the same load order (and event order) every run
+    // The same load order (and event order) every run.
+    std::ranges::sort(packages);
+    std::ranges::sort(files);
+    if (!impl_->cfg.development_mode && !files.empty()) {
+        detail::log(impl_->log_, log_level::warn,
+                    "{} plugin file(s) in {} skipped: plugin files load in development mode only", files.size(),
+                    dir.string());
+        files.clear();
+    }
+
     size_t loaded = 0;
-    for (const auto& path : paths) {
-        const std::string name = path.stem().string();
-        if (filter && !filter(name)) {
-            detail::log(impl_->log_, log_level::info, "Plugin {} is turned off", name);
-            continue;
+    auto attempt = [&](const std::string& id, auto&& load) {
+        if (filter && !filter(id)) {
+            detail::log(impl_->log_, log_level::info, "Plugin {} is turned off", id);
+            return;
         }
         try {
-            impl_->load_file(path);
+            load();
             ++loaded;
         } catch (const std::exception& e) {
             detail::log(impl_->log_, log_level::error, "{}", e.what());
         }
+    };
+    for (const auto& path : packages) {
+        std::shared_ptr<const manifest> m;
+        try {
+            m = std::make_shared<const manifest>(read_package_manifest(path));
+        } catch (const std::exception& e) {
+            detail::log(impl_->log_, log_level::error, "Cannot load {}: {}", path.string(), e.what());
+            continue;
+        }
+        attempt(m->plugin.id, [&] { impl_->load_package(path, m); });
+    }
+    for (const auto& path : files) {
+        attempt("local." + path.stem().string(), [&] { impl_->load_file(path); });
     }
     return loaded;
 }
@@ -558,7 +791,13 @@ void Runtime::reload_plugin(std::string_view name)
         }
     }
     const std::filesystem::path source = impl_->unload(name);
-    impl_->load_file(source);
+    impl_->load_path(source);
+    if (!impl_->find(name)) {
+        // A package whose manifest now has another id.
+        const std::string id = impl_->plugins.back().instance->name();
+        impl_->unload(id);
+        throw plugin_error(std::format("cannot reload plugin {}: its package is now plugin {}", name, id));
+    }
     if (impl_->started) {
         impl_->invoke(impl_->get(name), "on_load");
         impl_->pump();
@@ -627,6 +866,11 @@ bool Runtime::has_plugin(std::string_view name) const
 std::string_view Runtime::plugin_type(std::string_view name) const
 {
     return impl_->get(name).type();
+}
+
+const manifest* Runtime::plugin_manifest(std::string_view name) const
+{
+    return impl_->get(name).manifest();
 }
 
 } // namespace forge

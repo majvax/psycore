@@ -143,8 +143,9 @@ int main(int argc, char** argv)
     config.limits.call_timeout = std::chrono::milliseconds(100); // per call into a plugin
     config.limits.max_memory_bytes = 8ull << 20; // 8 MiB per Lua state
     config.worker_threads = 2;
+    config.development_mode = true; // the plugins are bare files, as local.<name>
     config.allow_service = [](std::string_view plugin, std::string_view service) {
-        return plugin != "sloppy" || service == "log"; // sloppy may only print
+        return plugin != "local.sloppy" || service == "log"; // sloppy may only print
     };
 
     forge::Runtime runtime(config);
@@ -187,7 +188,7 @@ int main(int argc, char** argv)
     }
 
     // A custom hook: any function of a plugin's table.
-    const std::optional<int32_t> quests_done = runtime.call("quests", "report");
+    const std::optional<int32_t> quests_done = runtime.call("local.quests", "report");
 
     runtime.stop();
     std::println("[host] {} gold, {} quest(s) completed, {} loot collected", hero.gold, completed, collected);

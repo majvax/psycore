@@ -47,7 +47,7 @@ struct shop {
 
 class caller final : public forge::plugin {
 public:
-    caller() : plugin("caller") { }
+    caller() : plugin(forge::plugin_spec{"caller", {}, {}, {}}) { }
     [[nodiscard]] std::string_view type() const override { return "test"; }
     std::optional<int32_t> call(std::string_view) override { return std::nullopt; }
     [[nodiscard]] const std::string& last_error() const override { return error_; }
