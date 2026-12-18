@@ -327,6 +327,7 @@ public:
     [[nodiscard]] bool has_tasks() const override { return !tasks_.empty(); }
     std::unique_ptr<plugin_worker> make_worker() override;
     void complete(int64_t task, task_outcome outcome) override;
+    void answer(int64_t request, bool granted) override;
 
     // For the Lua side.
     [[nodiscard]] plugin_host& owner() const { return host_; }
@@ -1375,6 +1376,66 @@ int tasks_spawn(lua_State* L)
     return 1;
 }
 
+// forge.permissions.has(name) -> whether the plugin holds it now (any thread).
+int permissions_has(lua_State* L)
+{
+    state& s = state_of(L);
+    const std::string_view name = host_string(L, (luaL_checktype(L, 1, LUA_TSTRING), 1), s.plugin->limits());
+    const int32_t id = s.plugin->owner().registry().permission_id(name);
+    const auto ids = std::array{static_cast<uint32_t>(id)};
+    lua_pushboolean(L, id >= 0 && s.plugin->holds(ids) ? 1 : 0);
+    return 1;
+}
+
+// forge.permissions.granted() -> { names }: those it holds now, in declaration order.
+int permissions_granted(lua_State* L)
+{
+    state& s = state_of(L);
+    const auto now = s.plugin->granted();
+    const auto& all = s.plugin->owner().registry().permissions();
+    lua_newtable(L);
+    lua_Integer n = 0;
+    for (size_t i = 0; i < now->size() && i < all.size(); ++i) {
+        if ((*now)[i]) {
+            lua_pushstring(L, all[i].name.c_str());
+            lua_rawseti(L, -2, ++n);
+        }
+    }
+    return 1;
+}
+
+// forge.permissions.request(name) -> request: asks the host for a permission
+// its manifest lists; request:then_(function(granted) ... end).
+int permissions_request(lua_State* L)
+{
+    state& s = usable(L, "forge.permissions.request");
+    const std::string_view name = host_string(L, (luaL_checktype(L, 1, LUA_TSTRING), 1), s.plugin->limits());
+    if (s.worker) {
+        return raise(L, "forge.permissions.request: not from a task");
+    }
+    if (s.plugin->owner().registry().permission_id(name) < 0) {
+        return raise_error(L, FORGE_ERROR_NOT_FOUND,
+                           std::format("forge.permissions.request: unknown permission '{}'", name));
+    }
+    int64_t id = 0;
+    std::string why;
+    try {
+        id = s.plugin->owner().request_permission(*s.plugin, name);
+    } catch (const plugin_error& e) {
+        why = e.what();
+    }
+    if (!why.empty()) {
+        return raise_error(L, FORGE_ERROR_DENIED, std::format("forge.permissions.request: {}", why));
+    }
+    lua_createtable(L, 0, 2);
+    lua_pushinteger(L, id);
+    lua_setfield(L, -2, "id");
+    lua_pushvalue(L, 1);
+    lua_setfield(L, -2, "name");
+    luaL_setmetatable(L, task_key); // then_, like a task's
+    return 1;
+}
+
 // task:then_(continuation) -> task: continuation(true, results...) or
 // continuation(false, err) when it ends.
 int task_then(lua_State* L)
@@ -1579,7 +1640,7 @@ void open_libraries(lua_State* L, state& s)
     lua_setfield(L, -2, "__metatable");
     lua_pop(L, 1);
 
-    lua_createtable(L, 0, static_cast<int>(functions.size()) + 5);
+    lua_createtable(L, 0, static_cast<int>(functions.size()) + 6);
     luaL_setfuncs(L, functions.data(), 0);
     // forge.errors: the codes of forge.error values.
     static constexpr std::array<std::pair<const char*, int32_t>, 5> codes{{
@@ -1614,6 +1675,16 @@ void open_libraries(lua_State* L, state& s)
     luaL_setfuncs(L, task_functions.data(), 0);
     lock_table(L, "unknown field 'forge.tasks.", "forge.tasks");
     lua_setfield(L, -2, "tasks");
+    static const std::array<luaL_Reg, 4> permission_functions{{
+        {"has", &guarded<permissions_has>},
+        {"granted", &guarded<permissions_granted>},
+        {"request", &guarded<permissions_request>},
+        {nullptr, nullptr},
+    }};
+    lua_createtable(L, 0, static_cast<int>(permission_functions.size()));
+    luaL_setfuncs(L, permission_functions.data(), 0);
+    lock_table(L, "unknown field 'forge.permissions.", "forge.permissions");
+    lua_setfield(L, -2, "permissions");
     lua_pushstring(L, s.plugin->name().c_str());
     lua_setfield(L, -2, "name");
     lua_pushboolean(L, s.worker ? 1 : 0);
@@ -1901,6 +1972,26 @@ void lua_plugin::complete(int64_t task, task_outcome outcome)
     } else if (!continued && !outcome.ok) {
         log(host_.log(), log_level::warn, "Plugin {}: task {} failed, and has no continuation: {}", name(), task,
             outcome.data);
+    }
+}
+
+void lua_plugin::answer(int64_t request, bool granted)
+{
+    const running run(depth_);
+    prepare(*main_);
+    const int status = protect(main_->L, [&](lua_State* L) {
+        lua_getfield(L, LUA_REGISTRYINDEX, continuations_key);
+        if (lua_rawgeti(L, -1, request) == LUA_TNIL) {
+            return;
+        }
+        lua_pushnil(L);
+        lua_rawseti(L, -3, request); // done with it
+        lua_pushboolean(L, granted ? 1 : 0);
+        lua_call(L, 1, 0);
+    });
+    if (status != LUA_OK) {
+        log(host_.log(), log_level::error, "Plugin {}: continuation of permission request {}: {}", name(), request,
+            failure(*main_, status));
     }
 }
 

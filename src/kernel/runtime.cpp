@@ -214,6 +214,83 @@ struct Runtime::impl final : plugin_host {
         return id;
     }
 
+    int64_t request_permission(plugin& p, std::string_view permission) override
+    {
+        const int32_t perm = registry_.permission_id(permission);
+        if (perm < 0) {
+            throw plugin_error(std::format("there is no permission {}", permission));
+        }
+        const auto ids = std::array{static_cast<uint32_t>(perm)};
+        if (!p.declares(ids)) {
+            throw plugin_error(std::format("plugin {}'s manifest doesn't list permission {}", p.name(), permission));
+        }
+        const int64_t id = next_task++;
+        // Answered once, from any thread, even after the runtime is gone.
+        auto reply = [queue = std::weak_ptr(answers), plugin = p.name(), id, perm = static_cast<uint32_t>(perm),
+                      once = std::make_shared<std::atomic<bool>>(false)](bool granted) {
+            if (once->exchange(true)) {
+                return;
+            }
+            if (auto q = queue.lock()) {
+                const std::scoped_lock lock(q->mutex);
+                q->list.push_back({plugin, id, perm, granted});
+            }
+        };
+        const manifest* m = p.manifest();
+        if (m == nullptr || p.holds(ids)) {
+            reply(true);
+        } else if (!cfg.policy.on_permission_request) {
+            reply(false);
+        } else {
+            try {
+                cfg.policy.on_permission_request(*m, permission, reply);
+            } catch (const std::exception& e) {
+                detail::log(log_, log_level::error, "Policy::on_permission_request failed for plugin {}: {}", p.name(),
+                            e.what());
+                reply(false);
+            }
+        }
+        return id;
+    }
+
+    // Delivers the answers to permission requests: granting first.
+    void answer_requests()
+    {
+        std::vector<answer> list;
+        {
+            const std::scoped_lock lock(answers->mutex);
+            list.swap(answers->list);
+        }
+        std::vector<answer> later;
+        for (answer& a : list) {
+            plugin* p = find(a.plugin);
+            if (p == nullptr) {
+                continue; // unloaded meanwhile
+            }
+            if (p->busy()) {
+                later.push_back(std::move(a));
+                continue;
+            }
+            const auto ids = std::array{a.permission};
+            if (a.granted && p->declares(ids) && !p->holds(ids)) {
+                p->set_granted(a.permission, true);
+                detail::log(log_, log_level::info, "Plugin {} was granted permission {}", a.plugin,
+                            registry_.permissions()[a.permission].name);
+            }
+            try {
+                p->answer(a.request, p->holds(ids));
+            } catch (const std::exception& e) {
+                detail::log(log_, log_level::error, "Plugin {}: answer to request {}: {}", a.plugin, a.request,
+                            e.what());
+            }
+        }
+        if (!later.empty()) {
+            const std::scoped_lock lock(answers->mutex);
+            answers->list.insert(answers->list.begin(), std::make_move_iterator(later.begin()),
+                                 std::make_move_iterator(later.end()));
+        }
+    }
+
     // ------------------------------------------------------------ backends
 
     void add(std::unique_ptr<backend> b)
@@ -874,6 +951,7 @@ struct Runtime::impl final : plugin_host {
     void pump()
     {
         events_.pump();
+        answer_requests();
         complete_tasks();
     }
 
@@ -897,6 +975,17 @@ struct Runtime::impl final : plugin_host {
     std::atomic<int64_t> next_task{1};
     std::mutex done_mutex;
     std::vector<finished> done;
+    struct answer {
+        std::string plugin;
+        int64_t request;
+        uint32_t permission;
+        bool granted;
+    };
+    struct answer_queue {
+        std::mutex mutex;
+        std::vector<answer> list;
+    };
+    std::shared_ptr<answer_queue> answers = std::make_shared<answer_queue>();
     std::mutex workers_mutex;
     std::vector<std::jthread> workers; // last: stopped first
 };

@@ -14,6 +14,7 @@
 ---@field errors forge.errors The codes of forge.error values.
 ---@field events forge.events
 ---@field tasks forge.tasks
+---@field permissions forge.permissions
 forge = {}
 
 ---What a failed service call raises (catch it with pcall): `tostring(e)` is
@@ -91,12 +92,47 @@ local task = {}
 ---@return forge.task
 function task:then_(continuation) end
 
+---Permissions (docs/permissions.md): those this plugin's manifest lists, and
+---which of them it holds. A method needing one it doesn't hold raises a
+---forge.error (denied).
+---@class forge.permissions
+forge.permissions = {}
+
+---Whether the plugin holds permission `name` now ("user.write").
+---@param name string
+---@return boolean
+function forge.permissions.has(name) end
+
+---The permissions the plugin holds now.
+---@return string[]
+function forge.permissions.granted() end
+
+---Asks the host for permission `name`, which the manifest lists (usually an
+---optional one): `request:then_(function(granted) ... end)` gets the answer,
+---on a later pump (at once if it is held already). Raises a forge.error
+---(not_found for an unknown permission, denied for one the manifest doesn't
+---list). Not from a worker.
+---@param name string
+---@return forge.permission_request
+function forge.permissions.request(name) end
+
+---A permission request.
+---@class forge.permission_request
+---@field id integer
+---@field name string The permission.
+local permission_request = {}
+
+---Calls `continuation(granted)` with the host's answer. Once per request.
+---@param continuation fun(granted: boolean)
+---@return forge.permission_request
+function permission_request:then_(continuation) end
+
 ---Writes to the host's log, like print (which logs at "info").
 ---@param level "trace"|"debug"|"info"|"warn"|"error"
 ---@param ... any
 function forge.log(level, ...) end
 
----The services this plugin may call (Config::allow_service), by name. An
+---The services this plugin may call (those its manifest lists), by name. An
 ---unknown name raises a forge.error (not_found; denied for a service the
 ---plugin may not use); `rawget(forge.service, name)` tests for one. Read-only,
 ---like each service's table; call methods with a dot, never a colon.

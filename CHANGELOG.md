@@ -123,6 +123,13 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   `Runtime::grant`, `revoke` and `granted`. An event's permission must be
   listed to subscribe, and granted to get it. Plugins without a manifest
   (the host's own, development mode) hold every permission.
+- Plugins check and ask for permissions: `forge.permissions.has`,
+  `granted`, `request(name):then_(function(granted) ... end)` in Lua;
+  `forge_sdk::permissions::has` and `request(name)?.then(...)` in Rust; the
+  `forge.permission` and `forge.request` wasm imports. A request goes to
+  `Config::policy.on_permission_request`, which replies once, now or later,
+  from any thread; the plugin gets the answer on a later pump.
+  `plugin_host::request_permission` and `plugin::answer` for backends.
 
 - Plugins declare their own events in their manifest
   (`integration.events.emit`, with the types of their arguments), and the

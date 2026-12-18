@@ -288,6 +288,7 @@ TEST_CASE("backends: forge::invoke checks the call site, types and limits")
         const forge::Config& config() const override { return cfg; }
         const forge::log_sink& log() const override { return sink; }
         int64_t spawn(forge::plugin&, std::string, std::string) override { return 0; }
+        int64_t request_permission(forge::plugin&, std::string_view) override { return 0; }
     } h;
     const auto caller = b.load(h, forge::plugin_spec{"caller", {}, {}, {}, {}, {}}, {});
     forge::Limits limits;

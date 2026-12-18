@@ -9,6 +9,7 @@
 #include <chrono>
 #include <expected>
 #include <format>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -681,4 +682,57 @@ TEST_CASE("permissions: unlisted methods fail to link, ungranted ones return den
     m.permissions.required = {"money"};
     runtime.load_plugin(m, spender);
     CHECK(runtime.granted("com.example.spender") == std::vector<std::string>{"money"});
+}
+
+TEST_CASE("permissions: forge.permission tells, forge.request asks, the answer comes to forge_dispatch")
+{
+    struct vault {
+        int64_t open() const { return 100; }
+    };
+    forge::Config config = fixture::quiet();
+    config.policy.on_permission_request = [](const forge::manifest&, std::string_view permission,
+                                             std::function<void(bool)> reply) { reply(permission == "vault.open"); };
+    forge::Runtime runtime(config);
+    runtime.registry().add_library("bank", [](forge::registrar& r) {
+        r.service<vault>("vault").method<&vault::open>("open", {}, forge::requires_("vault.open"));
+        r.permission("vault.close");
+    });
+    forge::manifest m;
+    m.plugin = {"com.example.asker", "1.0.0", {}, {}, {}};
+    m.runtime.type = "wasm";
+    m.runtime.entrypoint = "plugin.wasm";
+    m.integration.services = {"vault"};
+    m.permissions.optional = {"vault.open", "vault.close"};
+    // answers: handler * 10 + granted, summed at 0.
+    runtime.load_plugin(m, wasm(R"wat((module
+      (import "forge" "permission" (func $permission (param i32 i32) (result i32)))
+      (import "forge" "request" (func $request (param i32 i32 i32) (result i64)))
+      (memory (export "memory") 1)
+      (data (i32.const 64) "vault.open")
+      (data (i32.const 80) "vault.close")
+      (data (i32.const 96) "money")
+      (global $heap (mut i32) (i32.const 1024))
+      (func (export "forge_alloc") (param $len i32) (result i32)
+        (local $p i32)
+        (local.set $p (global.get $heap))
+        (global.set $heap (i32.add (global.get $heap) (local.get $len)))
+        (local.get $p))
+      (func (export "forge_dispatch") (param $h i32) (param $ptr i32) (param $len i32) (result i32)
+        (i32.store (i32.const 0) (i32.add (i32.load (i32.const 0))
+          (i32.add (i32.mul (local.get $h) (i32.const 10)) (i32.load8_u (local.get $ptr)))))
+        (i32.const 0))
+      (func (export "forge_has") (result i32) (call $permission (i32.const 64) (i32.const 10)))
+      (func (export "forge_ask") (result i32)
+        (drop (call $request (i32.const 64) (i32.const 10) (i32.const 1)))
+        (drop (call $request (i32.const 80) (i32.const 11) (i32.const 2)))
+        (i32.wrap_i64 (call $request (i32.const 96) (i32.const 5) (i32.const 3)))) ;; unknown: an error
+      (func (export "forge_answers") (result i32) (i32.load (i32.const 0)))))wat"));
+    const std::string id = "com.example.asker";
+    runtime.start();
+    CHECK(runtime.call(id, "has") == 0);
+    CHECK(runtime.call(id, "ask") != 0);
+    runtime.pump();
+    CHECK(runtime.call(id, "answers") == 11 + 20);
+    CHECK(runtime.call(id, "has") == 1);
+    CHECK(runtime.granted(id) == std::vector<std::string>{"vault.open"});
 }

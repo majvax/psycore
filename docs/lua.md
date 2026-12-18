@@ -180,6 +180,7 @@ A global, also `require("forge")`, read-only like its tables:
 | `forge.events.on(name, handler)` → subscription | call `handler(...)` for each event `name` (not from a worker); `subscription:cancel()` |
 | `forge.events.emit(name, ...)` | post an event to its subscribers: plugins of any kind, and the host |
 | `forge.tasks.spawn(name, ...)` → task | run `plugin.tasks[name](...)` on a worker thread (not from a worker, nor while loading); `task:then_(continuation)` |
+| `forge.permissions.has(name)`, `.granted()`, `.request(name)` → request | permissions: see below |
 | `forge.log(level, ...)` | log at `"trace"`, `"debug"`, `"info"`, `"warn"` or `"error"` |
 | `forge.name`, `forge.worker`, `forge.version` | the plugin's name, whether this is a worker state, Forge's version |
 | `forge.service` | the services, by name |
@@ -213,6 +214,31 @@ called on the main state: `continuation(true, results...)`, or
 `continuation(false, err)` with a `forge.error` (the task's error code, or
 `failed`). A task gets one continuation; one that fails without any is logged.
 Spawning a task the plugin doesn't have raises a `not_found` error.
+
+## Permissions
+
+A method that needs a permission ([permissions.md](permissions.md)) exists in
+`forge.service` only if the manifest lists it (`[permissions] required` or
+`optional`), and calling it without the permission granted raises `denied`.
+`forge.permissions` tells which are held, and asks for more:
+
+```lua
+local perm <const> = forge.permissions
+
+if perm.has("user.write") then
+    user.save(profile)
+else
+    perm.request("user.write"):then_(function(granted)   -- an optional one: the host asks the user
+        if granted then user.save(profile) end
+    end)
+end
+print(table.concat(perm.granted(), ", "))
+```
+
+`has` and `granted` work from workers too; `request` doesn't. A request for
+a permission the manifest doesn't list raises `denied`, for an unknown one
+`not_found`. The answer comes on a later `Runtime::pump`, at once if it is
+held already.
 
 ## Strict globals
 

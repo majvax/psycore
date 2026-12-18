@@ -309,6 +309,58 @@ impl Subscription {
     }
 }
 
+// ------------------------------------------------------------------ permissions
+
+/// Permissions (docs/permissions.md): those the plugin's manifest lists, and
+/// which of them it holds. A method needing one it doesn't hold fails with
+/// [`code::DENIED`].
+///
+/// ```ignore
+/// if !permissions::has("user.write") {
+///     permissions::request("user.write")?.then(|me: &mut MyPlugin, granted| {
+///         if granted { me.sync() } else { Ok(()) }
+///     });
+/// }
+/// ```
+pub mod permissions {
+    use crate::{__private, Error, Plugin, Result};
+
+    /// Whether the plugin holds permission `name` now (`"user.write"`).
+    pub fn has(name: &str) -> bool {
+        unsafe { __private::sys::permission(name.as_ptr(), name.len()) == 1 }
+    }
+
+    /// Asks the host for permission `name`, which the manifest lists (usually
+    /// an optional one). The answer comes to [`Request::then`] on a later
+    /// pump: at once if it is held already. [`code::NOT_FOUND`](crate::code::NOT_FOUND)
+    /// for an unknown permission, [`code::DENIED`](crate::code::DENIED) for
+    /// one the manifest doesn't list.
+    pub fn request(name: &str) -> Result<Request> {
+        let handler = __private::handlers::add(Some(Box::new(|_, _| 0)), true);
+        let status = unsafe { __private::sys::request(name.as_ptr(), name.len(), handler) };
+        if let Err(e) = unsafe { __private::check(status) } {
+            __private::handlers::remove(handler);
+            return Err::<Request, Error>(e);
+        }
+        Ok(Request { handler })
+    }
+
+    /// A permission request, answered later.
+    pub struct Request {
+        handler: i32,
+    }
+
+    impl Request {
+        /// Calls `then(plugin, granted)` with the host's answer.
+        pub fn then<P: Plugin, F>(self, then: F)
+        where
+            F: FnOnce(&mut P, bool) -> Result<()> + 'static,
+        {
+            __private::handlers::answer_with::<P, F>(self.handler, then);
+        }
+    }
+}
+
 // ------------------------------------------------------------------ tasks
 
 /// A function that runs on a worker thread: declare one with [`task`],
@@ -776,6 +828,8 @@ pub mod __private {
             pub fn subscribe(name: *const u8, len: usize, handler: i32) -> i32;
             pub fn unsubscribe(subscription: i32);
             pub fn emit(name: *const u8, len: usize, args: *const u8, args_len: usize) -> u64;
+            pub fn permission(name: *const u8, len: usize) -> i32;
+            pub fn request(name: *const u8, len: usize, handler: i32) -> u64;
             pub fn spawn(
                 task: *const u8,
                 task_len: usize,
@@ -857,6 +911,26 @@ pub mod __private {
                 let plugin = plugin.downcast_mut::<P>().expect("forge: the plugin's type");
                 let Some(then) = then.take() else { return 0 };
                 match then(plugin, super::task_outcome::<T>(payload)) {
+                    Ok(()) => 0,
+                    Err(e) => report(e, i32::MIN),
+                }
+            });
+            if let Some(e) = table().entries.get_mut(&id) {
+                e.callback = Some(Box::new(callback));
+            }
+        }
+
+        /// Gives permission request `id` its callback (the answer: payload `u8 granted`).
+        pub fn answer_with<P, F>(id: i32, then: F)
+        where
+            P: crate::Plugin,
+            F: FnOnce(&mut P, bool) -> Result<()> + 'static,
+        {
+            let mut then = Some(then);
+            let callback: Callback = Box::new(move |plugin, payload| {
+                let plugin = plugin.downcast_mut::<P>().expect("forge: the plugin's type");
+                let Some(then) = then.take() else { return 0 };
+                match then(plugin, payload.first() == Some(&1)) {
                     Ok(()) => 0,
                     Err(e) => report(e, i32::MIN),
                 }
@@ -1109,7 +1183,7 @@ pub mod __private {
 pub mod prelude {
     pub use crate::{
         Args, Error, Event, Handled, Handler, IntoValue, Pending, Plugin, Result, Subscription, Task, code,
-        export_plugin, on, plugin, spawn, task,
+        export_plugin, on, permissions, plugin, spawn, task,
     };
 }
 

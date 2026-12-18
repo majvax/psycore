@@ -5,6 +5,7 @@
 
 #include "kernel/log_util.hpp"
 
+#include <array>
 #include <bit>
 #include <climits>
 #include <cstring>
@@ -464,6 +465,64 @@ void wasm_plugin::define_imports(Linker& linker, bool worker)
                                 }
                                 return status;
                             }));
+    // 1 if it holds the permission now, 0 if not (or there is no such permission).
+    expect(linker.func_wrap("forge", "permission",
+                            [=, this](Caller caller, int32_t ptr, int32_t len) -> Result<int32_t, Trap> {
+                                int32_t held = 0;
+                                auto r = trapping([&] {
+                                    const std::string name = text(caller, ptr, len);
+                                    const int32_t id = host_.registry().permission_id(name);
+                                    const auto ids = std::array{static_cast<uint32_t>(id)};
+                                    held = id >= 0 && holds(ids) ? 1 : 0;
+                                });
+                                if (!r) {
+                                    return std::move(r.err());
+                                }
+                                return held;
+                            }));
+    // Asks for a permission; the answer goes to forge_dispatch(handler, u8 granted).
+    expect(linker.func_wrap(
+        "forge", "request",
+        [=, this](Caller caller, int32_t ptr, int32_t len, int32_t handler) -> Result<int64_t, Trap> {
+            int64_t status = 0;
+            auto r = trapping([&] {
+                GuestMemory mem(caller.context(), guest_of(caller.context()));
+                if (worker) {
+                    status = error_status(mem, FORGE_ERROR_DENIED, "forge.request: not from a task");
+                    return;
+                }
+                if (!dispatch_) {
+                    throw Trap("forge.request: the plugin exports no forge_dispatch");
+                }
+                const std::string name = text(caller, ptr, len);
+                if (host_.registry().permission_id(name) < 0) {
+                    status = error_status(mem, FORGE_ERROR_NOT_FOUND,
+                                          std::format("forge.request: unknown permission '{}'", name));
+                    return;
+                }
+                try {
+                    requests_.emplace(host_.request_permission(*this, name), handler);
+                } catch (const plugin_error& e) {
+                    status = error_status(mem, FORGE_ERROR_DENIED, std::format("forge.request: {}", e.what()));
+                }
+            });
+            if (!r) {
+                return std::move(r.err());
+            }
+            return status;
+        }));
+}
+
+void wasm_plugin::answer(int64_t request, bool granted)
+{
+    auto it = requests_.find(request);
+    if (it == requests_.end()) {
+        return;
+    }
+    const int32_t handler = it->second;
+    requests_.erase(it);
+    const std::string payload(1, granted ? '\1' : '\0');
+    static_cast<void>(dispatch(handler, payload, std::format("permission request {}", request)));
 }
 
 int32_t wasm_plugin::subscribe(std::string_view name, int32_t handler)

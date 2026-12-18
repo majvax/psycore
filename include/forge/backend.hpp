@@ -71,6 +71,13 @@ public:
     // comes back to p.complete() on the main thread, from Runtime::pump.
     // Throws plugin_error if there are no workers, or too many tasks wait.
     virtual int64_t spawn(plugin& p, std::string task, std::string args) = 0;
+    // Plugin `p` asks for `permission` (forge.permissions.request), which its
+    // manifest lists: the request's id (> 0, never a task's). The answer
+    // comes back to p.answer() on the main thread, from Runtime::pump: true
+    // at once if it holds it already, else what Policy::on_permission_request
+    // says. Throws plugin_error if there is no such permission, or its
+    // manifest doesn't list it.
+    virtual int64_t request_permission(plugin& p, std::string_view permission) = 0;
 };
 
 // What the runtime decided about a plugin before its backend loads it.
@@ -155,6 +162,10 @@ public:
     // How task `task` (an id plugin_host::spawn returned for it) ended. On
     // the main thread, from Runtime::pump, never while it is running (busy()).
     virtual void complete(int64_t task, task_outcome outcome) = 0;
+    // The answer to its request `request` (an id plugin_host::request_permission
+    // returned): whether it holds the permission now. On the main thread,
+    // from Runtime::pump. Ignore ids you don't know.
+    virtual void answer(int64_t /*request*/, bool /*granted*/) { }
 
 private:
     plugin_spec spec_;

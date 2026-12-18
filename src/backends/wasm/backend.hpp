@@ -5,7 +5,6 @@
 #pragma once
 
 #include <forge/backend.hpp>
-
 #include <forge/config.hpp>
 
 #include <memory>

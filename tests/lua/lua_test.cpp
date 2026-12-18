@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -966,7 +967,6 @@ TEST_CASE("lua: strict globals")
     CHECK(loose.runtime.call("p", "go") == 0);
 }
 
-
 // ---------------------------------------------------------------- permissions
 
 namespace {
@@ -1148,6 +1148,103 @@ TEST_CASE("permissions: an event needing one is subscribed to if listed, deliver
     CHECK(f.failure("com.example.blind", "listen")
               .contains("event vault.opened needs permission vault.watch, which plugin com.example.blind's manifest "
                         "doesn't list"));
+}
+
+TEST_CASE("permissions: plugins check and request them; the policy answers, now or later")
+{
+    forge::Config config = lua_fixture::quiet();
+    std::vector<std::function<void(bool)>> pending;
+    std::vector<std::string> asked;
+    config.policy.on_permission_request = [&](const forge::manifest& m, std::string_view permission,
+                                              std::function<void(bool)> reply) {
+        asked.push_back(std::format("{} {}", m.plugin.id, permission));
+        pending.push_back(std::move(reply)); // answered later, as a dialog would
+    };
+    vault_fixture f(config);
+    f.runtime.load_plugin(vault_fixture::manifest("com.example.asker", {"vault.open"}, {"vault.peek", "vault.watch"}),
+                          R"lua(
+        local perm <const> = forge.permissions
+        local answers = {}
+        local function ask(name)
+            perm.request(name):then_(function(granted) answers[#answers + 1] = name .. "=" .. tostring(granted) end)
+        end
+        local function code(f, ...) local ok, e = pcall(f, ...) return ok and 0 or e.code end
+        return {
+            has_open = function() return perm.has("vault.open") end,
+            has_peek = function() return perm.has("vault.peek") end,
+            has_nothing = function() return perm.has("nope") end,
+            count = function() return #perm.granted() end,
+            ask = function() ask("vault.open") ask("vault.peek") ask("vault.watch") return 0 end,
+            answers = function() return #answers end,
+            report = function() forge.log("info", table.concat(answers, " ")) return 0 end,
+            first = function() return answers[1] == "vault.open=true" end,
+            peek_answer = function() return answers[2] == "vault.peek=true" end,
+            watch_answer = function() return answers[3] == "vault.watch=false" end,
+            unlisted = function() return code(perm.request, "money") end,
+            unknown = function() return code(perm.request, "nope") end,
+            peek = function() return forge.service.vault.peek() end,
+        }
+    )lua");
+    const std::string id = "com.example.asker";
+    f.runtime.start();
+    CHECK(f.runtime.call(id, "has_open") == 0);
+    CHECK(f.runtime.call(id, "has_peek") != 0);
+    CHECK(f.runtime.call(id, "has_nothing") != 0);
+    CHECK(f.runtime.call(id, "count") == 1);
+    CHECK(f.runtime.call(id, "unlisted") == FORGE_ERROR_DENIED);
+    CHECK(f.runtime.call(id, "unknown") == FORGE_ERROR_NOT_FOUND);
+
+    CHECK(f.runtime.call(id, "ask") == 0);
+    // Held already: no question, answered on the next pump.
+    CHECK(asked == std::vector<std::string>{id + " vault.peek", id + " vault.watch"});
+    CHECK(f.runtime.call(id, "answers") == 0);
+    f.runtime.pump();
+    CHECK(f.runtime.call(id, "answers") == 1);
+    CHECK(f.runtime.call(id, "first") == 0);
+
+    // The user answers, from another thread for one of them.
+    std::thread([&] { pending.at(0)(true); }).join();
+    pending.at(1)(false);
+    pending.at(1)(true); // once only
+    CHECK(f.runtime.call(id, "has_peek") != 0); // not before the pump
+    f.runtime.pump();
+    CHECK(f.runtime.call(id, "answers") == 3);
+    CHECK(f.runtime.call(id, "peek_answer") == 0);
+    CHECK(f.runtime.call(id, "watch_answer") == 0);
+    CHECK(f.runtime.call(id, "peek") == 10);
+    CHECK(f.runtime.granted(id) == std::vector<std::string>{"vault.open", "vault.peek"});
+}
+
+TEST_CASE("permissions: without a policy for requests, they are refused; a reply after the runtime is gone is harmless")
+{
+    std::function<void(bool)> late;
+    {
+        vault_fixture f;
+        f.runtime.load_plugin(vault_fixture::manifest("com.example.asker", {}, {"vault.peek"}), R"lua(
+            local got
+            return {
+                ask = function() forge.permissions.request("vault.peek"):then_(function(g) got = g end) return 0 end,
+                got = function() return got == false end,
+            }
+        )lua");
+        f.runtime.start();
+        CHECK(f.runtime.call("com.example.asker", "ask") == 0);
+        f.runtime.pump();
+        CHECK(f.runtime.call("com.example.asker", "got") == 0);
+    }
+    forge::Config config = lua_fixture::quiet();
+    config.policy.on_permission_request = [&](const forge::manifest&, std::string_view,
+                                              std::function<void(bool)> reply) { late = std::move(reply); };
+    {
+        vault_fixture f(config);
+        f.runtime.load_plugin(vault_fixture::manifest("com.example.asker", {}, {"vault.peek"}), R"lua(
+            return { ask = function() forge.permissions.request("vault.peek") return 0 end }
+        )lua");
+        f.runtime.start();
+        CHECK(f.runtime.call("com.example.asker", "ask") == 0);
+    }
+    REQUIRE(late);
+    late(true); // the runtime is gone
 }
 
 #else

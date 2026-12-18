@@ -53,7 +53,14 @@ type 1 `i32`, 2 `i64`, 3 `f64` (bits), 4 `bool`, 5 `str` (`ptr | len << 32`).
 | `emit` | `(name ptr, len, args ptr, len) -> i64` | posts event `name` to its subscribers (plugins and host), delivered at the host's next pump. A status, like a method's: `NOT_FOUND` for an undeclared event, `DENIED` for one the plugin's manifest doesn't declare, `INVALID_ARGUMENT` for arguments that don't fit its declaration |
 | `spawn` | `(task ptr, len, args ptr, len, handler i32, out ptr) -> i64` | runs `forge_task_<task>(args)` on a worker, and its end goes to `forge_dispatch(handler, ...)`. A status (`NOT_FOUND` if the module exports no such task); the task's id (`i64`) is written at `out` |
 
-From a worker, `subscribe` and `unsubscribe` trap, `spawn` returns `DENIED`,
+| `permission` | `(name ptr, len) -> i32` | 1 if the plugin holds permission `name` now, 0 if not (or no such permission) |
+| `request` | `(name ptr, len, handler i32) -> i64` | asks the host for permission `name`, which the manifest lists; the answer goes to `forge_dispatch(handler, ...)` with the payload `u8 granted`, on a later pump. A status: `NOT_FOUND` for an unknown permission, `DENIED` for one the manifest doesn't list |
+
+A method needing a permission the manifest doesn't list is not linked: a
+module importing it fails to load. One the plugin was not granted returns
+`DENIED`.
+
+From a worker, `subscribe` and `unsubscribe` trap, `spawn` and `request` return `DENIED`,
 and methods not marked `any_thread` return an error.
 
 ## Events

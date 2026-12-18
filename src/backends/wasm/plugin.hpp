@@ -114,6 +114,7 @@ public:
     [[nodiscard]] bool has_tasks() const override { return !task_names_.empty(); }
     std::unique_ptr<plugin_worker> make_worker() override;
     void complete(int64_t task, task_outcome outcome) override;
+    void answer(int64_t request, bool granted) override;
 
 private:
     class worker_instance;
@@ -149,6 +150,7 @@ private:
     std::vector<subscription> subscriptions_; // in subscription order
     int32_t next_subscription_ = 0;
     std::unordered_map<int64_t, int32_t> tasks_; // its tasks running, and their handlers
+    std::unordered_map<int64_t, int32_t> requests_; // its permission requests, and their handlers
     std::optional<wasmtime::Linker> worker_linker_; // instantiated on worker threads, one at a time
     std::mutex worker_linker_mutex_;
 };
