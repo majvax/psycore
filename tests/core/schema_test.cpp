@@ -26,6 +26,9 @@ void log_all(const forge::args&)
 {
 }
 
+inline constexpr forge::event<int64_t> tick{"app.tick", {"dt"}};
+inline constexpr forge::event<std::string_view, std::vector<std::optional<int32_t>>> said{"app.chat.said"};
+
 // Reads a schema for its exceptions only.
 void parse(std::string_view json)
 {
@@ -38,6 +41,8 @@ forge::schema::document sample()
     registry.add_library("app", [](forge::registrar& r) {
         r.service("math").function<&add>("add", {"a", "b"});
         r.service("text").function<&shout>("shout", {"s"}, forge::any_thread).function<&log_all>("log");
+        r.event(tick);
+        r.event(said);
     });
     return forge::schema::of(registry);
 }
@@ -168,4 +173,32 @@ TEST_CASE("schema: records and structured types")
     }
     bad.services[0].methods[1].params[0].type = deep;
     CHECK(forge::schema::validate(bad).contains("invalid type"));
+}
+
+TEST_CASE("schema: events, from version 3")
+{
+    const auto doc = sample();
+    REQUIRE(doc.events.size() == 2);
+    CHECK(doc.events[0] == forge::schema::event{"app.tick", "app", {{"dt", "i64"}}});
+    CHECK(doc.events[1].params == std::vector<forge::schema::param>{{"arg0", "str"}, {"arg1", "list<option<i32>>"}});
+    CHECK(forge::schema::from_json(forge::schema::to_json(doc)) == doc);
+
+    auto bad = doc;
+    bad.version = 2;
+    CHECK(forge::schema::validate(bad).contains("version 3"));
+    bad = doc;
+    bad.events[0].name = "app..tick";
+    CHECK(forge::schema::validate(bad).contains("invalid event name"));
+    bad = doc;
+    bad.events.push_back(doc.events[0]);
+    CHECK(forge::schema::validate(bad).contains("described twice"));
+    bad = doc;
+    bad.events[0].params[0].type = "args";
+    CHECK(forge::schema::validate(bad).contains("invalid type 'args'"));
+    bad = doc;
+    bad.events[0].params.push_back({"dt", "i32"});
+    CHECK(forge::schema::validate(bad).contains("repeated argument name 'dt'"));
+
+    // Older documents, without events, are still read.
+    CHECK(forge::schema::from_json(R"({"version":2,"forge":"0","records":[],"services":[]})").events.empty());
 }

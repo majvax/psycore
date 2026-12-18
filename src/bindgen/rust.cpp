@@ -1,4 +1,4 @@
-// Rust bindings of a registry's services: modules for the forge-sdk crate.
+// Rust bindings of a registry's services and events, for the forge-sdk crate.
 #include <forge/bindgen.hpp>
 
 #include "bindgen/write.hpp"
@@ -237,6 +237,74 @@ void method_bindings(std::string& out, const type_table& types, std::string_view
                    params, rust_result, prelude, body);
 }
 
+// The Rust name of an event: CamelCase of its segments (app.player_joined ->
+// AppPlayerJoined).
+std::string event_name(std::string_view name)
+{
+    std::string snake(name);
+    std::ranges::replace(snake, '.', '_');
+    return record_name(snake);
+}
+
+// An event: a unit struct implementing forge_sdk::Event, with `emit`.
+void event_bindings(std::string& out, const type_table& types, const Event& event)
+{
+    auto o = [](std::string& s) { return std::back_inserter(s); };
+    const Signature& sig = event.signature;
+    std::string params;
+    std::string args_type;
+    std::string encode;
+    std::string doc_args;
+    for (size_t i = 0; i < sig.params.size(); ++i) {
+        const type_ref t = sig.params[i];
+        const std::string n = ident(sig.names[i]);
+        std::string type;
+        switch (t) {
+        case FORGE_TYPE_I32:
+        case FORGE_TYPE_I64:
+        case FORGE_TYPE_F64:
+        case FORGE_TYPE_BOOL: type = std::string(lowering(t).rust); break;
+        case FORGE_TYPE_STR: type = "&str"; break;
+        case bytes_type: type = "&[u8]"; break;
+        default: {
+            const type_desc& d = types.get(t);
+            type = d.kind == type_kind::list ? std::format("&[{}]", rust_type(types, d.element, ""))
+                                             : std::format("&{}", rust_type(types, t, ""));
+        }
+        }
+        std::format_to(o(params), "{}{}: {}", i != 0 ? ", " : "", n, type);
+        std::format_to(o(args_type), "{}, ", rust_type(types, t, ""));
+        if (t == bytes_type) {
+            std::format_to(o(encode), "        crate::codec::encode_bytes({}, &mut __args);\n", n);
+        } else {
+            std::format_to(o(encode), "        crate::codec::Encode::encode(&{}, &mut __args);\n", n);
+        }
+        std::format_to(o(doc_args), "{}{}: {}", i != 0 ? ", " : "", sig.names[i],
+                       t == bytes_type ? "bytes" : types.name_of(t));
+    }
+    const std::string name = event_name(event.name);
+    std::format_to(o(out),
+                   "/// Event `{0}({4})` (library `{1}`): `{2}::on(Self::handler)` subscribes a\n"
+                   "/// handler, `{2}::emit(...)` emits one.\n"
+                   "#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]\n"
+                   "pub struct {2};\n\n"
+                   "impl crate::Event for {2} {{\n"
+                   "    const NAME: &'static str = \"{0}\";\n"
+                   "    type Args = ({3});\n"
+                   "}}\n\n"
+                   "impl {2} {{\n"
+                   "    /// Emits it: delivered to its subscribers at the host's next pump.\n"
+                   "    #[allow(dead_code, clippy::all)]\n"
+                   "    pub fn emit({5}) -> crate::Result<()> {{\n"
+                   "        #[allow(unused_mut)]\n"
+                   "        let mut __args = Vec::new();\n"
+                   "{6}"
+                   "        crate::emit_encoded(\"{0}\", &__args)\n"
+                   "    }}\n"
+                   "}}\n\n",
+                   event.name, event.library, name, args_type, doc_args, params, encode);
+}
+
 } // namespace
 
 std::string rust_bindings(const Registry& registry)
@@ -253,10 +321,21 @@ std::string rust_bindings(const Registry& registry)
         const std::string name = record_name(d.name);
         if (auto it = std::ranges::find(names, name, &std::pair<std::string, std::string>::first); it != names.end()) {
             throw std::runtime_error(
-                std::format("records {} and {} would both be the Rust type {}", it->second, d.name, name));
+                std::format("{} and record {} would both be the Rust type {}", it->second, d.name, name));
         }
-        names.emplace_back(name, d.name);
+        names.emplace_back(name, std::format("record {}", d.name));
         record_bindings(out, types, d);
+    }
+
+    // Events next, at the top too (forge_sdk::services::AppTick).
+    for (const Event& event : registry.events()) {
+        const std::string name = event_name(event.name);
+        if (auto it = std::ranges::find(names, name, &std::pair<std::string, std::string>::first); it != names.end()) {
+            throw std::runtime_error(
+                std::format("{} and event {} would both be the Rust type {}", it->second, event.name, name));
+        }
+        names.emplace_back(name, std::format("event {}", event.name));
+        event_bindings(out, types, event);
     }
 
     for (const Service& service : registry.services()) {

@@ -10,7 +10,8 @@
 //
 // Versioned: `version` is bumped on any change a reader must know about.
 // Unknown fields are refused when reading, so a newer schema is never
-// half-understood. Version 2 added records and structured types.
+// half-understood. Version 2 added records and structured types, version 3
+// events.
 //
 // Types are written as text: the scalars "i32" "i64" "f64" "bool" "str"
 // "bytes", "list<T>", "option<T>", or the name of a record of `records`.
@@ -26,7 +27,7 @@
 
 namespace forge::schema {
 
-inline constexpr uint32_t current_version = 2;
+inline constexpr uint32_t current_version = 3;
 
 // A schema could not be read, or does not describe a valid set of services.
 class schema_error : public std::runtime_error {
@@ -67,16 +68,27 @@ struct service {
     bool operator==(const service&) const = default;
 };
 
+// A declared event: a dotted name ("app.tick") and its arguments (types, not
+// "args").
+struct event {
+    std::string name;
+    std::string library; // the library that declared it first
+    std::vector<param> params;
+
+    bool operator==(const event&) const = default;
+};
+
 struct document {
     uint32_t version = current_version;
     std::string forge; // the Forge version that wrote it
     std::vector<record> records;
     std::vector<service> services;
+    std::vector<event> events;
 
     bool operator==(const document&) const = default;
 };
 
-// The services of `registry`, in registration order.
+// The services and events of `registry`, in registration order.
 [[nodiscard]] document of(const Registry& registry);
 
 // JSON, indented when `pretty`. Throws schema_error if it cannot be written.
@@ -85,8 +97,8 @@ struct document {
 // schema_error, with the position of the problem.
 [[nodiscard]] document from_json(std::string_view json);
 
-// Why `doc` is not a valid set of services ("" if it is): unknown types,
-// "args" not alone, duplicate or invalid names.
+// Why `doc` is not a valid set of services and events ("" if it is):
+// unknown types, "args" not alone, duplicate or invalid names.
 [[nodiscard]] std::string validate(const document& doc);
 
 // The records of `doc` as a type table (they must be valid: see validate).

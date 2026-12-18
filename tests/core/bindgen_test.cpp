@@ -8,6 +8,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -138,5 +139,74 @@ TEST_CASE("Rust bindings of structured types")
     forge::Registry clash;
     clash.add_library("c", [](forge::registrar& r) { r.service<both>("both").method<&both::f>("f"); });
     CHECK_THROWS_WITH(static_cast<void>(forge::rust_bindings(clash)),
-                      "records a_b and aB would both be the Rust type AB");
+                      "record a_b and record aB would both be the Rust type AB");
+}
+
+namespace {
+
+struct spot {
+    int32_t x = 0;
+    int32_t y = 0;
+};
+
+inline constexpr forge::event<int64_t, std::string_view> joined{"app.player_joined", {"id", "name"}};
+inline constexpr forge::event<std::vector<spot>, std::optional<bool>> moved{"app.moved", {"path", "end"}};
+inline constexpr forge::event<> quit{"quit"};
+
+void register_events(forge::registrar& r)
+{
+    r.event(joined);
+    r.event(moved);
+    r.event(quit);
+}
+
+} // namespace
+
+TEST_CASE("Rust bindings of events")
+{
+    forge::Registry registry;
+    registry.add_library("app", register_events);
+    const std::string rust = forge::rust_bindings(registry);
+    CHECK(rust.contains("pub struct AppPlayerJoined;\n\n"
+                        "impl crate::Event for AppPlayerJoined {\n"
+                        "    const NAME: &'static str = \"app.player_joined\";\n"
+                        "    type Args = (i64, String, );\n"));
+    CHECK(rust.contains("pub fn emit(id: i64, name: &str) -> crate::Result<()> {"));
+    CHECK(rust.contains("type Args = (Vec<Spot>, Option<bool>, );"));
+    CHECK(rust.contains("pub fn emit(path: &[Spot], end: &Option<bool>) -> crate::Result<()> {"));
+    CHECK(rust.contains("        crate::codec::Encode::encode(&path, &mut __args);\n"));
+    CHECK(rust.contains("pub struct Quit;"));
+    CHECK(rust.contains("type Args = ();"));
+    CHECK(rust.contains("pub fn emit() -> crate::Result<()> {"));
+
+    // An event and a record whose Rust names would collide.
+    struct app_moved {
+        int32_t x = 0;
+    };
+    struct uses {
+        int32_t f(const app_moved&) const { return 0; }
+    };
+    forge::Registry clash;
+    clash.add_library("c", [](forge::registrar& r) {
+        r.service<uses>("uses").method<&uses::f>("f");
+        r.event(moved);
+    });
+    CHECK_THROWS_WITH(static_cast<void>(forge::rust_bindings(clash)),
+                      "record app_moved and event app.moved would both be the Rust type AppMoved");
+}
+
+TEST_CASE("Lua definitions of events")
+{
+    forge::Registry registry;
+    registry.add_library("app", register_events);
+    const std::string lua = forge::lua_definitions(registry);
+    CHECK(lua.contains("---@alias forge.event_name\n---| \"app.player_joined\"\n---| \"app.moved\"\n---| \"quit\"\n"));
+    CHECK(lua.contains("---@overload fun(name: \"app.player_joined\", handler: fun(id: integer, name: string): "
+                       "boolean|integer|nil): forge.subscription\n"));
+    // Lua keywords as argument names.
+    CHECK(lua.contains("handler: fun(path: forge.record.spot[], end_: boolean?)"));
+    CHECK(lua.contains("---@overload fun(name: \"quit\", handler: fun(): boolean|integer|nil): forge.subscription\n"
+                       "function forge.events.on(name, handler) end\n"));
+    CHECK(lua.contains("---@overload fun(name: \"app.player_joined\", id: integer, name: string)\n"));
+    CHECK(lua.contains("---@overload fun(name: \"quit\")\nfunction forge.events.emit(name, ...) end\n"));
 }

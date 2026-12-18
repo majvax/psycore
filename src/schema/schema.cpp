@@ -126,6 +126,14 @@ document of(const Registry& registry)
         }
         doc.services.push_back(std::move(out));
     }
+    for (const Event& e : registry.events()) {
+        event out{e.name, e.library, {}};
+        for (size_t i = 0; i < e.signature.params.size(); ++i) {
+            out.params.push_back({i < e.signature.names.size() ? e.signature.names[i] : std::format("arg{}", i),
+                                  name(e.signature.params[i])});
+        }
+        doc.events.push_back(std::move(out));
+    }
     return doc;
 }
 
@@ -137,6 +145,9 @@ std::string validate(const document& doc)
     }
     if (doc.version < 2 && !doc.records.empty()) {
         return "records need schema version 2";
+    }
+    if (doc.version < 3 && !doc.events.empty()) {
+        return "events need schema version 3";
     }
     type_table types;
     try {
@@ -185,6 +196,25 @@ std::string validate(const document& doc)
                 if (!valid_identifier(p.name) || !params.insert(p.name).second) {
                     return std::format("{}: invalid or repeated parameter name '{}'", where, p.name);
                 }
+            }
+        }
+    }
+    std::unordered_set<std::string_view> events;
+    for (const event& e : doc.events) {
+        if (!valid_event_name(e.name)) {
+            return std::format("invalid event name '{}'", e.name);
+        }
+        if (!events.insert(e.name).second) {
+            return std::format("event {} is described twice", e.name);
+        }
+        std::unordered_set<std::string_view> params;
+        for (const param& p : e.params) {
+            const type_ref t = parse_type(types, p.type);
+            if (t == 0) {
+                return std::format("event {}: argument {} has an invalid type '{}'", e.name, p.name, p.type);
+            }
+            if (!valid_identifier(p.name) || !params.insert(p.name).second) {
+                return std::format("event {}: invalid or repeated argument name '{}'", e.name, p.name);
             }
         }
     }
