@@ -44,6 +44,7 @@
 
 #include <wasmtime.hh>
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -59,6 +60,7 @@
 namespace forge::detail {
 
 class wasm_plugin;
+struct Guest;
 
 // What wasm plugins need from the runtime besides the common host.
 // What the stores of wasm plugins need from their backend (backend.cpp): the
@@ -72,8 +74,12 @@ public:
 
     virtual wasmtime::Engine& engine() = 0;
     // Gives a store its budget for one call from the host (fuel, deadline),
-    // by its plugin's limits.
-    virtual void arm(wasmtime::Store::Context cx, const Limits& limits) const = 0;
+    // by its plugin's limits; the deadline is kept in `guest` too.
+    virtual void arm(wasmtime::Store::Context cx, const Limits& limits, Guest& guest) const = 0;
+    // The store spent `paused` in a call that doesn't count against its
+    // deadline (a worker_only method): its deadline moves by as much.
+    virtual void resume(wasmtime::Store::Context cx, Guest& guest,
+                        std::chrono::steady_clock::duration paused) const = 0;
     // Limits of a new store (memory, tables...).
     virtual void limit(wasmtime::Store& store, const Limits& limits) const = 0;
 };
@@ -93,6 +99,8 @@ struct Guest {
     uint32_t scratch_size = 0;
     std::string error; // forge.error
     std::string result; // forge.result (a task's)
+    // When the current call from the host runs out of time (call_timeout), if it can.
+    std::optional<std::chrono::steady_clock::time_point> deadline;
 };
 
 class wasm_plugin final : public plugin {
@@ -110,6 +118,7 @@ public:
     // handles it; 0 if none did (or they failed: logged).
     int32_t deliver(int32_t event, std::span<const forge_value> args) override;
     [[nodiscard]] bool busy() const override { return depth_ > 0; }
+    [[nodiscard]] const wasm_engine& engine() const { return engine_; }
 
     [[nodiscard]] bool has_tasks() const override { return !task_names_.empty(); }
     std::unique_ptr<plugin_worker> make_worker() override;

@@ -212,6 +212,10 @@ call_result invoke(const plugin& caller, const Limits& limits, const Service& se
         if (site == call_site::worker && !method.any_thread()) {
             return fail("can only be called from the main thread, not from a worker", FORGE_ERROR_DENIED);
         }
+        if (site == call_site::main && method.worker_only()) {
+            return fail("blocks, so it can only be called from a worker: call it from a task (forge.tasks.spawn)",
+                        FORGE_ERROR_DENIED);
+        }
         if (const int32_t i = caller.lacking(method.permission_ids); i >= 0) {
             return fail(std::format("needs permission {}, which plugin {} was not granted",
                                     method.permissions[static_cast<size_t>(i)], caller.name()),

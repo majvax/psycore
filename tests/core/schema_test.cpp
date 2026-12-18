@@ -240,3 +240,29 @@ TEST_CASE("schema: permissions, from version 4")
     bad.events[0].permissions.emplace_back("unlisted");
     CHECK(forge::schema::validate(bad).contains("permission unlisted is not listed"));
 }
+
+namespace {
+int64_t slow_fetch(int64_t x)
+{
+    return x;
+}
+} // namespace
+
+TEST_CASE("schema: worker_only methods, from version 5")
+{
+    forge::Registry registry;
+    registry.add_library("app", [](forge::registrar& r) {
+        r.service("slow").function<&slow_fetch>("fetch", {"x"}, forge::worker_only);
+    });
+    const auto doc = forge::schema::of(registry);
+    REQUIRE(doc.services.size() == 1);
+    CHECK(doc.services[0].methods[0].worker_only);
+    CHECK(doc.services[0].methods[0].any_thread);
+    CHECK(forge::schema::from_json(forge::schema::to_json(doc)) == doc);
+    auto bad = doc;
+    bad.version = 4;
+    CHECK(forge::schema::validate(bad).contains("version 5"));
+    bad = doc;
+    bad.services[0].methods[0].any_thread = false;
+    CHECK(forge::schema::validate(bad).contains("any_thread too"));
+}

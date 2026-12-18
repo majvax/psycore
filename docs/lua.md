@@ -199,6 +199,11 @@ results back. They can be `nil`, booleans, numbers, strings and tables of them
 can be called there, and events and tasks aren't available. A worker state
 that runs out of budget is replaced.
 
+Methods marked `forge::worker_only` block (the network, a disk), so they are
+the other way round: they can only be called from a task, and a call from the
+main state raises a `denied` error. The time a task spends in one doesn't
+count against `call_timeout`; its own computation does.
+
 ```lua
 function plugin.tasks.appraise(monster, level)
     return { item = items.name(level), value = items.value(level) }

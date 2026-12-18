@@ -52,6 +52,7 @@ struct Method {
     std::vector<uint32_t> permission_ids;
 
     [[nodiscard]] bool any_thread() const { return (flags & FORGE_METHOD_ANY_THREAD) != 0; }
+    [[nodiscard]] bool worker_only() const { return (flags & FORGE_METHOD_WORKER_ONLY) != 0; }
     [[nodiscard]] const std::string& import_name() const { return import; }
 };
 

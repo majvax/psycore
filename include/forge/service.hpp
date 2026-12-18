@@ -108,6 +108,9 @@ namespace forge {
 
 // Method flag: safe to call from any thread (plugin workers may call it).
 inline constexpr uint32_t any_thread = FORGE_METHOD_ANY_THREAD;
+// Method flag: it blocks (the network, a disk), so only plugin workers may
+// call it, from a task; never the main thread. Implies any_thread.
+inline constexpr uint32_t worker_only = FORGE_METHOD_WORKER_ONLY | FORGE_METHOD_ANY_THREAD;
 
 // The permissions a method needs (all of them), by their full names:
 // service_ref::method<&user_t::fetch>("fetch", {}, forge::requires_("user.write", "networking")).
@@ -831,6 +834,10 @@ inline constexpr service_tag service_annotation{};
 // namespace, all of its methods.
 struct any_thread_tag { };
 inline constexpr any_thread_tag any_thread_annotation{};
+// Annotation marking a method callable from workers only (forge::worker_only);
+// on a class or a namespace, all of its methods.
+struct worker_only_tag { };
+inline constexpr worker_only_tag worker_only_annotation{};
 // Annotation keeping a public method (or a namespace's function) out of the service.
 struct ignore_tag { };
 inline constexpr ignore_tag ignore_annotation{};
@@ -841,6 +848,7 @@ inline constexpr ignore_tag ignore_annotation{};
 
 #define FORGE_SERVICE [[= ::forge::service_annotation]]
 #define FORGE_ANY_THREAD [[= ::forge::any_thread_annotation]]
+#define FORGE_WORKER_ONLY [[= ::forge::worker_only_annotation]]
 #define FORGE_IGNORE [[= ::forge::ignore_annotation]]
 
 namespace forge {
@@ -1004,7 +1012,8 @@ void add_reflected_member(const forge_registrar* r, int32_t id, std::string_view
     using info = std::conditional_t<std::is_void_v<Self>, function_info<&[:M:]>, method_info<&[:M:]>>;
     static_assert(info::valid_result && info::valid_params, unsupported_message(M));
     static constexpr auto names = std::define_static_array(param_names(M));
-    constexpr uint32_t flags = annotated(M, ^^any_thread_tag) ? any_thread : 0u;
+    constexpr uint32_t flags =
+        (annotated(M, ^^any_thread_tag) ? any_thread : 0u) | (annotated(M, ^^worker_only_tag) ? worker_only : 0u);
     static constexpr const char* name = std::define_static_string(meta::identifier_of(M));
     std::vector<std::string> permissions = annotated_permissions<Entity>(service);
     std::ranges::move(annotated_permissions<M>(service), std::back_inserter(permissions));
@@ -1018,7 +1027,8 @@ void add_reflected(const forge_registrar* r, int32_t id, std::string_view servic
 {
     static constexpr auto members = std::define_static_array(exported(Entity));
     static_assert(name_clash(Entity, members).empty(), name_clash(Entity, members));
-    constexpr uint32_t inherited = annotated(Entity, ^^any_thread_tag) ? any_thread : 0u;
+    constexpr uint32_t inherited = (annotated(Entity, ^^any_thread_tag) ? any_thread : 0u)
+                                   | (annotated(Entity, ^^worker_only_tag) ? worker_only : 0u);
     template for (constexpr meta::info m : members)
     {
         add_reflected_member<Entity, m, Self>(r, id, service, inherited);
@@ -1156,6 +1166,7 @@ void register_services(registrar& r)
 // .clangd): the file still parses, only the registration is left out.
 #define FORGE_SERVICE
 #define FORGE_ANY_THREAD
+#define FORGE_WORKER_ONLY
 #define FORGE_IGNORE
 #define FORGE_LIBRARY() extern "C" FORGE_EXPORT int32_t forge_library_init(const forge_registrar*);
 #define FORGE_BIND_ANNOTATED(registrar) static_cast<void>(registrar)

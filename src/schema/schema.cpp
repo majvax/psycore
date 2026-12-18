@@ -118,7 +118,7 @@ document of(const Registry& registry)
     for (const Service& s : registry.services()) {
         service out{s.name, s.library, {}};
         for (const Method& m : s.methods) {
-            method mo{m.name, {}, name(m.signature.result), m.any_thread(), m.permissions};
+            method mo{m.name, {}, name(m.signature.result), m.any_thread(), m.worker_only(), m.permissions};
             for (size_t i = 0; i < m.signature.params.size(); ++i) {
                 mo.params.push_back({i < m.signature.names.size() ? m.signature.names[i] : std::format("arg{}", i),
                                      name(m.signature.params[i])});
@@ -207,6 +207,12 @@ std::string validate(const document& doc)
             }
             if (std::string why = unlisted(where, m.permissions); !why.empty()) {
                 return why;
+            }
+            if (m.worker_only && doc.version < 5) {
+                return std::format("{}: worker_only needs schema version 5", where);
+            }
+            if (m.worker_only && !m.any_thread) {
+                return std::format("{}: a worker_only method is any_thread too", where);
             }
             const type_ref result = m.result == "void" ? type_ref{FORGE_TYPE_VOID} : type_ref_of(m.result);
             if ((result == 0 && m.result != "void") || result == FORGE_TYPE_ARGS) {

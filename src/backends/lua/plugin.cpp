@@ -818,8 +818,13 @@ int call_method(lua_State* L)
     converting.reset();
 
     // The kernel checks and makes the call; this only moves values in and out.
+    // A worker_only method blocks: its time isn't the plugin's (call_timeout).
+    const auto started = steady::now();
     const call_result r =
         invoke(*s.plugin, limits, service, method, args, s.worker ? call_site::worker : call_site::main);
+    if (method.worker_only() && s.worker && s.deadline) {
+        *s.deadline += steady::now() - started;
+    }
     if (!r.ok()) {
         return raise_error(L, r.error_code(), r.error());
     }

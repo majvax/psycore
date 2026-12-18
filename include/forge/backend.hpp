@@ -195,7 +195,7 @@ public:
 
 // Where a call comes from.
 enum class call_site : uint8_t {
-    main, // the plugin's main instance, on the main thread
+    main, // the plugin's main instance, on the main thread: no worker_only method
     worker, // one of its workers: only any_thread methods may be called
 };
 

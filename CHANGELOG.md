@@ -117,6 +117,10 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   revocation hook), `verify_package` and `verify_file`: trusted, untrusted,
   invalid or unsigned. `tools/forge-sign`: `keygen`, `sign`, `sign-file`,
   `verify`.
+- `forge::worker_only` (`FORGE_METHOD_WORKER_ONLY`, `FORGE_WORKER_ONLY`):
+  a method that blocks, callable from plugins' tasks only. A call from a
+  main instance is `DENIED`. Time spent in it doesn't count against the
+  task's `call_timeout`. The schema is version 5 (`worker_only`).
 - Runtimes check signatures: `Config::trust`, `Policy::on_verify`,
   `plugin_info::signature`. Outside development mode only packages signed by
   a trusted key, whose publisher is the manifest's `plugin.publisher`, load.

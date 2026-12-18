@@ -230,7 +230,9 @@ void method_bindings(std::string& out, const type_table& types, std::string_view
                            raw_result, raw_name, call_args, convert);
     }
     std::string signature_doc = std::format("    /// `{}.{}`", service, method.import_name());
-    if (method.any_thread()) {
+    if (method.worker_only()) {
+        signature_doc += " (workers only: it blocks, call it from a task)";
+    } else if (method.any_thread()) {
         signature_doc += " (callable from workers)";
     }
     if (!method.permissions.empty()) {

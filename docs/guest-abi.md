@@ -61,7 +61,10 @@ module importing it fails to load. One the plugin was not granted returns
 `DENIED`.
 
 From a worker, `subscribe` and `unsubscribe` trap, `spawn` and `request` return `DENIED`,
-and methods not marked `any_thread` return an error.
+and methods not marked `any_thread` return an error. Methods marked
+`worker_only` (they block) are the reverse: from the main instance they return
+`DENIED`, and on a worker the time spent in them doesn't count against
+`call_timeout`.
 
 ## Events
 

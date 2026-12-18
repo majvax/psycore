@@ -11,7 +11,7 @@
 // Versioned: `version` is bumped on any change a reader must know about.
 // Unknown fields are refused when reading, so a newer schema is never
 // half-understood. Version 2 added records and structured types, version 3
-// events, version 4 permissions.
+// events, version 4 permissions, version 5 worker_only methods.
 //
 // Types are written as text: the scalars "i32" "i64" "f64" "bool" "str"
 // "bytes", "list<T>", "option<T>", or the name of a record of `records`.
@@ -27,7 +27,7 @@
 
 namespace forge::schema {
 
-inline constexpr uint32_t current_version = 4;
+inline constexpr uint32_t current_version = 5;
 
 // A schema could not be read, or does not describe a valid set of services.
 class schema_error : public std::runtime_error {
@@ -56,6 +56,7 @@ struct method {
     std::vector<param> params;
     std::string result = "void"; // a param type but "args", or "void"
     bool any_thread = false; // callable from plugin workers
+    bool worker_only = false; // callable from plugin workers only (it blocks)
     std::vector<std::string> permissions; // needed to call it (all of them)
 
     bool operator==(const method&) const = default;

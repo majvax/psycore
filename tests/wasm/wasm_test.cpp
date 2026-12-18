@@ -497,6 +497,65 @@ TEST_CASE("tasks run in their own instance, with only any-thread services")
     CHECK(f.state.taken == "nope");
 }
 
+namespace {
+int64_t wait_ms(int64_t ms)
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    return ms;
+}
+} // namespace
+
+TEST_CASE("a worker_only call is refused on the main thread, and its time is not the task's")
+{
+    forge::Config config = fixture::quiet();
+    config.worker_threads = 2;
+    config.limits.call_timeout = std::chrono::milliseconds(100);
+    fixture f(config);
+    f.runtime.registry().add_library(
+        "slow", [](forge::registrar& r) { r.service("slow").function<&wait_ms>("wait", {"ms"}, forge::worker_only); });
+    f.runtime.load_plugin("wasm", "w",
+                          plugin(R"wat(
+      (data (i32.const 0) "job")
+      (data (i32.const 4) "spin")
+      (func (export "forge_on_load") (result i32)
+        (i32.wrap_i64 (i64.or
+          (call $spawn (i32.const 0) (i32.const 3) (i32.const 0) (i32.const 0) (i32.const 5) (i32.const 64))
+          (call $spawn (i32.const 4) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 5) (i32.const 72)))))
+      ;; 1 if wait is refused here, on the main thread.
+      (func (export "forge_main") (result i32)
+        (i64.ne (call $wait (i64.const 1) (i32.const 96)) (i64.const 0)))
+      ;; Blocked for 3x its budget, then computing: fine.
+      (func (export "forge_task_job") (param i32 i32) (result i32)
+        (local $i i32)
+        (if (i64.ne (call $wait (i64.const 300) (i32.const 96)) (i64.const 0)) (then (return (i32.const 1))))
+        (loop $l
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $l (i32.lt_u (local.get $i) (i32.const 1000000))))
+        (i32.const 0))
+      ;; Computing for ever: stopped by call_timeout.
+      (func (export "forge_task_spin") (param i32 i32) (result i32)
+        (loop $l (br $l))
+        (i32.const 0))
+      ;; Handler 5: whether the task succeeded.
+      (func (export "forge_dispatch") (param $h i32) (param $ptr i32) (param $len i32) (result i32)
+        (drop (call $record (i64.extend_i32_u (i32.load8_u (local.get $ptr)))))
+        (i32.const 0))
+    )wat",
+                                 R"wat(
+      (import "forge" "spawn" (func $spawn (param i32 i32 i32 i32 i32 i32) (result i64)))
+      (import "slow" "wait(i64)->i64" (func $wait (param i64 i32) (result i64)))
+    )wat"));
+    CHECK(f.runtime.call("w", "main") == 1);
+    f.runtime.start();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (f.state.records.size() < 2 && std::chrono::steady_clock::now() < deadline) {
+        f.runtime.pump();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::ranges::sort(f.state.records);
+    CHECK(f.state.records == std::vector<int64_t>{0, 1});
+}
+
 TEST_CASE("without workers, spawn fails with an error")
 {
     forge::Config config = fixture::quiet();

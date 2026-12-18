@@ -328,6 +328,41 @@ TEST_CASE("backends: forge::invoke checks the call site, types and limits")
     CHECK(r.error().contains("exceeds the limit"));
 }
 
+TEST_CASE("backends: a worker_only method is refused on the main thread")
+{
+    forge::Registry reg;
+    reg.add_library(
+        "slow", [](forge::registrar& r) { r.service("slow").function<&shout>("fetch", {"s"}, forge::worker_only); });
+    const forge::Service* slow = reg.find("slow");
+    REQUIRE(slow != nullptr);
+    const forge::Method& m = slow->methods[0];
+    CHECK(m.worker_only());
+    CHECK(m.any_thread());
+
+    journal j;
+    fake_backend b(j);
+    struct no_host final : forge::plugin_host {
+        forge::Registry reg;
+        forge::Events ev;
+        forge::Config cfg;
+        forge::log_sink sink;
+        const forge::Registry& registry() const override { return reg; }
+        forge::Events& events() override { return ev; }
+        const forge::Config& config() const override { return cfg; }
+        const forge::log_sink& log() const override { return sink; }
+        int64_t spawn(forge::plugin&, std::string, std::string) override { return 0; }
+        int64_t request_permission(forge::plugin&, std::string_view) override { return 0; }
+    } h;
+    const auto caller = b.load(h, forge::plugin_spec{"caller", {}, {}, {}, {}, {}}, {});
+    const forge_value word[] = {forge::to_abi(std::string_view("hi"))};
+    auto r = forge::invoke(*caller, forge::Limits{}, *slow, m, word, forge::call_site::main);
+    CHECK_FALSE(r.ok());
+    CHECK(r.error_code() == FORGE_ERROR_DENIED);
+    CHECK(r.error().contains("call it from a task"));
+    r = forge::invoke(*caller, forge::Limits{}, *slow, m, word, forge::call_site::worker);
+    CHECK(r.ok());
+}
+
 TEST_CASE("backends: a worker may only call any_thread methods")
 {
     fixture f;

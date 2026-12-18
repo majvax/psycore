@@ -113,6 +113,10 @@ enum {
      * are only callable from the main thread; a worker calling them gets an
      * error). */
     FORGE_METHOD_ANY_THREAD = 1u,
+    /* Callable from plugins' workers only: it blocks (the network, a disk),
+     * so a call from a plugin's main instance gets an error telling it to
+     * call it from a task. Implies FORGE_METHOD_ANY_THREAD. */
+    FORGE_METHOD_WORKER_ONLY = 2u,
 };
 
 typedef struct forge_signature {

@@ -640,6 +640,52 @@ TEST_CASE("lua: tasks run in their own state, with only any-thread services")
     CHECK(f.logged("has no continuation"));
 }
 
+namespace {
+int64_t wait_ms(int64_t ms)
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    return ms;
+}
+} // namespace
+
+TEST_CASE("lua: a worker_only call is refused on the main thread, and its time is not the task's")
+{
+    forge::Config config = lua_fixture::quiet();
+    config.worker_threads = 2;
+    config.limits.call_timeout = std::chrono::milliseconds(100);
+    lua_fixture f(config);
+    f.runtime.registry().add_library(
+        "slow", [](forge::registrar& r) { r.service("slow").function<&wait_ms>("wait", {"ms"}, forge::worker_only); });
+    f.runtime.load_plugin("lua", "w", R"lua(local slow <const> = forge.service.slow
+        local probe <const> = forge.service.probe
+        local plugin = { tasks = {} }
+        function plugin.tasks.blocked()                                  -- 3x the budget, blocked, then computing
+            local v = slow.wait(300) + slow.wait(10)
+            local n = 0
+            for i = 1, 200000 do n = n + i end
+            return v
+        end
+        function plugin.tasks.spin() while true do end end                          -- the budget, computing
+        function plugin.on_load()
+            local ok, e = pcall(slow.wait, 1)
+            assert(not ok and e.code == forge.errors.denied and tostring(e):find("call it from a task"), tostring(e))
+            forge.tasks.spawn("blocked"):then_(function(ok, v) probe.record((ok and v == 310) and 1 or -1) end)
+            forge.tasks.spawn("spin"):then_(function(ok, e)
+                probe.record((not ok and tostring(e):find("time limit")) and 2 or -2)
+            end)
+        end
+        return plugin
+    )lua");
+    f.runtime.start();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (f.state.records.size() < 2 && std::chrono::steady_clock::now() < deadline) {
+        f.runtime.pump();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::ranges::sort(f.state.records);
+    CHECK(f.state.records == std::vector<int64_t>{1, 2});
+}
+
 TEST_CASE("lua: plugins only see the services they may use")
 {
     lua_fixture f;

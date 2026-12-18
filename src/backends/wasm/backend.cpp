@@ -95,14 +95,27 @@ public:
 
     // Fuel and timeouts are on in the engine only if the host's limits have
     // them: a plugin's (lower) limits never turn them on.
-    void arm(Store::Context cx, const Limits& limits) const override
+    void arm(Store::Context cx, const Limits& limits, Guest& guest) const override
     {
         if (cfg_.limits.fuel_per_call && limits.fuel_per_call) {
             static_cast<void>(cx.set_fuel(*limits.fuel_per_call));
         }
+        guest.deadline.reset();
         if (cfg_.limits.call_timeout && limits.call_timeout) {
             cx.set_epoch_deadline(ticks(*limits.call_timeout));
+            guest.deadline = std::chrono::steady_clock::now() + *limits.call_timeout;
         }
+    }
+
+    void resume(Store::Context cx, Guest& guest, std::chrono::steady_clock::duration paused) const override
+    {
+        if (!guest.deadline) {
+            return;
+        }
+        *guest.deadline += paused;
+        const auto left =
+            std::chrono::duration_cast<std::chrono::milliseconds>(*guest.deadline - std::chrono::steady_clock::now());
+        cx.set_epoch_deadline(ticks(std::max(left, std::chrono::milliseconds(1))));
     }
 
     void limit(Store& store, const Limits& l) const override

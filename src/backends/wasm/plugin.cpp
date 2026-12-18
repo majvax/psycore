@@ -259,8 +259,13 @@ try {
     }
 
     // The kernel checks and makes the call; this only moves values in and out.
+    // A worker_only method blocks: its time isn't the plugin's (call_timeout).
+    const auto started = std::chrono::steady_clock::now();
     const call_result r =
         invoke(*guest.plugin, limits, service, method, args, guest.worker ? call_site::worker : call_site::main);
+    if (method.worker_only() && guest.worker) {
+        guest.plugin->engine().resume(caller.context(), guest, std::chrono::steady_clock::now() - started);
+    }
     if (!r.ok()) {
         return_error(mem, out, r.error_code(), r.error());
         return std::monostate();
@@ -593,7 +598,7 @@ wasm_plugin::wasm_plugin(plugin_host& h, wasm_engine& engine, plugin_spec spec, 
         Linker linker(engine_.engine());
         define_imports(linker, false);
         // Fails here if an import is missing, denied or has the wrong signature.
-        engine_.arm(store_.context(), limits()); // its start function runs now
+        engine_.arm(store_.context(), limits(), guest_); // its start function runs now
         const running run(depth_);
         instance_ = expect(linker.instantiate(store_, module_));
         bind_guest(store_.context(), *instance_, guest_);
@@ -646,7 +651,7 @@ public:
 
     void instantiate(Linker& linker, const Module& module)
     {
-        engine_.arm(store_.context(), guest_.plugin->limits());
+        engine_.arm(store_.context(), guest_.plugin->limits(), guest_);
         instance_ = expect(linker.instantiate(store_, module));
     }
 
@@ -656,7 +661,7 @@ public:
     {
         guest_.error.clear();
         guest_.result.clear();
-        engine_.arm(store_.context(), guest_.plugin->limits());
+        engine_.arm(store_.context(), guest_.plugin->limits(), guest_);
         if (!guest_.alloc || !guest_.memory) {
             return {false, FORGE_ERROR_FAILED, "plugin exports no memory or forge_alloc", false};
         }
@@ -742,7 +747,7 @@ std::optional<int32_t> wasm_plugin::call(std::string_view hook)
     }
 
     guest_.error.clear();
-    engine_.arm(store_.context(), limits());
+    engine_.arm(store_.context(), limits(), guest_);
     const running run(depth_);
     auto result = it->second->call(store_, {});
     if (!result) {
@@ -754,7 +759,7 @@ std::optional<int32_t> wasm_plugin::call(std::string_view hook)
 int32_t wasm_plugin::dispatch(int32_t handler, std::string_view payload, std::string_view what)
 {
     guest_.error.clear();
-    engine_.arm(store_.context(), limits());
+    engine_.arm(store_.context(), limits(), guest_);
     const running run(depth_);
     try {
         GuestMemory mem(store_.context(), guest_);

@@ -392,8 +392,12 @@ int32_t Registry::add_method(void* host, int32_t service, const char* name, cons
     }
 
     std::string import = import_name(self.types_, name, signature);
-    svc.methods.push_back({name, std::move(signature), fn, sig->flags & FORGE_METHOD_ANY_THREAD, std::move(import),
-                           &self.types_, std::move(permissions), std::move(permission_ids)});
+    uint32_t flags = sig->flags & (FORGE_METHOD_ANY_THREAD | FORGE_METHOD_WORKER_ONLY);
+    if ((flags & FORGE_METHOD_WORKER_ONLY) != 0) {
+        flags |= FORGE_METHOD_ANY_THREAD;
+    }
+    svc.methods.push_back({name, std::move(signature), fn, flags, std::move(import), &self.types_,
+                           std::move(permissions), std::move(permission_ids)});
     detail::log(self.log_, log_level::debug, "    method {}.{}", svc.name, svc.methods.back().import_name());
     return 0;
 }

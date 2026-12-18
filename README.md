@@ -108,7 +108,8 @@ return plugin
 - **Events** in both directions: the host and libraries call plugins back, and
   plugins notify the host and each other, whatever their language.
 - **Workers.** Plugins run jobs on a thread pool, each in a separate instance.
-  Only methods marked any-thread can be called from there.
+  Only methods marked any-thread can be called from there, and methods that
+  block (`forge::worker_only`) can only be called from there.
 - **Backends of your own.** Each language is a backend (`FORGE_BACKEND_WASM`,
   `FORGE_BACKEND_LUA`, either can be off). `Runtime::add_backend` adds yours
   ([forge/backend.hpp](include/forge/backend.hpp)). Every backend's service calls
