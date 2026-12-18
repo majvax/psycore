@@ -640,17 +640,19 @@ TEST_CASE("lua: tasks run in their own state, with only any-thread services")
 
 TEST_CASE("lua: plugins only see the services they may use")
 {
-    forge::Config config = lua_fixture::quiet();
-    config.allow_service = [](std::string_view plugin, std::string_view) { return plugin != "denied"; };
-    lua_fixture f(config);
-    f.runtime.load_plugin("lua", "denied", R"lua(
+    lua_fixture f;
+    forge::manifest m;
+    m.plugin = {"com.example.denied", "1.0.0", {}, {}, {}};
+    m.runtime.type = "lua";
+    m.runtime.entrypoint = "main.lua";
+    f.runtime.load_plugin(m, R"lua(
         local ok, e = pcall(function() return forge.service.probe end)
         assert(not ok and e.code == forge.errors.denied, tostring(e))
-        assert(tostring(e):find("service 'probe' is not available to plugin denied"), tostring(e))
+        assert(tostring(e):find("service 'probe' is not available to plugin com.example.denied"), tostring(e))
         assert(not pcall(require, "probe"))
     )lua");
     f.runtime.load_plugin("lua", "allowed", "assert(forge.service.probe.twice(2) == 4)");
-    CHECK(f.runtime.plugins() == std::vector<std::string>{"denied", "allowed"});
+    CHECK(f.runtime.plugins() == std::vector<std::string>{"com.example.denied", "allowed"});
 }
 
 TEST_CASE("lua: a plugin is never re-entered")
@@ -962,6 +964,190 @@ TEST_CASE("lua: strict globals")
         return { go = function() created = undefined_thing return created == nil end }
     )lua");
     CHECK(loose.runtime.call("p", "go") == 0);
+}
+
+
+// ---------------------------------------------------------------- permissions
+
+namespace {
+
+struct vault {
+    int64_t gold = 100;
+    int64_t open() const { return gold; }
+    int64_t peek() const { return gold / 10; }
+    int64_t spend(int64_t n) { return gold -= n; }
+};
+
+inline constexpr forge::event<int64_t> vault_opened{"vault.opened", {"gold"}, "vault.watch"};
+
+// A runtime with a vault service: open needs vault.open, peek vault.peek,
+// spend vault.open and money (global); event vault.opened needs vault.watch.
+struct vault_fixture {
+    forge::Runtime runtime;
+
+    explicit vault_fixture(forge::Config config = lua_fixture::quiet()) : runtime(silent(std::move(config)))
+    {
+        runtime.registry().declare_permission("money", "Spend the player's gold");
+        runtime.registry().add_library("bank", [](forge::registrar& r) {
+            r.service<vault>("vault")
+                .method<&vault::open>("open", {}, forge::requires_("vault.open"))
+                .method<&vault::peek>("peek", {}, forge::requires_("vault.peek"))
+                .method<&vault::spend>("spend", {"n"}, forge::requires_("vault.open", "money"));
+            r.event(vault_opened);
+        });
+    }
+
+    static forge::Config silent(forge::Config c)
+    {
+        c.log = [](forge::log_level, std::string_view) { };
+        return c;
+    }
+
+    static forge::manifest manifest(std::string id, std::vector<std::string> required,
+                                    std::vector<std::string> optional = {})
+    {
+        forge::manifest m;
+        m.plugin = {std::move(id), "1.0.0", {}, {}, {}};
+        m.runtime.type = "lua";
+        m.runtime.entrypoint = "main.lua";
+        m.integration.services = {"vault"};
+        m.permissions.required = std::move(required);
+        m.permissions.optional = std::move(optional);
+        return m;
+    }
+
+    std::string failure(std::string_view plugin, std::string_view hook)
+    {
+        try {
+            static_cast<void>(runtime.call(plugin, hook));
+        } catch (const forge::plugin_error& e) {
+            return e.what();
+        }
+        return {};
+    }
+};
+
+constexpr std::string_view vault_plugin = R"lua(
+    local vault <const> = forge.service.vault
+    local function code(f) local ok, e = pcall(f) return ok and 0 or e.code end
+    return {
+        open = function() return vault.open() end,
+        peek = function() return vault.peek() end,
+        peek_code = function() return code(vault.peek) end,
+        spend = function() return vault.spend(1) end,
+        spend_code = function() return code(function() return vault.spend end) end,
+    }
+)lua";
+
+} // namespace
+
+TEST_CASE("permissions: required ones are granted, optional ones not; unlisted methods don't exist")
+{
+    vault_fixture f;
+    f.runtime.load_plugin(vault_fixture::manifest("com.example.thief", {"vault.open"}, {"vault.peek"}), vault_plugin);
+    const std::string id = "com.example.thief";
+    CHECK(f.runtime.granted(id) == std::vector<std::string>{"vault.open"});
+    CHECK(f.runtime.call(id, "open") == 100);
+
+    // Listed, not granted: there, but denied.
+    CHECK(f.runtime.call(id, "peek_code") == FORGE_ERROR_DENIED);
+    CHECK(
+        f.failure(id, "peek").contains("needs permission vault.peek, which plugin com.example.thief was not granted"));
+    // Not listed (money): not even there.
+    CHECK(f.runtime.call(id, "spend_code") == FORGE_ERROR_DENIED);
+    CHECK(f.failure(id, "spend")
+              .contains("vault.spend needs permission money, which plugin com.example.thief's manifest doesn't list"));
+
+    // The host changes its mind.
+    f.runtime.grant(id, "vault.peek");
+    CHECK(f.runtime.call(id, "peek") == 10);
+    f.runtime.revoke(id, "vault.open");
+    CHECK(f.failure(id, "open").contains("needs permission vault.open"));
+    CHECK(f.runtime.granted(id) == std::vector<std::string>{"vault.peek"});
+    CHECK_THROWS_WITH_AS(f.runtime.grant(id, "money"), doctest::Contains("doesn't list permission money"),
+                         forge::plugin_error);
+    CHECK_THROWS_WITH_AS(f.runtime.grant(id, "nope"), doctest::Contains("no permission nope"), forge::plugin_error);
+    CHECK_THROWS_AS(f.runtime.grant("nobody", "vault.peek"), forge::plugin_error);
+
+    // Trusted code (no manifest) holds them all.
+    f.runtime.load_plugin("lua", "host", vault_plugin);
+    CHECK(f.runtime.granted("host") == std::vector<std::string>{"money", "vault.open", "vault.peek", "vault.watch"});
+    CHECK(f.runtime.call("host", "spend") == 99);
+}
+
+TEST_CASE("permissions: the host's policy decides at install, and required ones it refuses stop the load")
+{
+    forge::Config config = lua_fixture::quiet();
+    std::vector<std::string> asked;
+    config.policy.on_install = [&](const forge::manifest& m, std::span<const std::string> required,
+                                   std::span<const std::string> optional) {
+        std::string line = m.plugin.id + ":";
+        for (const std::string& p : required) {
+            line += " +" + p;
+        }
+        for (const std::string& p : optional) {
+            line += " ?" + p;
+        }
+        asked.push_back(line);
+        if (m.plugin.id == "com.example.refused") {
+            return std::vector<std::string>{};
+        }
+        return std::vector<std::string>{"vault.open", "vault.peek", "money"}; // money: not asked for, ignored
+    };
+    vault_fixture f(config);
+
+    f.runtime.load_plugin(vault_fixture::manifest("com.example.ok", {"vault.open"}, {"vault.peek", "unknown.perm"}),
+                          vault_plugin);
+    CHECK(f.runtime.granted("com.example.ok") == std::vector<std::string>{"vault.open", "vault.peek"});
+    CHECK(f.runtime.call("com.example.ok", "peek") == 10);
+
+    CHECK_THROWS_WITH_AS(
+        f.runtime.load_plugin(vault_fixture::manifest("com.example.refused", {"vault.open"}), vault_plugin),
+        doctest::Contains("requires permission vault.open, which the host did not grant"), forge::plugin_error);
+    CHECK_THROWS_WITH_AS(f.runtime.load_plugin(vault_fixture::manifest("com.example.greedy", {"root"}), vault_plugin),
+                         doctest::Contains("requires permission root, which this host doesn't have"),
+                         forge::plugin_error);
+    // Nothing asked: the policy isn't called.
+    f.runtime.load_plugin(vault_fixture::manifest("com.example.none", {}), "return {}");
+    CHECK(asked
+          == std::vector<std::string>{"com.example.ok: +vault.open ?vault.peek", "com.example.refused: +vault.open"});
+    CHECK(f.runtime.plugins() == std::vector<std::string>{"com.example.ok", "com.example.none"});
+}
+
+TEST_CASE("permissions: an event needing one is subscribed to if listed, delivered if granted")
+{
+    vault_fixture f;
+    forge::manifest watcher = vault_fixture::manifest("com.example.watcher", {}, {"vault.watch"});
+    watcher.integration.subscribe = {"vault.opened"};
+    f.runtime.load_plugin(watcher, R"lua(
+        local seen = 0
+        return {
+            on_load = function() forge.events.on("vault.opened", function(gold) seen = seen + gold end) end,
+            seen = function() return seen end,
+        }
+    )lua");
+    forge::manifest blind = vault_fixture::manifest("com.example.blind", {});
+    blind.integration.subscribe = {"vault.opened"};
+    f.runtime.load_plugin(blind, R"lua(
+        return { listen = function() forge.events.on("vault.opened", function() end) return 0 end }
+    )lua");
+    f.runtime.start();
+
+    vault_opened.send(5);
+    CHECK(f.runtime.call("com.example.watcher", "seen") == 0); // listed, not granted
+    f.runtime.grant("com.example.watcher", "vault.watch");
+    vault_opened.send(7);
+    vault_opened.post(1);
+    f.runtime.pump();
+    CHECK(f.runtime.call("com.example.watcher", "seen") == 8);
+    f.runtime.revoke("com.example.watcher", "vault.watch");
+    vault_opened.post(100);
+    f.runtime.pump();
+    CHECK(f.runtime.call("com.example.watcher", "seen") == 8);
+
+    CHECK(f.failure("com.example.blind", "listen")
+              .contains("event vault.opened needs permission vault.watch, which plugin com.example.blind's manifest "
+                        "doesn't list"));
 }
 
 #else

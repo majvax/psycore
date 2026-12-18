@@ -13,6 +13,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -342,15 +343,15 @@ struct Runtime::impl final : plugin_host {
     // plugin_error.
     plugin_spec decide(std::string id, std::shared_ptr<const manifest> m, bool resolved)
     {
-        plugin_spec spec{std::move(id), cfg.limits, {}, std::move(m)};
+        plugin_spec spec{std::move(id), cfg.limits, {}, std::move(m), {}, {}};
         const manifest* man = spec.manifest.get();
-        auto allowed = [&](const Service& s) { return !cfg.allow_service || cfg.allow_service(spec.id, s.name); };
         if (man == nullptr) {
+            // Trusted (the host's own, or development mode): everything.
             for (const Service& s : registry_.services()) {
-                if (allowed(s)) {
-                    spec.services.push_back(&s);
-                }
+                spec.services.push_back(&s);
             }
+            spec.declared.assign(registry_.permissions().size(), true);
+            spec.granted.assign(registry_.permissions().size(), true);
             return spec;
         }
 
@@ -376,13 +377,75 @@ struct Runtime::impl final : plugin_host {
             lower(*l.fuel_per_call, man->runtime.fuel_per_call);
         }
 
-        // Only what it lists (all there and allowed: unresolved()), in the registry's order.
+        // Only what it lists (all there: unresolved()), in the registry's order.
         for (const Service& s : registry_.services()) {
-            if (std::ranges::contains(man->integration.services, s.name) && allowed(s)) {
+            if (std::ranges::contains(man->integration.services, s.name)) {
                 spec.services.push_back(&s);
             }
         }
+        decide_permissions(spec, *man);
         return spec;
+    }
+
+    // Which permissions plugin spec.id, with manifest `m`, may hold (those
+    // it lists that the host has) and holds (what the policy grants).
+    // Throws plugin_error if a required one is not granted.
+    void decide_permissions(plugin_spec& spec, const manifest& m)
+    {
+        spec.declared.assign(registry_.permissions().size(), false);
+        spec.granted.assign(registry_.permissions().size(), false);
+        std::vector<std::string> required;
+        std::vector<std::string> optional;
+        for (const std::string& name : m.permissions.required) {
+            spec.declared.at(static_cast<size_t>(registry_.permission_id(name))) = true; // all known: unresolved()
+            required.push_back(name);
+        }
+        for (const std::string& name : m.permissions.optional) {
+            const int32_t id = registry_.permission_id(name);
+            if (id < 0) {
+                detail::log(log_, log_level::warn, "Plugin {} asks for permission {}, which this host doesn't have",
+                            spec.id, name);
+                continue;
+            }
+            spec.declared[static_cast<size_t>(id)] = true;
+            optional.push_back(name);
+        }
+        if (required.empty() && optional.empty()) {
+            return;
+        }
+        const std::vector<std::string> given =
+            cfg.policy.on_install ? cfg.policy.on_install(m, required, optional) : required;
+        for (const std::string& name : given) {
+            const int32_t id = registry_.permission_id(name);
+            if (id < 0 || !spec.declared[static_cast<size_t>(id)]) {
+                detail::log(log_, log_level::warn,
+                            "The host's policy granted plugin {} permission {}, which it doesn't ask for: ignored",
+                            spec.id, name);
+                continue;
+            }
+            spec.granted[static_cast<size_t>(id)] = true;
+        }
+        for (const std::string& name : required) {
+            if (!spec.granted[static_cast<size_t>(registry_.permission_id(name))]) {
+                throw plugin_error(
+                    std::format("plugin {} requires permission {}, which the host did not grant", spec.id, name));
+            }
+        }
+    }
+
+    // Plugin `id`'s permission `name`, checked for grant and revoke.
+    std::pair<plugin*, uint32_t> permission_of(std::string_view id, std::string_view name)
+    {
+        plugin& p = get(id);
+        const int32_t perm = registry_.permission_id(name);
+        if (perm < 0) {
+            throw plugin_error(std::format("there is no permission {}", name));
+        }
+        const auto ids = std::array{static_cast<uint32_t>(perm)};
+        if (!p.declares(ids)) {
+            throw plugin_error(std::format("plugin {}'s manifest doesn't list permission {}", id, name));
+        }
+        return {&p, static_cast<uint32_t>(perm)};
     }
 
     // Checks shared by every kind of plugin, then the backend's load (which may throw).
@@ -512,12 +575,13 @@ struct Runtime::impl final : plugin_host {
                         why);
         }
         for (const std::string& name : m->integration.services) {
-            const Service* s = registry_.find(name);
-            if (s == nullptr) {
+            if (registry_.find(name) == nullptr) {
                 return std::format("plugin {} needs service {}, which this host doesn't provide", id, name);
             }
-            if (cfg.allow_service && !cfg.allow_service(id, s->name)) {
-                return std::format("plugin {} may not use service {}", id, name);
+        }
+        for (const std::string& name : m->permissions.required) {
+            if (registry_.find_permission(name) == nullptr) {
+                return std::format("plugin {} requires permission {}, which this host doesn't have", id, name);
             }
         }
         return {};
@@ -1065,6 +1129,31 @@ std::string_view Runtime::plugin_type(std::string_view name) const
 const manifest* Runtime::plugin_manifest(std::string_view name) const
 {
     return impl_->get(name).manifest();
+}
+
+void Runtime::grant(std::string_view id, std::string_view permission)
+{
+    auto [p, perm] = impl_->permission_of(id, permission);
+    p->set_granted(perm, true);
+}
+
+void Runtime::revoke(std::string_view id, std::string_view permission)
+{
+    auto [p, perm] = impl_->permission_of(id, permission);
+    p->set_granted(perm, false);
+}
+
+std::vector<std::string> Runtime::granted(std::string_view id) const
+{
+    const auto now = impl_->get(id).granted();
+    std::vector<std::string> out;
+    const auto& all = impl_->registry_.permissions();
+    for (size_t i = 0; i < now->size() && i < all.size(); ++i) {
+        if ((*now)[i]) {
+            out.push_back(all[i].name);
+        }
+    }
+    return out;
 }
 
 std::string_view to_string(plugin_state state)

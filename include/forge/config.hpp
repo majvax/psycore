@@ -68,18 +68,13 @@ struct Config {
 
     // Loading bare plugin files (a .wasm, a .lua) without a package around
     // them, as local.<file stem>: for development and modding. They have no
-    // manifest, so nothing to check them against and (phase 6) no permissions
-    // but what the policy grants them. Off: load_plugin(file) refuses them,
-    // load_plugins skips them.
+    // manifest, so nothing to check them against: every service, every
+    // permission. Off: load_plugin(file) refuses them, load_plugins skips
+    // them.
     bool development_mode = false;
 
     // The host's decisions about plugins (forge/policy.hpp).
     Policy policy;
-
-    // Whether `plugin` may import (call) `service`. Called once per service
-    // when a plugin is loaded; a plugin importing a denied service fails to
-    // load. Null: every service is allowed.
-    std::function<bool(std::string_view plugin, std::string_view service)> allow_service;
 
     // Lua plugins (docs/lua.md).
     struct lua_options {

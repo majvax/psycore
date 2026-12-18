@@ -29,6 +29,12 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   a deprecation warning.
 - Error messages from service calls that the kernel refuses now read
   `<service>.<method>: <why>`.
+- `Config::allow_service` is removed: a package's manifest lists the
+  services it uses (`integration.services`), and `Config::policy.on_install`
+  decides its permissions.
+- Backend interface version 4: `plugin_spec` gained `declared` and `granted`
+  (permissions, by id); `check_subscribe` takes the event's declaration.
+  Backends link only the methods a plugin `declares()`.
 - C ABI version 5 (`FORGE_ABI_VERSION`): libraries must be rebuilt.
   `forge_signature` gained `permissions` and `permission_count` (what a
   method needs, or an event), and `forge_registrar` `declare_permission`.
@@ -108,6 +114,15 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   its declaration (`forge::event<...>{"user.changed", {"id"}, "user.observe"}`).
   `Registry::permissions()`, `Method::permissions`, `Event::permissions`;
   generated bindings document what each method needs.
+- Permissions, enforced. A package lists those it needs in its manifest
+  (`[permissions] required`, `optional`); methods needing others are not
+  linked (a wasm import fails, the Lua method doesn't exist), and calls
+  needing one not granted fail with `denied`. `Config::policy.on_install`
+  decides what a package is granted (default: its required ones); a
+  required one refused, or unknown to the host, and it is not loaded.
+  `Runtime::grant`, `revoke` and `granted`. An event's permission must be
+  listed to subscribe, and granted to get it. Plugins without a manifest
+  (the host's own, development mode) hold every permission.
 
 - Plugins declare their own events in their manifest
   (`integration.events.emit`, with the types of their arguments), and the

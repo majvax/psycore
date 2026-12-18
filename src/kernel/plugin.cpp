@@ -29,14 +29,67 @@ std::string check_emit(const plugin& p, std::string_view event)
     return std::format("plugin {} does not declare event {} (integration.events.emit)", p.name(), event);
 }
 
-std::string check_subscribe(const plugin& p, std::string_view event)
+std::string check_subscribe(const plugin& p, const Event& event)
 {
     const manifest* m = p.manifest();
-    if (m == nullptr || std::ranges::contains(m->integration.subscribe, event)
-        || std::ranges::contains(m->integration.emit, event, &manifest_event::name)) {
-        return {};
+    if (m != nullptr && !std::ranges::contains(m->integration.subscribe, event.name)
+        && !std::ranges::contains(m->integration.emit, event.name, &manifest_event::name)) {
+        return std::format("plugin {} does not list event {} (integration.events.subscribe)", p.name(), event.name);
     }
-    return std::format("plugin {} does not list event {} (integration.events.subscribe)", p.name(), event);
+    for (size_t i = 0; i < event.permission_ids.size(); ++i) {
+        if (!p.declares(std::span(&event.permission_ids[i], 1))) {
+            return std::format("event {} needs permission {}, which plugin {}'s manifest doesn't list", event.name,
+                               event.permissions[i], p.name());
+        }
+    }
+    return {};
+}
+
+std::string unlisted_permissions(const plugin& p, const Method& method)
+{
+    std::string list;
+    size_t count = 0;
+    for (size_t i = 0; i < method.permission_ids.size(); ++i) {
+        if (!p.declares(std::span(&method.permission_ids[i], 1))) {
+            list += (list.empty() ? "" : ", ") + method.permissions[i];
+            ++count;
+        }
+    }
+    return std::format("permission{} {}", count == 1 ? "" : "s", list);
+}
+
+bool plugin::declares(std::span<const uint32_t> ids) const
+{
+    return std::ranges::all_of(ids, [&](uint32_t id) { return id < spec_.declared.size() && spec_.declared[id]; });
+}
+
+bool plugin::holds(std::span<const uint32_t> ids) const
+{
+    return lacking(ids) < 0;
+}
+
+int32_t plugin::lacking(std::span<const uint32_t> ids) const
+{
+    if (ids.empty()) {
+        return -1;
+    }
+    const auto now = granted_.load();
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (ids[i] >= now->size() || !(*now)[ids[i]]) {
+            return static_cast<int32_t>(i);
+        }
+    }
+    return -1;
+}
+
+void plugin::set_granted(uint32_t id, bool granted)
+{
+    auto next = std::make_shared<std::vector<bool>>(*granted_.load());
+    if (id >= next->size()) {
+        next->resize(id + 1);
+    }
+    (*next)[id] = granted;
+    granted_.store(std::move(next));
 }
 
 forge_value call_result::value() const
@@ -158,6 +211,11 @@ call_result invoke(const plugin& caller, const Limits& limits, const Service& se
     try {
         if (site == call_site::worker && !method.any_thread()) {
             return fail("can only be called from the main thread, not from a worker", FORGE_ERROR_DENIED);
+        }
+        if (const int32_t i = caller.lacking(method.permission_ids); i >= 0) {
+            return fail(std::format("needs permission {}, which plugin {} was not granted",
+                                    method.permissions[static_cast<size_t>(i)], caller.name()),
+                        FORGE_ERROR_DENIED);
         }
         if (std::string why = check_args(limits, method, args); !why.empty()) {
             return fail(std::move(why), FORGE_ERROR_INVALID_ARGUMENT);

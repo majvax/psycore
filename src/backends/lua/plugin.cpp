@@ -898,28 +898,50 @@ int service_index(lua_State* L)
     const state& s = state_of(L);
     const std::string name = key_text(L, 2);
     if (lua_type(L, 2) == LUA_TSTRING && s.plugin->owner().registry().find(name) != nullptr) {
-        const manifest* m = s.plugin->manifest();
-        const bool unlisted = m != nullptr && !std::ranges::contains(m->integration.services, name);
-        return raise_error(
-            L, FORGE_ERROR_DENIED,
-            std::format("service '{}' is not available to plugin {} ({})", name, s.plugin->name(),
-                        unlisted ? "not in its manifest's integration.services" : "Config::allow_service"));
+        return raise_error(L, FORGE_ERROR_DENIED,
+                           std::format("service '{}' is not available to plugin {} (not in its manifest's "
+                                       "integration.services)",
+                                       name, s.plugin->name()));
     }
     return raise_error(L, FORGE_ERROR_NOT_FOUND, std::format("unknown service '{}'", name));
+}
+
+// __index of a service's table (upvalue 2: the Service): an unknown method,
+// or one left out for its permissions.
+int method_index(lua_State* L)
+{
+    lua_pushvalue(L, 2);
+    if (lua_rawget(L, lua_upvalueindex(1)) != LUA_TNIL) {
+        return 1;
+    }
+    const auto* service = static_cast<const Service*>(lua_touserdata(L, lua_upvalueindex(2)));
+    const std::string name = key_text(L, 2);
+    auto it = std::ranges::find(service->methods, name, &Method::name);
+    if (lua_type(L, 2) == LUA_TSTRING && it != service->methods.end()) {
+        const plugin& p = *state_of(L).plugin;
+        return raise_error(L, FORGE_ERROR_DENIED,
+                           std::format("{}.{} needs {}, which plugin {}'s manifest doesn't list", service->name, name,
+                                       unlisted_permissions(p, *it), p.name()));
+    }
+    return raise_error(L, FORGE_ERROR_NOT_FOUND, std::format("unknown method '{}.{}'", service->name, name));
 }
 
 // Replaces the table on top of the stack with a locked proxy of it: reading a
 // key it doesn't have raises a not_found forge.error ("<unknown><key>'"),
 // writing raises "<name> is read-only", pairs lists it, and the metatable
 // can't be read or changed. `index` replaces the __index (upvalue 1: the
-// table).
-void lock_table(lua_State* L, std::string_view unknown, std::string_view name, lua_CFunction index = nullptr)
+// table; upvalue 2: `extra`, if given).
+void lock_table(lua_State* L, std::string_view unknown, std::string_view name, lua_CFunction index = nullptr,
+                const void* extra = nullptr)
 {
     const int real = lua_gettop(L);
     lua_newtable(L); // the proxy
     lua_createtable(L, 0, 4);
     lua_pushvalue(L, real);
-    if (index != nullptr) {
+    if (index != nullptr && extra != nullptr) {
+        lua_pushlightuserdata(L, const_cast<void*>(extra)); // NOLINT: only read back as const
+        lua_pushcclosure(L, index, 2);
+    } else if (index != nullptr) {
         lua_pushcclosure(L, index, 1);
     } else {
         lua_pushlstring(L, unknown.data(), unknown.size());
@@ -940,24 +962,29 @@ void lock_table(lua_State* L, std::string_view unknown, std::string_view name, l
     lua_replace(L, real);
 }
 
-// forge.service: the services the plugin may use, and nothing else (no
-// globals, no require); then forge is locked. Leaves nothing on the stack.
-void open_services(lua_State* L, const std::vector<const Service*>& services)
+// forge.service: the services the plugin may use, with the methods whose
+// permissions its manifest lists, and nothing else (no globals, no
+// require); then forge is locked. Leaves nothing on the stack.
+void open_services(lua_State* L, const plugin& p)
 {
+    const std::vector<const Service*>& services = p.services();
     lua_getglobal(L, "forge");
     lua_createtable(L, 0, static_cast<int>(services.size())); // forge.service
     for (const Service* service : services) {
         lua_createtable(L, 0, static_cast<int>(service->methods.size()));
         const int table = lua_gettop(L);
         for (const Method& method : service->methods) {
+            if (!p.declares(method.permission_ids)) {
+                continue;
+            }
             lua_pushlightuserdata(L, const_cast<Service*>(service)); // NOLINT: only read back as const
             lua_pushlightuserdata(L, const_cast<Method*>(&method)); // NOLINT: only read back as const
             lua_pushnil(L); // the proxy, below
             lua_pushcclosure(L, &guarded<call_method>, 3);
             lua_setfield(L, table, method.name.c_str());
         }
-        lock_table(L, std::format("unknown method '{}.", service->name),
-                   std::format("forge.service.{}", service->name));
+        lock_table(L, std::format("unknown method '{}.", service->name), std::format("forge.service.{}", service->name),
+                   &guarded<method_index>, service);
         // Each method knows the table plugins hold, to refuse colon calls.
         lua_getmetatable(L, table);
         lua_getfield(L, -1, "__index");
@@ -1091,7 +1118,12 @@ int events_on(lua_State* L)
     if (s.worker) {
         return raise(L, "forge.events.on: not from a task");
     }
-    if (std::string why = check_subscribe(*s.plugin, name); !why.empty()) {
+    Events& events = s.plugin->owner().events();
+    const Event* decl = events.declaration(events.find(name));
+    if (decl == nullptr) {
+        return raise_error(L, FORGE_ERROR_NOT_FOUND, std::format("forge.events.on: unknown event '{}'", name));
+    }
+    if (std::string why = check_subscribe(*s.plugin, *decl); !why.empty()) {
         return raise_error(L, FORGE_ERROR_DENIED, std::format("forge.events.on: {}", why));
     }
     const int32_t id = s.plugin->subscribe(name);
@@ -1648,7 +1680,7 @@ std::unique_ptr<state> lua_plugin::open(bool worker)
     std::vector<std::string> tasks;
     const int status = protect(s->L, [&](lua_State* L) {
         open_libraries(L, *s);
-        open_services(L, services());
+        open_services(L, *this);
         if (host_.config().lua.strict_globals) {
             strict_globals(L);
         }

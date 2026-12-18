@@ -332,9 +332,13 @@ void wasm_plugin::define_imports(Linker& linker, bool worker)
 {
     const Limits& limits = this->limits();
 
-    // Only the services it may import: importing another fails instantiation.
+    // Only the services it may import, and of those the methods whose
+    // permissions its manifest lists: importing another fails instantiation.
     for (const Service* service : services()) {
         for (const Method& method : service->methods) {
+            if (!declares(method.permission_ids)) {
+                continue;
+            }
             expect(linker.func_new(service->name, method.import_name(), lower(method.signature),
                                    [service, &method, &limits](Caller caller, Span<const Val> in, Span<Val> out) {
                                        return call_service(caller, limits, *service, method, in, out);
@@ -472,7 +476,7 @@ int32_t wasm_plugin::subscribe(std::string_view name, int32_t handler)
     if (event < 0) {
         return -1;
     }
-    if (!check_subscribe(*this, name).empty()) {
+    if (!check_subscribe(*this, *events.declaration(event)).empty()) {
         return -2;
     }
     if (next_subscription_ == INT32_MAX) {
@@ -511,6 +515,22 @@ wasm_plugin::wasm_plugin(plugin_host& h, wasm_engine& engine, plugin_spec spec, 
     engine_.limit(store_, limits());
 
     try {
+        // A method left out for its permissions: say so, rather than "unknown import".
+        for (const auto& import : module_.imports()) {
+            for (const Service* service : services()) {
+                if (service->name != import.module()) {
+                    continue;
+                }
+                for (const Method& method : service->methods) {
+                    if (method.import_name() == import.name() && !declares(method.permission_ids)) {
+                        throw plugin_error(std::format("it imports {}.{}, which needs {}: list it in its "
+                                                       "manifest's [permissions]",
+                                                       service->name, method.name,
+                                                       unlisted_permissions(*this, method)));
+                    }
+                }
+            }
+        }
         Linker linker(engine_.engine());
         define_imports(linker, false);
         // Fails here if an import is missing, denied or has the wrong signature.

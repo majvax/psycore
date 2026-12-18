@@ -16,6 +16,7 @@
 #include <forge/manifest.hpp>
 #include <forge/registry.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -28,7 +29,7 @@
 namespace forge {
 
 // Bumped on any incompatible change to the classes below.
-inline constexpr uint32_t backend_api_version = 3;
+inline constexpr uint32_t backend_api_version = 4;
 
 // A plugin could not be loaded, or one of its calls failed.
 class plugin_error : public std::runtime_error {
@@ -80,12 +81,20 @@ struct plugin_spec {
     // Config::limits, lowered by its manifest's [runtime].
     Limits limits;
     // The services it may import, in the registry's order: those its
-    // manifest lists (all of them, without a manifest) that
-    // Config::allow_service grants. Importing another fails to load.
+    // manifest lists (all of them, without a manifest). Importing another
+    // fails to load.
     std::vector<const Service*> services;
     // Its manifest; null for a development-mode file or a plugin loaded
     // from memory without one.
     std::shared_ptr<const forge::manifest> manifest;
+    // By permission id (Registry::permissions()): those it may ever hold,
+    // which its manifest lists (required or optional; all of them without a
+    // manifest). A method needing another is not linked: importing it fails
+    // to load. An event needing another cannot be subscribed to.
+    std::vector<bool> declared;
+    // By permission id: those granted to it when it loads (all of them
+    // without a manifest). Runtime::grant and revoke change them.
+    std::vector<bool> granted;
 };
 
 // One worker's instance of a plugin, made and used on one worker thread.
@@ -102,7 +111,11 @@ public:
 
 class plugin : public detail::subscriber {
 public:
-    explicit plugin(plugin_spec spec) : spec_(std::move(spec)) { }
+    explicit plugin(plugin_spec spec)
+        : spec_(std::move(spec))
+        , granted_(std::make_shared<const std::vector<bool>>(std::move(spec_.granted)))
+    {
+    }
 
     // Its id (plugin_spec::id).
     [[nodiscard]] const std::string& name() const { return spec_.id; }
@@ -111,6 +124,20 @@ public:
     [[nodiscard]] const std::vector<const Service*>& services() const { return spec_.services; }
     // Null if it has none.
     [[nodiscard]] const forge::manifest* manifest() const { return spec_.manifest.get(); }
+
+    // Whether it may hold every permission of `ids` (its manifest lists
+    // them): whether a method or event needing them is linked.
+    [[nodiscard]] bool declares(std::span<const uint32_t> ids) const;
+    // Whether it holds every permission of `ids` now. Any thread.
+    [[nodiscard]] bool holds(std::span<const uint32_t> ids) const override;
+    // The index in `ids` of the first permission it doesn't hold now, or -1.
+    [[nodiscard]] int32_t lacking(std::span<const uint32_t> ids) const;
+    // Those it holds now, by permission id. Any thread.
+    [[nodiscard]] std::shared_ptr<const std::vector<bool>> granted() const { return granted_.load(); }
+    // Grants (or revokes) permission `id`. On the main thread: Runtime::grant
+    // and revoke, Runtime::pump for requests. Calls on workers see it from
+    // their next call on.
+    void set_granted(uint32_t id, bool granted);
     // Its backend's type: "wasm", "lua".
     [[nodiscard]] virtual std::string_view type() const = 0;
 
@@ -131,6 +158,7 @@ public:
 
 private:
     plugin_spec spec_;
+    std::atomic<std::shared_ptr<const std::vector<bool>>> granted_;
 };
 
 // A language: loads the plugins written in it. The runtime owns its
@@ -200,8 +228,12 @@ private:
 [[nodiscard]] std::string check_emit(const plugin& p, std::string_view event);
 // Why plugin `p` may not subscribe to `event` ("" if it may): with a
 // manifest, only to the events it lists (integration.events.subscribe) or
-// declares.
-[[nodiscard]] std::string check_subscribe(const plugin& p, std::string_view event);
+// declares, and whose permissions it lists. (Delivery needs them granted.)
+[[nodiscard]] std::string check_subscribe(const plugin& p, const Event& event);
+
+// "permission money" or "permissions a, b": those `method` needs that plugin
+// `p`'s manifest doesn't list, for messages.
+[[nodiscard]] std::string unlisted_permissions(const plugin& p, const Method& method);
 
 // Calls into a plugin count as running for busy(): events sent meanwhile skip it.
 struct running {

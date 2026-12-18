@@ -111,11 +111,14 @@ When a package loads, the runtime:
    which may refuse the plugin (null: extensions are ignored).
 5. lowers `Config::limits` to the manifest's. A manifest never raises a
    limit, and cannot turn on fuel or timeouts the host doesn't use.
-6. links only the services listed in `integration.services` that
-   `Config::allow_service` grants. A listed service the host doesn't have, or
-   denies, refuses the plugin. An unlisted service doesn't exist for it: a
-   wasm module importing one fails to link, and `forge.service.x` raises
-   `denied` in Lua.
+6. links only the services listed in `integration.services`, and of those
+   the methods whose permissions `[permissions]` lists. A listed service, or
+   a required permission, the host doesn't have refuses the plugin. An
+   unlisted service or method doesn't exist for it: a wasm module importing
+   one fails to link, and `forge.service.x` raises `denied` in Lua.
+   `Config::policy.on_install` decides which permissions it is granted
+   ([permissions.md](permissions.md)); a required one refused, and it is not
+   loaded.
 7. reads the entrypoint, which must be a regular file inside the package (a
    symbolic link out of it is refused), and hands it to the backend, as
    `plugin.id`.
@@ -149,9 +152,9 @@ loaded into a started runtime is started at once (its `on_load` runs).
 With `Config::development_mode = true`, a bare plugin file (`.wasm`, `.lua`)
 loads without a package, as `local.<file stem>`. `load_plugins` loads those
 after the packages. Such plugins have no manifest: no compatibility to check,
-every service `allow_service` grants, the host's limits. From phase 6 they get
-no permissions but what the policy grants. Development mode is off by default
-in every build type: leave it off where plugins come from users.
+every service and every permission, the host's limits. Development mode is
+off by default in every build type: leave it off where plugins come from
+users.
 
 ## From memory
 

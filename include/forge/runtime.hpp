@@ -18,9 +18,10 @@
 // host only touches through bounds-checked copies, with the limits of Config.
 // Each Lua plugin runs in its own Lua state, with the safe standard libraries
 // only, under the same limits (see docs/lua.md). Either can call nothing but
-// the services in the registry (those Config::allow_service grants it) and a
-// few "forge" functions (errors, events, tasks): no files, no network, no
-// clock, unless a service provides them.
+// the services its manifest lists, the methods of those whose permissions it
+// was granted (docs/permissions.md), and a few "forge" functions (errors,
+// events, tasks, permissions): no files, no network, no clock, unless a
+// service provides them.
 //
 // A plugin that traps, runs out of fuel or time, or fails a hook is reported
 // through the log and the call's result; it never takes the host down.
@@ -109,7 +110,7 @@ public:
     // A plugin of type `type` from bytes your application trusts (an embedded
     // resource...): a .wasm module, a Lua source (text only: bytecode is
     // refused)... Its name is its id. It has no manifest, and may import
-    // every service (Config::allow_service). Throws plugin_error, also when
+    // every service, with every permission. Throws plugin_error, also when
     // !supports(type).
     void load_plugin(std::string_view type, std::string_view name, std::span<const uint8_t> bytes);
     // The same from text (a Lua source).
@@ -174,6 +175,17 @@ public:
     // A loaded plugin's id, type, path, manifest and state (loaded, started,
     // stopped); nullopt if there is no such plugin.
     [[nodiscard]] std::optional<plugin_info> info(std::string_view id) const;
+
+    // Permissions (docs/permissions.md). Grants plugin `id` permission
+    // `name`, which its manifest lists (required or optional), and keeps it
+    // in the grant store; revoke takes it back (its calls needing it fail
+    // with `denied` from then on). Main thread. Throws plugin_error if there
+    // is no such plugin, or its manifest doesn't list the permission.
+    void grant(std::string_view id, std::string_view permission);
+    void revoke(std::string_view id, std::string_view permission);
+    // The permissions plugin `id` holds now, in declaration order. Throws
+    // plugin_error if there is no such plugin.
+    [[nodiscard]] std::vector<std::string> granted(std::string_view id) const;
 
 private:
     struct impl;

@@ -94,8 +94,7 @@ anything else raises `denied`.
 
 ## Services
 
-Every service the plugin may use (those its manifest lists, that
-`Config::allow_service` grants) is a table of
+Every service the plugin may use (those its manifest lists) is a table of
 functions in `forge.service`, and only there: services are not globals, and
 `require` doesn't load them.
 

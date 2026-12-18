@@ -19,8 +19,8 @@ and an out-of-bounds pointer traps the call. Memory returned by the plugin's own
 `forge_alloc` is checked the same way. Workers are separate instances with separate memory.
 
 **Capabilities.** A plugin's only imports are:
-- the methods of the services its manifest lists (and `Config::allow_service`
-  grants), each under a
+- the methods of the services its manifest lists whose permissions it lists
+  too (a call needs them granted: `denied` otherwise), each under a
   name that carries its full signature (`add(i64,i64)->i64`), so a plugin
   compiled against another signature fails to link rather than misbehaving;
 - `forge.error`, `forge.result`, `forge.subscribe`, `forge.unsubscribe`,

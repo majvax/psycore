@@ -17,8 +17,8 @@
 //   - libraries: base (no dofile/loadfile; load takes text only), coroutine,
 //     math (deterministic random), string (no dump), table, utf8. io, os,
 //     package and debug are not even compiled in (see vm/vm.cpp);
-//   - capabilities: the services Config::allow_service grants it, in
-//     forge.service only, and the `forge` module (declared events, tasks,
+//   - capabilities: the services its manifest lists (the methods whose
+//     permissions it lists), in forge.service only, and the `forge` module (declared events, tasks,
 //     logging); these tables are read-only proxies that raise on unknown
 //     names, and globals are strict unless Config::lua.strict_globals is off;
 //   - limits: its own allocator bounded by Limits::max_memory_bytes; a count

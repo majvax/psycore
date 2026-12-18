@@ -185,11 +185,13 @@ TEST_CASE("plugins only link against the services they may use, with the right t
                     forge::plugin_error);
     CHECK(f.runtime.plugins().empty());
 
-    forge::Config config = fixture::quiet();
-    config.allow_service = [](std::string_view plugin, std::string_view) { return plugin != "denied"; };
-    fixture g(config);
+    fixture g;
     const auto uses_probe = plugin("");
-    CHECK_THROWS_AS(g.runtime.load_plugin("wasm", "denied", uses_probe), forge::plugin_error);
+    forge::manifest m; // lists no service
+    m.plugin = {"com.example.denied", "1.0.0", {}, {}, {}};
+    m.runtime.type = "wasm";
+    m.runtime.entrypoint = "plugin.wasm";
+    CHECK_THROWS_AS(g.runtime.load_plugin(m, uses_probe), forge::plugin_error);
     g.runtime.load_plugin("wasm", "allowed", uses_probe);
     CHECK(g.runtime.has_plugin("allowed"));
     // Registering services after plugins are linked is refused.
@@ -626,4 +628,57 @@ TEST_CASE("results: a std::expected's value, or its error and code, reach the pl
     // 3 users; user 2's id (after the count, 4 bytes, and user 1: 8 + 4 + 1);
     // not_found; a service's own code.
     CHECK(f.state.records == std::vector<int64_t>{3, 2, FORGE_ERROR_NOT_FOUND, FORGE_ERROR_USER});
+}
+
+TEST_CASE("permissions: unlisted methods fail to link, ungranted ones return denied")
+{
+    struct vault {
+        int64_t open() const { return 100; }
+        int64_t spend(int64_t n) const { return 100 - n; }
+    };
+    forge::Runtime runtime(fixture::quiet());
+    runtime.registry().declare_permission("money", "Spend gold");
+    runtime.registry().add_library("bank", [](forge::registrar& r) {
+        r.service<vault>("vault")
+            .method<&vault::open>("open", {}, forge::requires_("vault.open"))
+            .method<&vault::spend>("spend", {"n"}, forge::requires_("money"));
+    });
+    forge::manifest m;
+    m.plugin = {"com.example.wasm", "1.0.0", {}, {}, {}};
+    m.runtime.type = "wasm";
+    m.runtime.entrypoint = "plugin.wasm";
+    m.integration.services = {"vault"};
+    m.permissions.optional = {"vault.open"};
+
+    // A status: 0, or the error's code (read from the error it points to).
+    const auto opener = wasm(R"wat((module
+      (import "vault" "open()->i64" (func $open (param i32) (result i64)))
+      (memory (export "memory") 1)
+      (global $heap (mut i32) (i32.const 1024))
+      (func (export "forge_alloc") (param $len i32) (result i32)
+        (local $p i32)
+        (local.set $p (global.get $heap))
+        (global.set $heap (i32.add (global.get $heap) (local.get $len)))
+        (local.get $p))
+      (func (export "forge_open") (result i32)
+        (local $s i64)
+        (local.set $s (call $open (i32.const 0)))
+        (if (result i32) (i64.eqz (local.get $s))
+          (then (i32.wrap_i64 (i64.load (i32.const 0))))
+          (else (i32.sub (i32.const 0) (i32.load (i32.wrap_i64 (i64.shr_u (local.get $s) (i64.const 32))))))))))wat");
+    runtime.load_plugin(m, opener);
+    CHECK(runtime.call("com.example.wasm", "open") == -FORGE_ERROR_DENIED);
+    runtime.grant("com.example.wasm", "vault.open");
+    CHECK(runtime.call("com.example.wasm", "open") == 100);
+
+    const auto spender = wasm(R"wat((module
+      (import "vault" "spend(i64)->i64" (func $spend (param i64 i32) (result i64)))))wat");
+    m.plugin.id = "com.example.spender";
+    CHECK_THROWS_WITH_AS(runtime.load_plugin(m, spender),
+                         doctest::Contains("it imports vault.spend, which needs permission money: list it in its "
+                                           "manifest's [permissions]"),
+                         forge::plugin_error);
+    m.permissions.required = {"money"};
+    runtime.load_plugin(m, spender);
+    CHECK(runtime.granted("com.example.spender") == std::vector<std::string>{"money"});
 }

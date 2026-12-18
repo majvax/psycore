@@ -342,9 +342,11 @@ int32_t Events::send(int32_t event, std::span<const forge_value> args)
     }
     // A copy: a subscriber may subscribe or unsubscribe while handling it.
     const auto list = impl_->subscribers[static_cast<size_t>(event)];
+    const Event* decl = declaration(event);
     for (detail::subscriber* sub : list) {
         const auto& now = impl_->subscribers[static_cast<size_t>(event)];
-        if (sub->busy() || std::ranges::find(now, sub) == now.end()) {
+        if (sub->busy() || std::ranges::find(now, sub) == now.end()
+            || (decl != nullptr && !sub->holds(decl->permission_ids))) {
             continue;
         }
         if (const int32_t r = sub->deliver(event, args); r != 0) {
@@ -430,9 +432,10 @@ void Events::pump()
             continue;
         }
         const auto list = impl_->subscribers[static_cast<size_t>(q.event)];
+        const Event* decl = declaration(q.event);
         for (detail::subscriber* sub : list) {
             const auto& now = impl_->subscribers[static_cast<size_t>(q.event)];
-            if (std::ranges::find(now, sub) != now.end()) {
+            if (std::ranges::find(now, sub) != now.end() && (decl == nullptr || sub->holds(decl->permission_ids))) {
                 sub->deliver(q.event, q.values);
             }
         }

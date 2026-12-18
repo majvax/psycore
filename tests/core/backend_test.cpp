@@ -289,7 +289,7 @@ TEST_CASE("backends: forge::invoke checks the call site, types and limits")
         const forge::log_sink& log() const override { return sink; }
         int64_t spawn(forge::plugin&, std::string, std::string) override { return 0; }
     } h;
-    const auto caller = b.load(h, forge::plugin_spec{"caller", {}, {}, {}}, {});
+    const auto caller = b.load(h, forge::plugin_spec{"caller", {}, {}, {}, {}, {}}, {});
     forge::Limits limits;
 
     const forge_value two_ints[] = {forge::to_abi(int64_t{2}), forge::to_abi(int64_t{40})};
@@ -558,14 +558,6 @@ TEST_CASE("packages: what is refused")
     }
     refused(package(dir, "missing", "com.example.missing", "[integration]\nservices = [\"nope\"]\n"),
             "needs service nope");
-
-    forge::Config config = fixture::quiet();
-    config.allow_service = [](std::string_view, std::string_view service) { return service != "text"; };
-    fixture g(config);
-    CHECK_THROWS_WITH_AS(
-        g.runtime.load_plugin(package(dir, "denied", "com.example.denied", "[integration]\nservices = [\"text\"]\n")),
-        doctest::Contains("may not use service text"), forge::plugin_error);
-    CHECK(g.runtime.plugins().empty());
 }
 
 TEST_CASE("packages: compatibility, and the host's policy")

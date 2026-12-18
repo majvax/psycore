@@ -194,8 +194,8 @@ What a plugin gets:
 - Its own memory: a wasm linear memory, or a Lua state. The host reads and
   writes wasm memory only through bounds-checked copies, and a bad pointer is a
   trap, never a host memory access.
-- The services its manifest lists, among those the host registered (and
-  `Config::allow_service` grants), and a
+- The services its manifest lists, among those the host registered, the
+  methods of those whose permissions it was granted, and a
   few `forge` functions (errors, events, tasks). No WASI, and only Lua's safe
   standard libraries: no files, network, clock or environment unless a service
   provides them.

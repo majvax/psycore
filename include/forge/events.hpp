@@ -54,6 +54,9 @@ public:
     virtual int32_t deliver(int32_t event, std::span<const forge_value> args) = 0;
     // Running right now (it called a library that sends): skipped by send.
     [[nodiscard]] virtual bool busy() const { return false; }
+    // Whether it holds all of `permissions` (ids in Registry::permissions())
+    // now: an event needing others skips it.
+    [[nodiscard]] virtual bool holds(std::span<const uint32_t> /*permissions*/) const { return true; }
 };
 
 } // namespace detail
