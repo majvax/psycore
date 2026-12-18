@@ -10,7 +10,8 @@ purpose.
 
 ```lua
 -- plugins/announcer.lua
-local console = require "console"   -- a service: also the global `console`
+local console <const> = forge.service.console   -- a service
+local text <const> = forge.service.text
 
 local plugin = { tasks = {} }
 
@@ -88,18 +89,28 @@ delivered at the host's next `Runtime::pump`.
 ## Services
 
 Every service the plugin may use (`Config::allow_service`) is a table of
-functions:
+functions in `forge.service`, and only there: services are not globals, and
+`require` doesn't load them.
 
 ```lua
-scores.add("ada", 10)              -- a global...
-local scores = require "scores"    -- ...a module...
-forge.services.scores.add("ada", 1) -- ...and a field of forge.services
-scores:add("ada", 1)               -- colon calls work too
+local scores <const> = forge.service.scores   -- the recommended style
+scores.add("ada", 10)
 ```
 
-A service named like a standard global (`string`, `table`, `print`...) or a Lua
-keyword doesn't replace it: it is only reachable through `forge.services`.
-Methods named like keywords need brackets: `text["repeat"]("ab", 3)`.
+These tables are strict:
+
+- An unknown name raises a `forge.error` rather than giving `nil`:
+  `forge.service.scors` (`not_found`: "unknown service 'scors'"),
+  `scores.ad` ("unknown method 'scores.ad'"), and a service the plugin may not
+  use (`denied`). The `forge` tables are the same: `forge.evnets` raises.
+  Test for an optional service with `pcall(function() return forge.service.x end)`,
+  or list them with `pairs(forge.service)`.
+- They are read-only, and their metatables are locked.
+- Methods are called with a dot. `scores:add("ada", 1)` would pass the table
+  as the first argument, so it raises (`invalid_argument`).
+
+Methods and services named like Lua keywords need brackets:
+`forge.service.text["repeat"]("ab", 3)`.
 
 Arguments are checked against the method's signature. A call that fails (wrong
 arguments, the service's error or exception) raises a `forge.error`: a table
@@ -156,7 +167,7 @@ hole in the sequence.
 
 ## The `forge` module
 
-A global, also `require("forge")`:
+A global, also `require("forge")`, read-only like its tables:
 
 | | |
 | --- | --- |
@@ -165,7 +176,7 @@ A global, also `require("forge")`:
 | `forge.tasks.spawn(name, ...)` → task | run `plugin.tasks[name](...)` on a worker thread (not from a worker, nor while loading); `task:then_(continuation)` |
 | `forge.log(level, ...)` | log at `"trace"`, `"debug"`, `"info"`, `"warn"` or `"error"` |
 | `forge.name`, `forge.worker`, `forge.version` | the plugin's name, whether this is a worker state, Forge's version |
-| `forge.services` | the services, by name |
+| `forge.service` | the services, by name |
 | `forge.errors` | the codes of `forge.error` values |
 
 `print` writes to the host's log too, at the `info` level, prefixed with the
@@ -197,6 +208,30 @@ called on the main state: `continuation(true, results...)`, or
 `failed`). A task gets one continuation; one that fails without any is logged.
 Spawning a task the plugin doesn't have raises a `not_found` error.
 
+## Strict globals
+
+With `Config::lua.strict_globals` (on by default), a misspelled name is an
+error instead of a `nil`:
+
+- reading a global that was never declared raises `undefined global 'x'`;
+- only the chunk's top level declares globals. `counter = 0`, or
+  `maybe = nil` to declare one without a value. Assigning a new global from
+  a function raises.
+
+```lua
+local hits = 0            -- locals are the usual way
+total = 0                 -- a global, declared by the top level
+
+function plugin.hit()
+    hits = hits + 1
+    total = total + 1     -- fine: declared
+    totl = 1              -- error: assignment to undeclared global 'totl'
+end
+```
+
+`rawget(_G, name)` and `rawset(_G, name, value)` go around it when a plugin
+really needs to.
+
 ## The sandbox
 
 A Lua plugin is as untrusted as a wasm plugin. Here is what it gets:
@@ -206,7 +241,7 @@ A Lua plugin is as untrusted as a wasm plugin. Here is what it gets:
   processes, clock, environment, native modules or debug hooks; those libraries
   aren't even compiled in. `dofile`, `loadfile` and `string.dump` are removed.
   `load` only accepts source text, never bytecode, and `require` only finds
-  services and `forge`.
+  the standard libraries and `forge`.
 - **Its own memory**, counted by the state's allocator and capped by
   `Limits::max_memory_bytes`. Over the limit, allocations fail with a Lua
   "not enough memory" error.

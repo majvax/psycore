@@ -4,7 +4,7 @@
 // A Lua plugin is one chunk of Lua 5.4 source (text only, never bytecode),
 // run in its own lua_State. The chunk returns a table of hooks:
 //
-//     local scores = require "scores"           -- a service (also a global)
+//     local scores <const> = forge.service.scores   -- a service
 //     local plugin = { tasks = {} }
 //     function plugin.tasks.work(...) return ... end     -- on a worker
 //     function plugin.on_load()
@@ -17,8 +17,10 @@
 //   - libraries: base (no dofile/loadfile; load takes text only), coroutine,
 //     math (deterministic random), string (no dump), table, utf8. io, os,
 //     package and debug are not even compiled in (see vm/vm.cpp);
-//   - capabilities: the services Config::allow_service grants it, and the
-//     `forge` module (declared events, tasks, logging);
+//   - capabilities: the services Config::allow_service grants it, in
+//     forge.service only, and the `forge` module (declared events, tasks,
+//     logging); these tables are read-only proxies that raise on unknown
+//     names, and globals are strict unless Config::lua.strict_globals is off;
 //   - limits: its own allocator bounded by Limits::max_memory_bytes; a count
 //     hook enforcing Limits::fuel_per_call (VM instructions) and
 //     Limits::call_timeout, which a plugin cannot catch with pcall: once a

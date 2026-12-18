@@ -61,6 +61,7 @@ void register_lua_words(forge::registrar& r)
         .method<&lua_words::until>("until", {"end"})
         .method<&lua_words::half>("half", {"x"}, forge::any_thread);
     r.service<lua_words>("string").method<&lua_words::half>("half", {"x"}); // a standard library's name
+    r.service<lua_words>("end").method<&lua_words::half>("half", {"x"}); // a keyword
 }
 
 } // namespace
@@ -73,20 +74,22 @@ TEST_CASE("Lua definitions")
     const std::string lua = forge::lua_definitions(registry);
 
     CHECK(lua.starts_with("---@meta\n"));
-    CHECK(lua.find("---@class forge.services.counter\ncounter = {}") != std::string::npos);
-    CHECK(lua.find("---@param by integer\n---@return integer\nfunction counter.bump(by) end") != std::string::npos);
-    CHECK(lua.find("---@return string\nfunction counter.name() end") != std::string::npos);
-    CHECK(lua.find("---@param ... integer|number|boolean|string\nfunction counter.log(...) end") != std::string::npos);
-    CHECK(lua.find("---@param self boolean\n---@return boolean\nfunction counter.type(self) end") != std::string::npos);
-    CHECK(lua.find("---`words.half` (callable from workers)") != std::string::npos);
-    // Keywords: renamed parameters, bracketed methods.
-    CHECK(lua.find("---@param end_ integer\n---@return integer\nwords[\"until\"] = function(end_) end")
-          != std::string::npos);
-    // A service named like a standard library is no global: forge.services only.
-    CHECK(lua.find("local forge_service_string = {}") != std::string::npos);
-    CHECK(lua.find("function forge_service_string.half(x) end") != std::string::npos);
-    CHECK(lua.find("---@class forge.services\n---@field counter forge.services.counter\n") != std::string::npos);
-    CHECK(lua.find("---@field string forge.services.string\n") != std::string::npos);
+    // Services are fields of forge.service, described on local tables: never globals.
+    CHECK(lua.contains("---Service `counter` (library `app`): `forge.service.counter`.\n"
+                       "---@class forge.service.counter\nlocal forge_service_counter = {}\n"));
+    CHECK(lua.contains("---@param by integer\n---@return integer\nfunction forge_service_counter.bump(by) end"));
+    CHECK(lua.contains("---@return string\nfunction forge_service_counter.name() end"));
+    CHECK(lua.contains("---@param ... integer|number|boolean|string\nfunction forge_service_counter.log(...) end"));
+    CHECK(lua.contains("---@param self boolean\n---@return boolean\nfunction forge_service_counter.type(self) end"));
+    CHECK(lua.contains("---`words.half` (callable from workers)"));
+    // Keywords: renamed parameters, bracketed methods and services.
+    CHECK(lua.contains(
+        "---@param end_ integer\n---@return integer\nforge_service_words[\"until\"] = function(end_) end"));
+    CHECK(lua.contains("function forge_service_string.half(x) end"));
+    CHECK(lua.contains("---@class forge.service\n---@field counter forge.service.counter\n"));
+    CHECK(lua.contains("---@field string forge.service.string\n"));
+    CHECK(lua.contains("---@field [\"end\"] forge.service.end\n"));
+    CHECK_FALSE(lua.contains("\ncounter = {}"));
 }
 
 namespace {
@@ -109,7 +112,8 @@ TEST_CASE("Lua definitions of structured types")
                          [](forge::registrar& r) { r.service<pins>("pins").method<&pins::near>("near", {"key"}); });
     const std::string lua = forge::lua_definitions(registry);
     CHECK(lua.contains("---@class forge.record.pin\n---@field lat number\n---@field label string?\n"));
-    CHECK(lua.contains("---@param key string\n---@return (forge.record.pin?)[]\nfunction pins.near(key) end"));
+    CHECK(lua.contains(
+        "---@param key string\n---@return (forge.record.pin?)[]\nfunction forge_service_pins.near(key) end"));
 }
 
 TEST_CASE("Rust bindings of structured types")

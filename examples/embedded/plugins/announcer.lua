@@ -1,7 +1,7 @@
 -- A Lua plugin next to the Rust ones: it calls the same services, under the
 -- same sandbox, and hears what the Rust greeter emits (events cross languages).
-local console = require "console"
-local text = require "text"
+local console <const> = forge.service.console
+local text <const> = forge.service.text
 
 ---@type forge.plugin
 local plugin = { tasks = {} }

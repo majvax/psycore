@@ -1,5 +1,9 @@
 -- A Lua plugin using the store library: kv_t and counter_t (classes) and text
 -- (a namespace), all bound by reflection, all called as plain Lua functions.
+local kv <const> = forge.service.kv
+local counter <const> = forge.service.counter
+local text <const> = forge.service.text
+
 local plugin = {}
 
 local function call(index)

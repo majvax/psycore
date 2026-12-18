@@ -1,6 +1,10 @@
 -- Loot: appraises what monsters drop on a worker thread, then hands the gold
 -- to the hero. The host's errors are Lua errors: pcall catches them.
 
+local log <const> = forge.service.log
+local hero <const> = forge.service.hero
+local items <const> = forge.service.items
+
 ---@type forge.plugin
 local plugin = { tasks = {} }
 

@@ -54,13 +54,6 @@ std::string lua_type(const type_table& types, type_ref type)
     }
 }
 
-// A service the plugin reaches as a global (and with require), rather than
-// only as forge.services.<name>.
-bool lua_global(std::string_view name)
-{
-    return !detail::lua_reserved_global(name) && !lua_keyword(name);
-}
-
 void lua_method(std::string& out, const type_table& types, std::string_view table, const Service& service,
                 const Method& method)
 {
@@ -112,23 +105,23 @@ std::string lua_definitions(const Registry& registry)
         }
         out += "\n";
     }
+    // Each service: a class, described on a local table (plugins reach it as
+    // forge.service.<name>, never as a global).
     std::string fields;
     for (const Service& service : registry.services()) {
-        const std::string cls = std::format("forge.services.{}", service.name);
-        const bool global = lua_global(service.name);
-        // A global, or (when its name is taken by Lua) a local only forge.services reaches.
-        const std::string table = global ? service.name : std::format("forge_service_{}", service.name);
-        std::format_to(o, "---Service `{}` (library `{}`){}.\n---@class {}\n{}{} = {{}}\n\n", service.name,
-                       service.library,
-                       global ? std::format(", also `require(\"{}\")`", service.name) : " (only as forge.services)",
-                       cls, global ? "" : "local ", table);
+        const std::string cls = std::format("forge.service.{}", service.name);
+        const std::string table = std::format("forge_service_{}", service.name);
+        std::format_to(o, "---Service `{}` (library `{}`): `forge.service.{}`.\n---@class {}\nlocal {} = {{}}\n\n",
+                       service.name, service.library, service.name, cls, table);
         for (const Method& method : service.methods) {
             lua_method(out, types, table, service, method);
         }
-        std::format_to(std::back_inserter(fields), "---@field {} {}\n", service.name, cls);
+        // Services named like Lua keywords are reached with brackets.
+        std::format_to(std::back_inserter(fields), "---@field {} {}\n",
+                       lua_keyword(service.name) ? std::format("[\"{}\"]", service.name) : service.name, cls);
     }
     if (!fields.empty()) {
-        std::format_to(o, "---@class forge.services\n{}", fields);
+        std::format_to(o, "---@class forge.service\n{}", fields);
     }
     // Events: the name of each (forge.event_name), and overloads of
     // forge.events.on and forge.events.emit typed by it.

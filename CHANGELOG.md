@@ -71,6 +71,16 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   and arguments, and `plugin_host::worker_event` is gone.
 - Schema version 3: `events`. Versions 1 and 2 are still read.
 
+- Lua: services are only reached through `forge.service.<name>` (formerly
+  `forge.services`). They are no longer globals, and `require` no longer
+  loads them. `forge.service`, the service tables and the `forge` tables are
+  read-only, and an unknown name raises a `forge.error` (`not_found`, or
+  `denied` for a service the plugin may not use) instead of giving `nil`.
+  Colon calls (`scores:add(...)`) raise instead of being accepted.
+- Lua: strict globals, on by default (`Config::lua.strict_globals`): reading
+  an undeclared global raises, and only the chunk's top level declares new
+  ones.
+
 ### Added
 
 - Typed events and tasks. Host handlers get typed arguments

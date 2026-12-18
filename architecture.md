@@ -934,9 +934,12 @@ states, which move to phase 5 with `Runtime::discover`. See CHANGELOG.md)
 - Done when: the examples contain no event switch and no string-encoded worker
   input.
 
-**Phase 4: Strict Lua surface**
+**Phase 4: Strict Lua surface** (done 2026-12-18. See CHANGELOG.md)
 - `forge.service`, strict globals, read-only service tables, no colon calls,
   errors for unknown names, `forge.error` values. Update the LuaLS definitions.
+  (done: the tables are proxies, since Lua only calls `__newindex` for missing
+  keys; the `forge` tables are strict too; `forge.error` values came with
+  phase 2.)
 - Can run in parallel with phase 3.
 
 **Phase 5: Manifest and packages**

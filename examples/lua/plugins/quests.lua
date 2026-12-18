@@ -2,6 +2,9 @@
 -- It calls the host's services, emits events of its own, and answers a custom
 -- hook the host calls (report).
 
+local log <const> = forge.service.log
+local hero <const> = forge.service.hero
+
 ---@type forge.plugin
 local plugin = {}
 

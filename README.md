@@ -53,6 +53,7 @@ impl Plugin for MyPlugin {}           // on_load, on_unload: optional
 The same in Lua, as a plain `.lua` file:
 
 ```lua
+local scores <const> = forge.service.scores   -- a misspelled name is an error, not a nil
 local plugin = {}
 
 function plugin.on_load()

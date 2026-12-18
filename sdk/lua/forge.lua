@@ -4,12 +4,13 @@
 -- (forge::write_lua_definitions, forge-bindgen --lua), to Lua.workspace.library.
 -- See docs/lua.md.
 
----The host: events, tasks and logging. Also `require("forge")`.
+---The host: services, events, tasks and logging. Also `require("forge")`.
+---Read-only: an unknown field raises a forge.error.
 ---@class forge
 ---@field name string The plugin's name (its file's stem).
 ---@field worker boolean Whether this state is a worker's (see forge.tasks).
 ---@field version string Forge's version.
----@field services forge.services Every service this plugin may call, by name.
+---@field service forge.service The services this plugin may call, by name: `local scores <const> = forge.service.scores`.
 ---@field errors forge.errors The codes of forge.error values.
 ---@field events forge.events
 ---@field tasks forge.tasks
@@ -95,8 +96,11 @@ function task:then_(continuation) end
 ---@param ... any
 function forge.log(level, ...) end
 
----The services this plugin may call (Config::allow_service), by name.
----@class forge.services
+---The services this plugin may call (Config::allow_service), by name. An
+---unknown name raises a forge.error (not_found; denied for a service the
+---plugin may not use); `rawget(forge.service, name)` tests for one. Read-only,
+---like each service's table; call methods with a dot, never a colon.
+---@class forge.service
 
 ---What a plugin's chunk returns: its hooks, all optional. A hook returns
 ---nothing or true (success), false and a message (failure), or an integer

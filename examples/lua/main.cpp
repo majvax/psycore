@@ -111,6 +111,7 @@ void register_game(forge::registrar& r, hero_state& hero)
 // A plugin needs no file: this one comes from a string, and listens to
 // another plugin's event.
 constexpr std::string_view inline_plugin = R"lua(
+    local log <const> = forge.service.log
     forge.events.on("quests.completed", function(quest, reward)
         log.print("hear ye! the hero completed '", quest, "' for ", reward, " gold")
     end)

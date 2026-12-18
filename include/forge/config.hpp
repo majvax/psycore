@@ -64,6 +64,14 @@ struct Config {
     // load. Null: every service is allowed.
     std::function<bool(std::string_view plugin, std::string_view service)> allow_service;
 
+    // Lua plugins (docs/lua.md).
+    struct lua_options {
+        // Reading a global the plugin never declared raises an error, and
+        // only the chunk's top level declares new globals (`x = nil` too):
+        // a misspelled name is an error, not a nil.
+        bool strict_globals = true;
+    } lua;
+
     // Diagnostics. Null: warnings and errors go to stderr.
     log_sink log;
 };

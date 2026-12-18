@@ -149,14 +149,14 @@ TEST_CASE("lua: plugins call services with scalars, strings and variadic argumen
 {
     lua_fixture f;
     f.runtime.load_plugin("lua", "p", R"lua(
-        local probe = require "probe"
+        local probe <const> = forge.service.probe
         local plugin = {}
         function plugin.on_load()
             probe.record(probe.add(40, 2))
             probe.record(probe.twice(21))
             probe.record(probe.count(1, "two", true, 4.5))
-            probe:record(7)                                   -- colon calls work too
-            forge.services.probe.record(probe.even(4) and 1 or 0)
+            probe.record(7)
+            forge.service.probe.record(probe.even(4) and 1 or 0)
             probe.take(probe.echo("hello") .. probe.kinds(1, 2.5, false, "s") .. probe.half(3))
         end
         return plugin
@@ -172,7 +172,7 @@ TEST_CASE("lua: plugins call services with scalars, strings and variadic argumen
 TEST_CASE("lua: wrong calls and service exceptions are Lua errors the plugin can catch")
 {
     lua_fixture f;
-    f.runtime.load_plugin("lua", "p", R"lua(
+    f.runtime.load_plugin("lua", "p", R"lua(local probe <const> = forge.service.probe
         local function err(fn, ...)
             local ok, e = pcall(fn, ...)
             assert(not ok)
@@ -240,7 +240,7 @@ TEST_CASE("lua: the sandbox has no files, processes, native code, bytecode or de
     f.runtime.load_plugin("lua", "p", R"lua(
         local missing = {}
         for _, name in ipairs({"io", "os", "debug", "package", "dofile", "loadfile"}) do
-            if _G[name] ~= nil then missing[#missing + 1] = name end
+            if rawget(_G, name) ~= nil then missing[#missing + 1] = name end
         end
         assert(string.dump == nil, "string.dump")
         assert(not pcall(require, "io"), "require io")
@@ -384,7 +384,7 @@ TEST_CASE("lua: memory is limited per plugin")
 TEST_CASE("lua: events go both ways, to the handlers plugins subscribe")
 {
     lua_fixture f;
-    f.runtime.load_plugin("lua", "p", R"lua(
+    f.runtime.load_plugin("lua", "p", R"lua(local probe <const> = forge.service.probe
         local plugin = {}
         local first
         function plugin.on_load()
@@ -483,7 +483,7 @@ TEST_CASE("lua: tasks run in their own state, with only any-thread services")
     forge::Config config = lua_fixture::quiet();
     config.worker_threads = 1;
     lua_fixture f(config);
-    f.runtime.load_plugin("lua", "w", R"lua(
+    f.runtime.load_plugin("lua", "w", R"lua(local probe <const> = forge.service.probe
         local plugin = { tasks = {} }
         assert(not pcall(forge.tasks.spawn, "work", "x", {})) -- not while loading
 
@@ -537,17 +537,19 @@ TEST_CASE("lua: plugins only see the services they may use")
     config.allow_service = [](std::string_view plugin, std::string_view) { return plugin != "denied"; };
     lua_fixture f(config);
     f.runtime.load_plugin("lua", "denied", R"lua(
-        assert(probe == nil and forge.services.probe == nil)
+        local ok, e = pcall(function() return forge.service.probe end)
+        assert(not ok and e.code == forge.errors.denied, tostring(e))
+        assert(tostring(e):find("service 'probe' is not available to plugin denied"), tostring(e))
         assert(not pcall(require, "probe"))
     )lua");
-    f.runtime.load_plugin("lua", "allowed", "assert(probe ~= nil)");
+    f.runtime.load_plugin("lua", "allowed", "assert(forge.service.probe.twice(2) == 4)");
     CHECK(f.runtime.plugins() == std::vector<std::string>{"denied", "allowed"});
 }
 
 TEST_CASE("lua: a plugin is never re-entered")
 {
     lua_fixture f;
-    f.runtime.load_plugin("lua", "re", R"lua(
+    f.runtime.load_plugin("lua", "re", R"lua(local probe <const> = forge.service.probe
         return {
             go = function() return pcall(probe.reenter) and 0 or 1 end,
             ping = function() return 5 end,
@@ -642,7 +644,8 @@ TEST_CASE("lua: structured values are tables")
 {
     lua_fixture f;
     f.runtime.registry().add_library("shop", register_lua_shop);
-    f.runtime.load_plugin("lua", "p", R"lua(
+    f.runtime.load_plugin("lua", "p",
+                          R"lua(local probe <const> = forge.service.probe local shop <const> = forge.service.shop
         local plugin = {}
         function plugin.on_load()
             probe.record(shop.total({ id = 1, items = { { name = "tea", qty = 2 }, { name = "cake", qty = 3 } },
@@ -667,7 +670,8 @@ TEST_CASE("lua: wrong tables are errors that say where")
 {
     lua_fixture f;
     f.runtime.registry().add_library("shop", register_lua_shop);
-    f.runtime.load_plugin("lua", "p", R"lua(
+    f.runtime.load_plugin("lua", "p",
+                          R"lua(local probe <const> = forge.service.probe local shop <const> = forge.service.shop
         local function try(o) local ok, err = pcall(shop.total, o); probe.take(tostring(err)) end
         return {
             missing  = function() try({ id = 1, items = { { name = "tea" } }, blob = "" }) end,
@@ -697,7 +701,8 @@ TEST_CASE("lua: structured values are bounded")
     c.limits.max_value_depth = 2;
     lua_fixture f(c);
     f.runtime.registry().add_library("shop", register_lua_shop);
-    f.runtime.load_plugin("lua", "p", R"lua(
+    f.runtime.load_plugin("lua", "p",
+                          R"lua(local probe <const> = forge.service.probe local shop <const> = forge.service.shop
         local function try(o) local ok, err = pcall(shop.total, o); probe.take(tostring(err)) end
         return {
             big  = function() try({ id = 1, items = {}, blob = string.rep("x", 300) }) end,
@@ -743,7 +748,8 @@ TEST_CASE("lua: a std::expected is its value, or a raised forge.error with its c
     f.runtime.registry().add_library("users", [](forge::registrar& r) {
         r.service<lua_users>("users").method<&lua_users::list>("list", {"n"}).method<&lua_users::clear>("clear");
     });
-    f.runtime.load_plugin("lua", "p", R"lua(
+    f.runtime.load_plugin("lua", "p",
+                          R"lua(local probe <const> = forge.service.probe local users <const> = forge.service.users
         local plugin = {}
         function plugin.on_load()
             local page = users.list(2)
@@ -767,6 +773,86 @@ TEST_CASE("lua: a std::expected is its value, or a raised forge.error with its c
     CHECK(f.state.taken == "no such page|no such page"); // called by pcall itself: no position
     // Uncaught, it fails the hook with its text.
     CHECK(f.failure("p", "uncaught").ends_with("p.lua:17: no such page"));
+}
+
+TEST_CASE("lua: services are reached through forge.service only, which is strict")
+{
+    lua_fixture f;
+    f.runtime.registry().add_library("shop", register_lua_shop);
+    f.runtime.load_plugin("lua", "p", R"lua(
+        local probe <const> = forge.service.probe
+        local function fails(code, text, fn, ...)
+            local ok, e = pcall(fn, ...)
+            assert(not ok, "no error: " .. text)
+            assert(e.code == code, ("code %s: %s"):format(e.code, tostring(e)))
+            assert(tostring(e):find(text, 1, true), tostring(e))
+        end
+        local errors <const> = forge.errors
+        -- No globals, no require; the tables are proxies (rawget finds nothing).
+        assert(rawget(_G, "probe") == nil and rawget(forge.service, "probe") == nil)
+        assert(not pcall(require, "probe"))
+        -- Unknown names raise, as do the old forge.services and misspellings.
+        fails(errors.not_found, "unknown service 'prob'", function() return forge.service.prob end)
+        fails(errors.not_found, "unknown method 'probe.ad'", function() return probe.ad end)
+        fails(errors.not_found, "unknown field 'forge.services'", function() return forge.services end)
+        fails(errors.not_found, "unknown field 'forge.events.onn'", function() return forge.events.onn end)
+        fails(errors.not_found, "unknown field 'forge.errors.notfound'", function() return errors.notfound end)
+        -- Read-only, with locked metatables.
+        fails(errors.denied, "forge.service.probe is read-only", function() probe.add = print end)
+        fails(errors.denied, "forge.service is read-only", function() forge.service.x = {} end)
+        fails(errors.denied, "forge is read-only", function() forge.extra = 1 end)
+        assert(getmetatable(probe) == false and getmetatable(forge.service) == false)
+        assert(not pcall(setmetatable, probe, nil))
+        -- Colon calls are refused, with the right call in the message.
+        fails(errors.invalid_argument, "call it with a dot, probe.record(...), not with a colon",
+              function() probe:record(1) end)
+        -- pairs lists what there is.
+        local names = {}
+        for name in pairs(forge.service) do names[#names + 1] = name end
+        table.sort(names)
+        probe.take(table.concat(names, ","))
+    )lua");
+    CHECK(f.state.taken == "probe,shop");
+}
+
+TEST_CASE("lua: strict globals")
+{
+    lua_fixture f;
+    f.runtime.load_plugin("lua", "p", R"lua(
+        counter = 0          -- declared by the top level
+        maybe = nil          -- declared too, as nil
+        local plugin = {}
+        function plugin.bump() counter = counter + 1 return counter end
+        function plugin.read_maybe() return maybe == nil end
+        function plugin.typo() return countr end
+        function plugin.create() created = 1 end
+        function plugin.via_rawset() rawset(_G, "created", 2) return created end
+        return plugin
+    )lua");
+    CHECK(f.runtime.call("p", "bump") == 1);
+    CHECK(f.runtime.call("p", "bump") == 2);
+    CHECK(f.runtime.call("p", "read_maybe") == 0); // true: success
+    CHECK(f.failure("p", "typo").contains("p.lua:7: undefined global 'countr'"));
+    CHECK(f.failure("p", "create").contains("p.lua:8: assignment to undeclared global 'created'"));
+    // rawset is the way around it, on purpose.
+    CHECK(f.runtime.call("p", "via_rawset") == 2);
+
+    // Undefined globals at the top level fail the load, with their line.
+    CHECK(f.failure_to_load("local x = 1\nprint(undefined_thing)").contains("failing.lua:2: undefined global"));
+    // The standard globals and forge are all there, and the metatable is locked.
+    f.runtime.load_plugin("lua", "std", R"lua(
+        assert(type(string) == "table" and type(forge) == "table" and type(print) == "function")
+        assert(getmetatable(_G) == false)
+    )lua");
+
+    // Config::lua.strict_globals off: globals are free, and nil when undefined.
+    forge::Config config = lua_fixture::quiet();
+    config.lua.strict_globals = false;
+    lua_fixture loose(config);
+    loose.runtime.load_plugin("lua", "p", R"lua(
+        return { go = function() created = undefined_thing return created == nil end }
+    )lua");
+    CHECK(loose.runtime.call("p", "go") == 0);
 }
 
 #else

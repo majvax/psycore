@@ -4,7 +4,6 @@
 #include <forge/version.hpp>
 
 #include "backends/lua/backend.hpp"
-#include "backends/lua/names.hpp"
 #include "backends/lua/vm/lua.hpp"
 #include "kernel/log_util.hpp"
 
@@ -791,8 +790,13 @@ int call_method(lua_State* L)
     const Limits& limits = s.plugin->limits();
     const Signature& sig = method.signature;
 
-    // service:method(...) works as well as service.method(...).
-    const int first = lua_rawequal(L, 1, lua_upvalueindex(3)) != 0 ? 2 : 1;
+    // service:method(...) would pass the service table as the first argument.
+    if (lua_rawequal(L, 1, lua_upvalueindex(3)) != 0) {
+        return raise_error(
+            L, FORGE_ERROR_INVALID_ARGUMENT,
+            std::format("{}: call it with a dot, {}.{}(...), not with a colon", where, service.name, method.name));
+    }
+    const int first = 1;
     std::vector<forge_value> args;
     std::deque<std::string> storage; // encoded arguments
     // Errors converting the arguments are forge.errors (invalid_argument).
@@ -843,33 +847,195 @@ int call_method(lua_State* L)
     return 1;
 }
 
-// forge.services, the service globals and their require entries. Leaves
-// nothing on the stack.
+// ---------------------------------------------------------------- strict tables
+
+// The text of key `idx` in an error message.
+std::string key_text(lua_State* L, int idx)
+{
+    if (lua_type(L, idx) == LUA_TSTRING) {
+        return lua_tostring(L, idx);
+    }
+    return std::format("({})", luaL_typename(L, idx));
+}
+
+// A locked table is an empty proxy whose metatable reads the real table
+// (upvalue 1 of its metamethods): Lua only calls __newindex for keys a table
+// doesn't have, so a table can't make its own keys read-only.
+
+// __index of a locked table: upvalue 2 is what an unknown key is ("unknown
+// method 'scores."), the key and a quote follow.
+int locked_index(lua_State* L)
+{
+    lua_pushvalue(L, 2);
+    if (lua_rawget(L, lua_upvalueindex(1)) != LUA_TNIL) {
+        return 1;
+    }
+    return raise_error(L, FORGE_ERROR_NOT_FOUND,
+                       std::format("{}{}'", lua_tostring(L, lua_upvalueindex(2)), key_text(L, 2)));
+}
+
+// __newindex of a locked table: upvalue 2 is its name.
+int locked_newindex(lua_State* L)
+{
+    return raise_error(
+        L, FORGE_ERROR_DENIED,
+        std::format("{} is read-only (setting '{}')", lua_tostring(L, lua_upvalueindex(2)), key_text(L, 2)));
+}
+
+// __pairs of a locked table: the real table's (upvalue 2: next).
+int locked_pairs(lua_State* L)
+{
+    lua_pushvalue(L, lua_upvalueindex(2));
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_pushnil(L);
+    return 3;
+}
+
+// __index of forge.service: an unknown service, or one the plugin may not use.
+int service_index(lua_State* L)
+{
+    lua_pushvalue(L, 2);
+    if (lua_rawget(L, lua_upvalueindex(1)) != LUA_TNIL) {
+        return 1;
+    }
+    const state& s = state_of(L);
+    const std::string name = key_text(L, 2);
+    if (lua_type(L, 2) == LUA_TSTRING && s.plugin->owner().registry().find(name) != nullptr) {
+        return raise_error(
+            L, FORGE_ERROR_DENIED,
+            std::format("service '{}' is not available to plugin {} (Config::allow_service)", name, s.plugin->name()));
+    }
+    return raise_error(L, FORGE_ERROR_NOT_FOUND, std::format("unknown service '{}'", name));
+}
+
+// Replaces the table on top of the stack with a locked proxy of it: reading a
+// key it doesn't have raises a not_found forge.error ("<unknown><key>'"),
+// writing raises "<name> is read-only", pairs lists it, and the metatable
+// can't be read or changed. `index` replaces the __index (upvalue 1: the
+// table).
+void lock_table(lua_State* L, std::string_view unknown, std::string_view name, lua_CFunction index = nullptr)
+{
+    const int real = lua_gettop(L);
+    lua_newtable(L); // the proxy
+    lua_createtable(L, 0, 4);
+    lua_pushvalue(L, real);
+    if (index != nullptr) {
+        lua_pushcclosure(L, index, 1);
+    } else {
+        lua_pushlstring(L, unknown.data(), unknown.size());
+        lua_pushcclosure(L, &guarded<locked_index>, 2);
+    }
+    lua_setfield(L, -2, "__index");
+    lua_pushvalue(L, real);
+    lua_pushlstring(L, name.data(), name.size());
+    lua_pushcclosure(L, &guarded<locked_newindex>, 2);
+    lua_setfield(L, -2, "__newindex");
+    lua_pushvalue(L, real);
+    lua_getglobal(L, "next"); // the base library's, before any plugin code
+    lua_pushcclosure(L, &guarded<locked_pairs>, 2);
+    lua_setfield(L, -2, "__pairs");
+    lua_pushboolean(L, 0);
+    lua_setfield(L, -2, "__metatable");
+    lua_setmetatable(L, -2);
+    lua_replace(L, real);
+}
+
+// forge.service: the services the plugin may use, and nothing else (no
+// globals, no require); then forge is locked. Leaves nothing on the stack.
 void open_services(lua_State* L, const std::vector<const Service*>& services)
 {
     lua_getglobal(L, "forge");
-    lua_getfield(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
-    lua_createtable(L, 0, static_cast<int>(services.size())); // forge.services
+    lua_createtable(L, 0, static_cast<int>(services.size())); // forge.service
     for (const Service* service : services) {
         lua_createtable(L, 0, static_cast<int>(service->methods.size()));
         const int table = lua_gettop(L);
         for (const Method& method : service->methods) {
             lua_pushlightuserdata(L, const_cast<Service*>(service)); // NOLINT: only read back as const
             lua_pushlightuserdata(L, const_cast<Method*>(&method)); // NOLINT: only read back as const
-            lua_pushvalue(L, table);
+            lua_pushnil(L); // the proxy, below
             lua_pushcclosure(L, &guarded<call_method>, 3);
             lua_setfield(L, table, method.name.c_str());
         }
-        if (!lua_reserved_global(service->name) && !lua_keyword(service->name)) {
+        lock_table(L, std::format("unknown method '{}.", service->name),
+                   std::format("forge.service.{}", service->name));
+        // Each method knows the table plugins hold, to refuse colon calls.
+        lua_getmetatable(L, table);
+        lua_getfield(L, -1, "__index");
+        lua_getupvalue(L, -1, 1); // the real table
+        lua_pushnil(L);
+        while (lua_next(L, -2) != 0) {
             lua_pushvalue(L, table);
-            lua_setglobal(L, service->name.c_str());
-            lua_pushvalue(L, table);
-            lua_setfield(L, -4, service->name.c_str()); // package.loaded
+            lua_setupvalue(L, -2, 3);
+            lua_pop(L, 1);
         }
-        lua_setfield(L, -2, service->name.c_str()); // forge.services
+        lua_pop(L, 3);
+        lua_setfield(L, -2, service->name.c_str());
     }
-    lua_setfield(L, -3, "services");
+    lock_table(L, "", "forge.service", &guarded<service_index>);
+    lua_setfield(L, -2, "service");
+    lock_table(L, "unknown field 'forge.", "forge");
+    lua_pushvalue(L, -1);
+    lua_setglobal(L, "forge");
+    lua_getfield(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
+    lua_pushvalue(L, -2);
+    lua_setfield(L, -2, "forge");
     lua_pop(L, 2);
+}
+
+// ---------------------------------------------------------------- strict globals
+
+// Registry field: the globals the chunk's top level declared, even as nil.
+constexpr const char* declared_key = "forge.declared";
+
+// __index of the globals: only declared ones read as nil.
+int strict_index(lua_State* L)
+{
+    lua_getfield(L, LUA_REGISTRYINDEX, declared_key);
+    lua_pushvalue(L, 2);
+    if (lua_rawget(L, -2) != LUA_TNIL) {
+        return 0;
+    }
+    return raise(L, std::format("undefined global '{}' (Config::lua.strict_globals)", key_text(L, 2)));
+}
+
+// __newindex of the globals: new globals come from the chunk's top level only.
+int strict_newindex(lua_State* L)
+{
+    lua_getfield(L, LUA_REGISTRYINDEX, declared_key);
+    lua_pushvalue(L, 2);
+    if (lua_rawget(L, -2) == LUA_TNIL) {
+        lua_Debug ar{};
+        if (lua_getstack(L, 1, &ar) != 0 && lua_getinfo(L, "S", &ar) != 0 && std::string_view(ar.what) != "main"
+            && std::string_view(ar.what) != "C") {
+            return raise(L, std::format("assignment to undeclared global '{}': make it local, or declare it at "
+                                        "the top level of the chunk (Config::lua.strict_globals)",
+                                        key_text(L, 2)));
+        }
+        lua_pushvalue(L, 2);
+        lua_pushboolean(L, 1);
+        lua_rawset(L, -4);
+    }
+    lua_settop(L, 3);
+    lua_rawset(L, 1);
+    return 0;
+}
+
+// Strict globals: reading one that was never declared raises, and only the
+// chunk's top level declares new ones. Everything already there is declared.
+void strict_globals(lua_State* L)
+{
+    lua_newtable(L);
+    lua_setfield(L, LUA_REGISTRYINDEX, declared_key);
+    lua_pushglobaltable(L);
+    lua_createtable(L, 0, 3);
+    lua_pushcfunction(L, &guarded<strict_index>);
+    lua_setfield(L, -2, "__index");
+    lua_pushcfunction(L, &guarded<strict_newindex>);
+    lua_setfield(L, -2, "__newindex");
+    lua_pushboolean(L, 0);
+    lua_setfield(L, -2, "__metatable");
+    lua_setmetatable(L, -2);
+    lua_pop(L, 1);
 }
 
 // ---------------------------------------------------------------- the forge module
@@ -1230,14 +1396,14 @@ int forge_log(lua_State* L)
     return 0;
 }
 
-// require(name): a standard library, "forge", or a service it may use.
+// require(name): a standard library, or "forge".
 int forge_require(lua_State* L)
 {
     const char* name = luaL_checkstring(L, 1);
     lua_getfield(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
     if (lua_getfield(L, -1, name) == LUA_TNIL) {
-        return raise(L, std::format("module '{}' not found (plugins can require the standard libraries, 'forge' "
-                                    "and the services they may use)",
+        return raise(L, std::format("module '{}' not found (plugins can require the standard libraries and "
+                                    "'forge'; services are forge.service.<name>)",
                                     name));
     }
     return 1;
@@ -1390,6 +1556,7 @@ void open_libraries(lua_State* L, state& s)
         lua_pushinteger(L, code);
         lua_setfield(L, -2, name);
     }
+    lock_table(L, "unknown field 'forge.errors.", "forge.errors");
     lua_setfield(L, -2, "errors");
     // forge.events and forge.tasks.
     static const std::array<luaL_Reg, 3> event_functions{{
@@ -1403,9 +1570,11 @@ void open_libraries(lua_State* L, state& s)
     }};
     lua_createtable(L, 0, static_cast<int>(event_functions.size()));
     luaL_setfuncs(L, event_functions.data(), 0);
+    lock_table(L, "unknown field 'forge.events.", "forge.events");
     lua_setfield(L, -2, "events");
     lua_createtable(L, 0, static_cast<int>(task_functions.size()));
     luaL_setfuncs(L, task_functions.data(), 0);
+    lock_table(L, "unknown field 'forge.tasks.", "forge.tasks");
     lua_setfield(L, -2, "tasks");
     lua_pushstring(L, s.plugin->name().c_str());
     lua_setfield(L, -2, "name");
@@ -1413,6 +1582,7 @@ void open_libraries(lua_State* L, state& s)
     lua_setfield(L, -2, "worker");
     lua_pushliteral(L, FORGE_VERSION_STRING);
     lua_setfield(L, -2, "version");
+    // forge.service, then the lock: open_services.
     lua_getfield(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
     lua_pushvalue(L, -2);
     lua_setfield(L, -2, "forge");
@@ -1474,6 +1644,9 @@ std::unique_ptr<state> lua_plugin::open(bool worker)
     const int status = protect(s->L, [&](lua_State* L) {
         open_libraries(L, *s);
         open_services(L, allowed_);
+        if (host_.config().lua.strict_globals) {
+            strict_globals(L);
+        }
         if (luaL_loadbufferx(L, source_.data(), source_.size(), chunkname.c_str(), "t") != LUA_OK) {
             lua_error(L); // the syntax error
         }
