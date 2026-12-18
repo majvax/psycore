@@ -1,14 +1,15 @@
 // Lua plugins: a tiny dungeon whose rules are scripted in Lua.
 //
 // The host owns the game (a hero, monsters killed each turn) and exposes it as
-// services. Plugins in plugins/*.lua react to the game's events: no build
-// step, no Rust, and each runs in its own sandboxed Lua state.
+// services. Plugins, packages in plugins/<id>/ (a main.lua and a forge.toml
+// saying what it uses and emits), react to the game's events: no build step,
+// no Rust, and each runs in its own sandboxed Lua state.
 //
-//   quests.lua  keeps state between events, rewards the hero, emits events,
-//               answers a custom hook the host calls
-//   loot.lua    appraises loot in tasks on worker threads, handles a service's errors
-//   sloppy.lua  misbehaves on purpose: the sandbox contains it
-//   (inline)    a plugin loaded from a string, listening to another plugin
+//   example.quests  keeps state between events, rewards the hero, emits
+//                   events, answers a custom hook the host calls
+//   example.loot    appraises loot in tasks on worker threads, handles a service's errors
+//   example.sloppy  misbehaves on purpose: the sandbox contains it
+//   herald          a plugin loaded from a string, listening to another plugin
 //
 //   forge-example-lua [plugin_dir]                    run
 //   forge-example-lua --lua-definitions <out.lua>     write the services' definitions (for LuaLS)
@@ -76,8 +77,7 @@ namespace FORGE_SERVICE FORGE_ANY_THREAD items {
 
 std::string name(int32_t level)
 {
-    static constexpr std::array<std::string_view, 4> names{"bent spoon", "rusty dagger", "silver ring",
-                                                           "dragon scale"};
+    static constexpr std::array<std::string_view, 4> names{"bent spoon", "rusty dagger", "silver ring", "dragon scale"};
     return std::string(names.at(static_cast<size_t>(std::clamp(level, 0, 3))));
 }
 
@@ -86,10 +86,10 @@ int32_t value(int32_t level)
     return level * 15; // level 0: worthless
 }
 
-} // namespace FORGE_SERVICE FORGE_ANY_THREAD items
+} // namespace FORGE_SERVICEFORGE_ANY_THREAD items
 
-// The game's events, and the plugins' (declared by the host until plugins
-// declare their own): plugins' handlers get their arguments, checked.
+// The game's events, which it declares, and the plugins', which their
+// manifests declare (forge.toml): handlers get their arguments, checked.
 inline constexpr forge::event<int64_t> tick{"game.tick", {"turn"}};
 inline constexpr forge::event<std::string_view, int32_t> kill{"game.kill", {"monster", "level"}};
 inline constexpr forge::event<std::string_view, int64_t> quest_completed{"quests.completed", {"quest", "reward"}};
@@ -104,12 +104,10 @@ void register_game(forge::registrar& r, hero_state& hero)
     FORGE_BIND_ANNOTATED(r); // whatever is annotated FORGE_SERVICE: items
     r.event(tick);
     r.event(kill);
-    r.event(quest_completed);
-    r.event(loot_collected);
 }
 
-// A plugin needs no file: this one comes from a string, and listens to
-// another plugin's event.
+// A plugin needs no package: this one, trusted, comes from a string (and has
+// no manifest), and listens to another plugin's event.
 constexpr std::string_view inline_plugin = R"lua(
     local log <const> = forge.service.log
     forge.events.on("quests.completed", function(quest, reward)
@@ -143,10 +141,6 @@ int main(int argc, char** argv)
     config.limits.call_timeout = std::chrono::milliseconds(100); // per call into a plugin
     config.limits.max_memory_bytes = 8ull << 20; // 8 MiB per Lua state
     config.worker_threads = 2;
-    config.development_mode = true; // the plugins are bare files, as local.<name>
-    config.allow_service = [](std::string_view plugin, std::string_view service) {
-        return plugin != "local.sloppy" || service == "log"; // sloppy may only print
-    };
 
     forge::Runtime runtime(config);
     if (!runtime.supports("lua")) {
@@ -155,7 +149,13 @@ int main(int argc, char** argv)
     }
     runtime.registry().add_library("game", [&](forge::registrar& r) { register_game(r, hero); });
 
-    // The host hears plugins' events too.
+    // Each plugin is a package: its manifest says which services it may
+    // import (sloppy: only log) and which events it emits.
+    std::println("[host] loading Lua plugins from {}", plugin_dir.string());
+    runtime.load_plugins(plugin_dir);
+    runtime.load_plugin("lua", "herald", inline_plugin);
+
+    // The host hears plugins' events too, once their manifests declared them.
     int completed = 0;
     int collected = 0;
     auto on_quest = runtime.events().subscribe(quest_completed, [&](std::string_view, int64_t) { ++completed; });
@@ -163,10 +163,6 @@ int main(int argc, char** argv)
         std::println("[host] loot: {} worth {}", item, value);
         ++collected;
     });
-
-    std::println("[host] loading Lua plugins from {}", plugin_dir.string());
-    runtime.load_plugins(plugin_dir);
-    runtime.load_plugin("lua", "herald", inline_plugin);
     runtime.start();
 
     constexpr std::array<monster, 5> kills{{{"slime", 1}, {"goblin", 2}, {"slime", 1}, {"rat", 0}, {"slime", 1}}};
@@ -188,7 +184,7 @@ int main(int argc, char** argv)
     }
 
     // A custom hook: any function of a plugin's table.
-    const std::optional<int32_t> quests_done = runtime.call("local.quests", "report");
+    const std::optional<int32_t> quests_done = runtime.call("example.quests", "report");
 
     runtime.stop();
     std::println("[host] {} gold, {} quest(s) completed, {} loot collected", hero.gold, completed, collected);

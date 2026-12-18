@@ -30,12 +30,13 @@ forge_add_rust_bindings(libraries_app_bindings
     DEPENDS forge-example-libraries
 )
 
-forge_add_rust_plugin(libraries_hello MANIFEST plugins/hello/Cargo.toml OUTPUT_NAME hello
+# Each plugin is a package: <plugin dir>/<its id>/, with its forge.toml.
+forge_add_rust_plugin(libraries_hello MANIFEST plugins/hello/Cargo.toml PACKAGE plugins/hello/forge.toml
                       SERVICES log libraries_app_bindings)
-forge_add_rust_plugin(libraries_notes MANIFEST plugins/notes/Cargo.toml OUTPUT_NAME notes
+forge_add_rust_plugin(libraries_notes MANIFEST plugins/notes/Cargo.toml PACKAGE plugins/notes/forge.toml
                       SERVICES log store libraries_app_bindings)
 if(FORGE_BACKEND_LUA)
-    forge_add_lua_plugin(libraries_tally SOURCE plugins/tally.lua)
+    forge_add_lua_plugin(libraries_tally SOURCE plugins/tally/main.lua PACKAGE plugins/tally/forge.toml)
 endif()
 
 if(FORGE_BUILD_TESTS)

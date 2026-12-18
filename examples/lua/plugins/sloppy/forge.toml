@@ -1,0 +1,16 @@
+# A plugin that misbehaves on purpose: it may only print.
+manifest_version = 1
+
+[plugin]
+id = "example.sloppy"
+version = "0.1.0"
+
+[runtime]
+type = "lua"
+entrypoint = "main.lua"
+
+[integration]
+services = ["log"]
+
+[integration.events]
+subscribe = ["game.tick"]

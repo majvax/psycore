@@ -1,0 +1,26 @@
+# The greeter's manifest: who it is, what it uses, what it emits.
+manifest_version = 1
+
+[plugin]
+id = "example.greeter"
+version = "0.1.0"
+name = "Greeter"
+description = "Welcomes players, keeps score, and ranks them."
+
+[compatibility]
+forge = "^0.1"
+api = "^1.0"
+
+[runtime]
+type = "wasm"
+entrypoint = "greeter.wasm"
+
+[integration]
+services = ["console", "scores", "text"]   # the only ones it can import
+
+[integration.events]
+subscribe = ["app.player_joined", "app.tick"]
+emit = [
+    { name = "greeter.welcomed", args = ["player: str", "score: i64"] },
+    { name = "greeter.ranked", args = ["players: i64"] },
+]

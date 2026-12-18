@@ -358,6 +358,44 @@ impl<T: codec::Decode + 'static> Pending<T> {
     }
 }
 
+/// Declares an event of the plugin's own: one its manifest declares in
+/// `integration.events.emit`, with the same argument types. Like the events
+/// generated for the host's, it is a unit struct with an `emit` function and
+/// [`Event::on`]:
+///
+/// ```ignore
+/// forge_sdk::event! {
+///     /// A player was welcomed (forge.toml: `{ name = "greeter.welcomed", args = ["player: str", "score: i64"] }`).
+///     pub GreeterWelcomed = "greeter.welcomed"(player: String, score: i64)
+/// }
+///
+/// GreeterWelcomed::emit("ada", 3)?;
+/// ```
+#[macro_export]
+macro_rules! event {
+    ($(#[$meta:meta])* $vis:vis $name:ident = $event:literal ($($arg:ident : $ty:ty),* $(,)?)) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+        $vis struct $name;
+
+        impl $crate::Event for $name {
+            const NAME: &'static str = $event;
+            type Args = ($($ty,)*);
+        }
+
+        impl $name {
+            /// Emits it: delivered to its subscribers at the host's next pump.
+            #[allow(dead_code, clippy::too_many_arguments)]
+            $vis fn emit($($arg: impl $crate::codec::Arg<$ty>),*) -> $crate::Result<()> {
+                #[allow(unused_mut)]
+                let mut args = ::std::vec::Vec::new();
+                $($crate::codec::Arg::<$ty>::encode_arg(&$arg, &mut args);)*
+                $crate::emit_encoded($event, &args)
+            }
+        }
+    };
+}
+
 /// Emits event `name` with `args` (encoded): what the generated `emit`
 /// functions call.
 #[doc(hidden)]
@@ -666,6 +704,34 @@ pub mod codec {
         }
     }
 
+    /// What the `emit` of an [`event!`](crate::event) takes for an argument
+    /// of type `T`: a `T`, a reference to one, or its borrowed form (`&str`
+    /// for a `String`, a slice for a `Vec<T>`).
+    pub trait Arg<T> {
+        /// Appends its encoding, as a `T`, to `out`.
+        fn encode_arg(&self, out: &mut Vec<u8>);
+    }
+    impl<T: Encode> Arg<T> for T {
+        fn encode_arg(&self, out: &mut Vec<u8>) {
+            self.encode(out);
+        }
+    }
+    impl<T: Encode> Arg<T> for &T {
+        fn encode_arg(&self, out: &mut Vec<u8>) {
+            (**self).encode(out);
+        }
+    }
+    impl Arg<String> for &str {
+        fn encode_arg(&self, out: &mut Vec<u8>) {
+            (**self).encode(out);
+        }
+    }
+    impl<T: Encode> Arg<Vec<T>> for &[T] {
+        fn encode_arg(&self, out: &mut Vec<u8>) {
+            (**self).encode(out);
+        }
+    }
+
     // Tuples: an event's or a task's arguments, encoded one after the other
     // (like a record's fields).
     macro_rules! tuples {
@@ -857,7 +923,14 @@ pub mod __private {
         let sub = unsafe { sys::subscribe(E::NAME.as_ptr(), E::NAME.len(), id) };
         if sub < 0 {
             handlers::remove(id);
-            return Err(Error::with_code(crate::code::NOT_FOUND, format!("unknown event '{}'", E::NAME)));
+            return Err(if sub == -2 {
+                Error::with_code(
+                    crate::code::DENIED,
+                    format!("event '{}' is not in the plugin's manifest (integration.events.subscribe)", E::NAME),
+                )
+            } else {
+                Error::with_code(crate::code::NOT_FOUND, format!("unknown event '{}'", E::NAME))
+            });
         }
         Ok(crate::Subscription { id: sub, handler: id })
     }

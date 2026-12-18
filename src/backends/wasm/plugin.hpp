@@ -125,7 +125,8 @@ private:
     };
 
     void define_imports(wasmtime::Linker& linker, bool worker);
-    // forge.subscribe / unsubscribe: the subscription's id, or -1.
+    // forge.subscribe / unsubscribe: the subscription's id, -1 (no such
+    // event) or -2 (not in its manifest).
     int32_t subscribe(std::string_view name, int32_t handler);
     void unsubscribe(int32_t id);
     // Calls forge_dispatch(handler) with `payload`: its result, or INT32_MIN

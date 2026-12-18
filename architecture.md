@@ -956,7 +956,9 @@ states, which move to phase 5 with `Runtime::discover`. See CHANGELOG.md)
   phase 2.)
 - Can run in parallel with phase 3.
 
-**Phase 5: Manifest and packages**
+**Phase 5: Manifest and packages** (done 2026-12-18. The wasm custom section
+`forge.manifest` is left for later, as decided: packages come first. See
+CHANGELOG.md)
 - `forge::manifest` read by glaze from TOML, JSON and YAML (CMake options),
   package directories, the wasm custom section, and development mode.
 - Compatibility (`forge`, `api`), manifest limits (lower only),

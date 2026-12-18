@@ -93,6 +93,17 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
 
 ### Added
 
+- Plugins declare their own events in their manifest
+  (`integration.events.emit`, with the types of their arguments), and the
+  host no longer declares them for them. A plugin with a manifest emits only
+  the events it declares (never the host's or another plugin's) and
+  subscribes only to those it lists (`integration.events.subscribe`): the
+  wasm `subscribe` import returns -2 otherwise, `emit` `DENIED`; Lua raises
+  `denied`. `forge_sdk::event!` declares a plugin's event in Rust, with a
+  typed `emit`.
+- CMake: `PACKAGE <forge.toml>` on `forge_add_rust_plugin` and
+  `forge_add_lua_plugin` writes a package (`<plugin dir>/<plugin.id>/`).
+  Every example plugin is a package.
 - `Runtime::discover(path)`: what a directory or package holds, as
   `forge::plugin_info` (id, type, path, manifest, state, why it is rejected),
   without running anything; `Runtime::load(info)` loads one. Plugin states

@@ -132,11 +132,12 @@ target_link_libraries(app PRIVATE forge::forge)
 
 # Rust plugins, built against the services the app binds.
 forge_add_rust_bindings(app_bindings COMMAND app --rust-bindings DEPENDS app)
-forge_add_rust_plugin(my_plugin MANIFEST plugins/my_plugin/Cargo.toml SERVICES app_bindings)
+forge_add_rust_plugin(my_plugin MANIFEST plugins/my_plugin/Cargo.toml PACKAGE plugins/my_plugin/forge.toml
+                      SERVICES app_bindings)
 
 # Lua plugins, and their editor definitions.
 forge_add_lua_definitions(app_definitions COMMAND app --lua-definitions DEPENDS app)
-forge_add_lua_plugin(my_script SOURCE plugins/my_script.lua)
+forge_add_lua_plugin(my_script SOURCE plugins/my_script/main.lua PACKAGE plugins/my_script/forge.toml)
 ```
 
 Your app writes the bindings of its own services with `forge::write_rust_bindings`
@@ -148,9 +149,9 @@ The CMake functions are documented at the top of [cmake/Forge.cmake](cmake/Forge
 | --- | --- |
 | `forge_add_library(<t> SOURCES ... [LINK ...])` | a shared library of services, plus its Rust bindings and Lua definitions |
 | `forge_add_rust_bindings(<t> COMMAND ...)` | Rust bindings written by your app for the services linked into it |
-| `forge_add_rust_plugin(<t> MANIFEST Cargo.toml [SERVICES ...])` | a Rust plugin built to `.wasm` |
+| `forge_add_rust_plugin(<t> MANIFEST Cargo.toml [PACKAGE forge.toml] [SERVICES ...])` | a Rust plugin built to `.wasm`, as a package |
 | `forge_add_lua_definitions(<t> COMMAND ...)` | Lua definitions (for lua-language-server) written by your app |
-| `forge_add_lua_plugin(<t> SOURCE file.lua)` | a Lua plugin, copied to the plugin directory |
+| `forge_add_lua_plugin(<t> SOURCE file.lua [PACKAGE forge.toml])` | a Lua plugin, copied to the plugin directory as a package |
 
 ### Configuration
 
@@ -178,9 +179,8 @@ config.limits.max_memory_bytes = 32 << 20;                    // per plugin inst
 config.limits.call_timeout = std::chrono::milliseconds(100);  // per call into a plugin
 config.limits.fuel_per_call = 50'000'000;                     // deterministic budget instead
 config.worker_threads = 2;                                    // 0: no workers
-config.allow_service = [](std::string_view plugin, std::string_view service) {
-    return service != "admin" || plugin == "trusted";         // per-plugin permissions
-};
+config.api_version = "2.1.0";                                 // checked against packages' [compatibility]
+config.policy.on_incompatible = [](const forge::manifest&, std::string_view why) { return false; };
 config.log = [](forge::log_level level, std::string_view msg) { /* your logger */ };
 forge::Runtime runtime(config);
 ```
@@ -194,7 +194,8 @@ What a plugin gets:
 - Its own memory: a wasm linear memory, or a Lua state. The host reads and
   writes wasm memory only through bounds-checked copies, and a bad pointer is a
   trap, never a host memory access.
-- The services the host registered, filtered by `Config::allow_service`, and a
+- The services its manifest lists, among those the host registered (and
+  `Config::allow_service` grants), and a
   few `forge` functions (errors, events, tasks). No WASI, and only Lua's safe
   standard libraries: no files, network, clock or environment unless a service
   provides them.

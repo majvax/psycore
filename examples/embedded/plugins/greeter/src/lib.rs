@@ -1,7 +1,17 @@
 //! Welcomes players: keeps score through the host's services, shouts their
 //! name on a worker thread, and tells the host when it is done.
 use forge_sdk::prelude::*;
-use forge_sdk::services::{AppPlayerJoined, AppTick, Entry, GreeterRanked, GreeterWelcomed, console, scores, text};
+use forge_sdk::services::{AppPlayerJoined, AppTick, Entry, console, scores, text};
+
+// The greeter's own events, as its forge.toml declares them.
+forge_sdk::event! {
+    /// A player was welcomed, with their score.
+    pub GreeterWelcomed = "greeter.welcomed"(player: String, score: i64)
+}
+forge_sdk::event! {
+    /// The greeter read the scoreboard.
+    pub GreeterRanked = "greeter.ranked"(players: i64)
+}
 
 #[derive(Default)]
 struct Greeter {

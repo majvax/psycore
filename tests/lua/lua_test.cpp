@@ -410,6 +410,84 @@ TEST_CASE("lua: a manifest lowers the limits and chooses the services")
     CHECK(f.runtime.call("com.example.prober", "probe") == 4);
 }
 
+TEST_CASE("lua: plugins declare their own events in their manifest")
+{
+    lua_fixture f;
+    const auto lua_manifest = [](std::string id) {
+        forge::manifest m;
+        m.plugin = {std::move(id), "1.0.0", {}, {}, {}};
+        m.runtime.type = "lua";
+        m.runtime.entrypoint = "main.lua";
+        return m;
+    };
+
+    forge::manifest crm = lua_manifest("com.example.crm");
+    crm.integration.emit = {{"crm.synced", {{"count", "i64"}, {"names", "list<str>"}}}};
+    f.runtime.load_plugin(crm, R"lua(
+        return {
+            sync = function() forge.events.emit("crm.synced", 3, {"a", "b"}) return 0 end,
+            spoof = function() forge.events.emit("t.ping", 1, "x") return 0 end,
+        }
+    )lua");
+
+    // The host hears it, typed.
+    constexpr forge::event<int64_t, std::vector<std::string>> synced{"crm.synced", {"count", "names"}};
+    int64_t heard = 0;
+    auto sub = f.runtime.events().subscribe(synced, [&](int64_t n, const std::vector<std::string>& names) {
+        heard = n + static_cast<int64_t>(names.size());
+    });
+
+    // So does a plugin that lists it; one that doesn't may not subscribe.
+    forge::manifest listener = lua_manifest("com.example.listener");
+    listener.integration.subscribe = {"crm.synced"};
+    f.runtime.load_plugin(listener, R"lua(
+        local got = 0
+        return {
+            on_load = function() forge.events.on("crm.synced", function(n) got = n end) end,
+            got = function() return got end,
+            other = function() forge.events.on("t.ping", function() end) return 0 end,
+        }
+    )lua");
+    forge::manifest deaf = lua_manifest("com.example.deaf");
+    f.runtime.load_plugin(deaf, R"lua(
+        return { listen = function() forge.events.on("crm.synced", function() end) return 0 end }
+    )lua");
+
+    f.runtime.start();
+    CHECK(f.runtime.call("com.example.crm", "sync") == 0);
+    f.runtime.pump();
+    CHECK(heard == 5);
+    CHECK(f.runtime.call("com.example.listener", "got") == 3);
+    CHECK(f.failure("com.example.listener", "other").contains("does not list event t.ping"));
+    CHECK(f.failure("com.example.deaf", "listen").contains("does not list event crm.synced"));
+    // It emits only what it declares: not the host's events.
+    CHECK(f.failure("com.example.crm", "spoof").contains("does not declare event t.ping"));
+
+    // Nobody else may declare its event, or the host's.
+    forge::manifest thief = lua_manifest("com.example.thief");
+    thief.integration.emit = {{"crm.synced", {{"count", "i64"}}}};
+    CHECK_THROWS_WITH_AS(f.runtime.load_plugin(thief, "return {}"),
+                         doctest::Contains("which is plugin com.example.crm's"), forge::plugin_error);
+    thief.integration.emit = {{"t.ping", {{"n", "i64"}, {"text", "str"}}}};
+    CHECK_THROWS_WITH_AS(f.runtime.load_plugin(thief, "return {}"), doctest::Contains("which is the host's"),
+                         forge::plugin_error);
+    thief.integration.emit = {{"thief.x", {{"p", "point"}}}};
+    CHECK_THROWS_WITH_AS(f.runtime.load_plugin(thief, "return {}"), doctest::Contains("doesn't know"),
+                         forge::plugin_error);
+
+    // Gone with its plugin; then it may be declared again.
+    f.runtime.unload_plugin("com.example.crm");
+    CHECK(f.runtime.events().declaration(f.runtime.events().find("crm.synced")) == nullptr);
+    thief.integration.emit = {{"crm.synced", {{"count", "i64"}}}};
+    f.runtime.load_plugin(thief, "return {}");
+
+    // Without a manifest (from memory, development mode): any declared event.
+    f.runtime.load_plugin("lua", "free", R"lua(
+        return { ping = function() forge.events.emit("t.ping", 1, "x") return 0 end }
+    )lua");
+    CHECK(f.runtime.call("free", "ping") == 0);
+}
+
 TEST_CASE("lua: events go both ways, to the handlers plugins subscribe")
 {
     lua_fixture f;

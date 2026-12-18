@@ -1,0 +1,15 @@
+manifest_version = 1
+
+[plugin]
+id = "example.notes"
+version = "0.1.0"
+
+[runtime]
+type = "wasm"
+entrypoint = "notes.wasm"
+
+[integration]
+services = ["logger", "kv", "counter"]
+
+[integration.events]
+subscribe = ["app.call"]

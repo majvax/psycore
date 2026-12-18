@@ -23,10 +23,13 @@ forge_add_lua_definitions(embedded_lua_definitions
     DEPENDS forge-example-embedded
 )
 
-forge_add_rust_plugin(embedded_greeter MANIFEST plugins/greeter/Cargo.toml OUTPUT_NAME greeter SERVICES embedded_bindings)
-forge_add_rust_plugin(embedded_rogue MANIFEST plugins/rogue/Cargo.toml OUTPUT_NAME rogue SERVICES embedded_bindings)
+# Each plugin is a package: <plugin dir>/<its id>/, with its forge.toml.
+forge_add_rust_plugin(embedded_greeter MANIFEST plugins/greeter/Cargo.toml PACKAGE plugins/greeter/forge.toml
+                      SERVICES embedded_bindings)
+forge_add_rust_plugin(embedded_rogue MANIFEST plugins/rogue/Cargo.toml PACKAGE plugins/rogue/forge.toml
+                      SERVICES embedded_bindings)
 if(FORGE_BACKEND_LUA)
-    forge_add_lua_plugin(embedded_announcer SOURCE plugins/announcer.lua)
+    forge_add_lua_plugin(embedded_announcer SOURCE plugins/announcer/main.lua PACKAGE plugins/announcer/forge.toml)
 endif()
 
 if(FORGE_BUILD_TESTS)

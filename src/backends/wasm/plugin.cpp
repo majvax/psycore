@@ -401,6 +401,10 @@ void wasm_plugin::define_imports(Linker& linker, bool worker)
                     status = error_status(mem, FORGE_ERROR_NOT_FOUND, std::format("unknown event '{}'", event));
                     return;
                 }
+                if (std::string why = check_emit(*this, event); !why.empty()) {
+                    status = error_status(mem, FORGE_ERROR_DENIED, why);
+                    return;
+                }
                 // Copied before posting: the guest's memory may move when it runs again.
                 const std::string payload(guest_bytes(mem, limits, args, args_len));
                 std::vector<forge_value> values;
@@ -467,6 +471,9 @@ int32_t wasm_plugin::subscribe(std::string_view name, int32_t handler)
     const int32_t event = events.find(name);
     if (event < 0) {
         return -1;
+    }
+    if (!check_subscribe(*this, name).empty()) {
+        return -2;
     }
     if (next_subscription_ == INT32_MAX) {
         throw Trap("forge.subscribe: too many subscriptions");

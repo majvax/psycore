@@ -20,6 +20,25 @@ bool valid_hook(std::string_view hook)
     });
 }
 
+std::string check_emit(const plugin& p, std::string_view event)
+{
+    const manifest* m = p.manifest();
+    if (m == nullptr || std::ranges::contains(m->integration.emit, event, &manifest_event::name)) {
+        return {};
+    }
+    return std::format("plugin {} does not declare event {} (integration.events.emit)", p.name(), event);
+}
+
+std::string check_subscribe(const plugin& p, std::string_view event)
+{
+    const manifest* m = p.manifest();
+    if (m == nullptr || std::ranges::contains(m->integration.subscribe, event)
+        || std::ranges::contains(m->integration.emit, event, &manifest_event::name)) {
+        return {};
+    }
+    return std::format("plugin {} does not list event {} (integration.events.subscribe)", p.name(), event);
+}
+
 forge_value call_result::value() const
 {
     if (value_.type == FORGE_TYPE_STR || value_.type == FORGE_TYPE_ENCODED) {

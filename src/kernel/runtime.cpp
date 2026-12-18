@@ -1,5 +1,6 @@
 #include <forge/manifest.hpp>
 #include <forge/runtime.hpp>
+#include <forge/schema.hpp>
 #include <forge/version.hpp>
 
 #include "kernel/log_util.hpp"
@@ -257,6 +258,77 @@ struct Runtime::impl final : plugin_host {
 
     // ------------------------------------------------------------ plugins
 
+    // An event a plugin's manifest declares (integration.events.emit): its
+    // declaration, with a copy of the registry's types and the lists and
+    // options it adds (the registry's own table is shared with workers, and
+    // never changes once plugins load). Kept after its plugin is gone: a
+    // worker may still be reading it.
+    struct plugin_event {
+        Event event;
+        std::unique_ptr<type_table> types;
+        std::string owner;
+        bool live = true;
+    };
+
+    // Declares the events `m` declares, for plugin `id`. Throws plugin_error
+    // (nothing declared then) if one is the host's or another plugin's, or
+    // has a type the host doesn't know.
+    void declare_events(const std::string& id, const manifest& m)
+    {
+        std::vector<plugin_event*> declared;
+        try {
+            for (const manifest_event& e : m.integration.emit) {
+                if (const Event* host = registry_.find_event(e.name); host != nullptr) {
+                    throw plugin_error(std::format("plugin {} declares event {}, which is the host's (library {})", id,
+                                                   e.name, host->library));
+                }
+                for (const plugin_event& other : plugin_events) {
+                    if (other.live && other.event.name == e.name && other.owner != id) {
+                        throw plugin_error(
+                            std::format("plugin {} declares event {}, which is plugin {}'s", id, e.name, other.owner));
+                    }
+                }
+                auto types = std::make_unique<type_table>(registry_.types());
+                Signature sig;
+                for (const manifest_param& a : e.args) {
+                    const type_ref t = schema::parse_type(*types, a.type);
+                    if (t == 0) {
+                        throw plugin_error(std::format("plugin {}: event {}: argument {} has type '{}', which this "
+                                                       "host doesn't know",
+                                                       id, e.name, a.name, a.type));
+                    }
+                    sig.params.push_back(t);
+                    sig.names.push_back(a.name);
+                }
+                plugin_event& pe = plugin_events.emplace_back();
+                pe.types = std::move(types);
+                pe.event = Event{e.name, std::move(sig), id, pe.types.get()};
+                pe.owner = id;
+                if (!events_.declare(pe.event)) {
+                    pe.live = false;
+                    throw plugin_error(std::format("plugin {}: cannot declare event {}", id, e.name));
+                }
+                declared.push_back(&pe);
+            }
+        } catch (...) {
+            for (plugin_event* pe : declared) {
+                events_.undeclare(pe->event);
+                pe->live = false;
+            }
+            throw;
+        }
+    }
+
+    void undeclare_events(std::string_view id)
+    {
+        for (plugin_event& pe : plugin_events) {
+            if (pe.live && pe.owner == id) {
+                events_.undeclare(pe.event);
+                pe.live = false;
+            }
+        }
+    }
+
     struct entry {
         std::unique_ptr<plugin> instance;
         std::filesystem::path source; // the package or file it was loaded from, if any
@@ -330,9 +402,13 @@ struct Runtime::impl final : plugin_host {
         registry_.seal(); // before decide(): the services it may import are final
         plugin_spec spec = decide(std::move(id), m, resolved);
         const std::string name = spec.id;
+        if (m) {
+            declare_events(name, *m); // before it runs: its start function may emit
+        }
         try {
             plugins.push_back({b.load(*this, std::move(spec), bytes), std::move(source), std::move(m)});
         } catch (const std::exception& e) {
+            undeclare_events(name);
             throw plugin_error(std::format("cannot load plugin {}: {}", name, e.what()));
         }
         detail::log(log_, log_level::info, "Loaded plugin {} ({})", name, b.type());
@@ -345,7 +421,7 @@ struct Runtime::impl final : plugin_host {
         }
     }
 
-    [[nodiscard]] plugin_info info_of(const entry& e) const
+    [[nodiscard]] static plugin_info info_of(const entry& e)
     {
         const plugin& p = *e.instance;
         plugin_info info;
@@ -571,8 +647,9 @@ struct Runtime::impl final : plugin_host {
 
     // Removes plugin `name`, calling on_unload first if started. Returns the
     // file it came from, if any.
-    std::filesystem::path unload(std::string_view name)
+    std::filesystem::path unload(std::string_view requested)
     {
+        const std::string name(requested); // `requested` may be a view of the plugin's own name
         auto it = find_entry(name);
         if (it == plugins.end()) {
             throw plugin_error(std::format("no plugin named {}", name));
@@ -598,6 +675,7 @@ struct Runtime::impl final : plugin_host {
             std::erase_if(done, [&](const finished& f) { return f.owner == p; });
         }
         std::filesystem::path source = std::move(it->source);
+        undeclare_events(name);
         plugins.erase(it);
         if (!tasks.empty()) {
             start_workers();
@@ -745,6 +823,7 @@ struct Runtime::impl final : plugin_host {
     Events events_;
     Registry registry_;
     std::vector<std::unique_ptr<backend>> backends;
+    std::deque<plugin_event> plugin_events; // before the plugins: destroyed after them
     std::vector<entry> plugins;
     bool started = false;
 

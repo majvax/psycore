@@ -24,7 +24,7 @@ impl Rogue {
 
 impl Plugin for Rogue {
     fn on_load(&mut self) -> Result<()> {
-        // More than Config::limits.max_memory_bytes: memory.grow fails, the
+        // More than its memory limit (4 MiB, from its forge.toml): memory.grow fails, the
         // allocation aborts, and this hook traps (its handler is subscribed
         // already).
         let hog = vec![1u8; 256 << 20];

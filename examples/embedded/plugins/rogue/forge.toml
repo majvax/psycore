@@ -1,0 +1,19 @@
+# A misbehaving plugin. Its manifest lowers its own limits: the host's are
+# 16 MiB and 250 ms (a manifest can lower them, never raise them).
+manifest_version = 1
+
+[plugin]
+id = "example.rogue"
+version = "0.1.0"
+
+[runtime]
+type = "wasm"
+entrypoint = "rogue.wasm"
+memory_limit = "4MiB"
+call_timeout = "100ms"
+
+[integration]
+services = ["console"]   # no scores: it can't touch them
+
+[integration.events]
+subscribe = ["app.tick"]

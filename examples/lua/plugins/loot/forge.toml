@@ -1,0 +1,16 @@
+manifest_version = 1
+
+[plugin]
+id = "example.loot"
+version = "0.1.0"
+
+[runtime]
+type = "lua"
+entrypoint = "main.lua"
+
+[integration]
+services = ["log", "hero", "items"]
+
+[integration.events]
+subscribe = ["game.kill"]
+emit = [{ name = "loot.collected", args = ["item: str", "value: i64"] }]

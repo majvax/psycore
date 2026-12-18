@@ -9,7 +9,7 @@ services, events, tasks, custom hooks, errors, and a plugin that misbehaves on
 purpose.
 
 ```lua
--- plugins/announcer.lua
+-- plugins/announcer/main.lua, with its forge.toml (docs/packages.md)
 local console <const> = forge.service.console   -- a service
 local text <const> = forge.service.text
 
@@ -87,9 +87,15 @@ like a service's: an undeclared event raises a `forge.error` with code
 `not_found`, wrong arguments one with `invalid_argument`. Emitted events are
 delivered at the host's next `Runtime::pump`.
 
+A plugin's own events are declared in its manifest
+(`integration.events.emit`), and a plugin with a manifest emits only those,
+and subscribes only to the events it lists (`integration.events.subscribe`):
+anything else raises `denied`.
+
 ## Services
 
-Every service the plugin may use (`Config::allow_service`) is a table of
+Every service the plugin may use (those its manifest lists, that
+`Config::allow_service` grants) is a table of
 functions in `forge.service`, and only there: services are not globals, and
 `require` doesn't load them.
 
@@ -296,5 +302,6 @@ Annotate the hooks table with `---@type forge.plugin` to have hooks checked too.
 ## CMake
 
 ```cmake
-forge_add_lua_plugin(announcer SOURCE plugins/announcer.lua)   # copied to FORGE_PLUGIN_DIR
+forge_add_lua_plugin(announcer SOURCE plugins/announcer/main.lua      # FORGE_PLUGIN_DIR/<its id>/
+                     PACKAGE plugins/announcer/forge.toml)          # a package (without: a bare file)
 ```

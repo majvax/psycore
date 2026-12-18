@@ -16,12 +16,15 @@
 #       calling forge::write_rust_bindings for the services linked into it. The
 #       command gets the output path (FORGE_BINDINGS_DIR/<name>.rs) as its last
 #       argument.
-#   forge_add_rust_plugin(<target> MANIFEST <Cargo.toml> [SERVICES <target>...]
-#                         [OUTPUT_NAME <name>] [OUTPUT_DIRECTORY <dir>] [CARGO_ARGS <arg>...])
-#       A Rust plugin built to wasm32-unknown-unknown with cargo, copied to
-#       <dir>/<name>.wasm. SERVICES are forge_add_library / forge_add_rust_bindings
-#       targets whose bindings it uses (built first); the forge-sdk crate finds
-#       them through FORGE_BINDINGS.
+#   forge_add_rust_plugin(<target> MANIFEST <Cargo.toml> [PACKAGE <forge.toml>]
+#                         [SERVICES <target>...] [OUTPUT_NAME <name>]
+#                         [OUTPUT_DIRECTORY <dir>] [CARGO_ARGS <arg>...])
+#       A Rust plugin built to wasm32-unknown-unknown with cargo. With PACKAGE
+#       (its manifest: forge.toml, .json or .yaml), a package: <dir>/<plugin.id>/
+#       with the manifest and the module as its runtime.entrypoint. Without, a
+#       development-mode file: <dir>/<name>.wasm. SERVICES are forge_add_library
+#       / forge_add_rust_bindings targets whose bindings it uses (built first);
+#       the forge-sdk crate finds them through FORGE_BINDINGS.
 #
 # Lua plugins (forge/lua.cmake):
 #   forge_add_lua_definitions(<target> COMMAND <cmd>... [OUTPUT_NAME <name>] [DEPENDS <dep>...])
@@ -29,8 +32,11 @@
 #       typically your application calling forge::write_lua_definitions. The
 #       command gets the output path (FORGE_BINDINGS_DIR/<name>.lua) as its last
 #       argument.
-#   forge_add_lua_plugin(<target> SOURCE <file.lua> [OUTPUT_NAME <name>] [OUTPUT_DIRECTORY <dir>])
-#       A Lua plugin, copied to <dir>/<name>.lua (name: the source's stem).
+#   forge_add_lua_plugin(<target> SOURCE <file.lua> [PACKAGE <forge.toml>]
+#                        [OUTPUT_NAME <name>] [OUTPUT_DIRECTORY <dir>])
+#       A Lua plugin. With PACKAGE, a package: <dir>/<plugin.id>/ with the
+#       manifest and the source as its runtime.entrypoint. Without, a
+#       development-mode file: <dir>/<name>.lua (name: the source's stem).
 #
 # Also forge_check_reflection(<var>): whether the C++ compiler has C++26 reflection.
 #
@@ -105,5 +111,6 @@ function(_forge_generated target output what command depends)
 endfunction()
 
 include("${CMAKE_CURRENT_LIST_DIR}/forge/libraries.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/forge/package.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/forge/rust.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/forge/lua.cmake")

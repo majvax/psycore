@@ -193,6 +193,16 @@ private:
 // Hooks are identifiers: [A-Za-z0-9_]{1,64}.
 [[nodiscard]] bool valid_hook(std::string_view hook);
 
+// Why plugin `p` may not emit `event` ("" if it may). A plugin with a
+// manifest emits only the events it declares there
+// (integration.events.emit); one without (development mode, from memory)
+// any declared event. Backends check this before Events::post.
+[[nodiscard]] std::string check_emit(const plugin& p, std::string_view event);
+// Why plugin `p` may not subscribe to `event` ("" if it may): with a
+// manifest, only to the events it lists (integration.events.subscribe) or
+// declares.
+[[nodiscard]] std::string check_subscribe(const plugin& p, std::string_view event);
+
 // Calls into a plugin count as running for busy(): events sent meanwhile skip it.
 struct running {
     int& depth;

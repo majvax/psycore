@@ -33,7 +33,7 @@ function plugin.on_load()
     log.print(#quests, " quests available, the hero has ", hero.gold(), " gold")
 end
 
--- Called by the host: Runtime::call("quests", "report"). An integer result
+-- Called by the host: Runtime::call("example.quests", "report"). An integer result
 -- is passed on to it.
 function plugin.report()
     for _, quest in ipairs(quests) do

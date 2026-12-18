@@ -19,12 +19,15 @@ and an out-of-bounds pointer traps the call. Memory returned by the plugin's own
 `forge_alloc` is checked the same way. Workers are separate instances with separate memory.
 
 **Capabilities.** A plugin's only imports are:
-- the methods of the services `Config::allow_service` grants it, each under a
+- the methods of the services its manifest lists (and `Config::allow_service`
+  grants), each under a
   name that carries its full signature (`add(i64,i64)->i64`), so a plugin
   compiled against another signature fails to link rather than misbehaving;
 - `forge.error`, `forge.result`, `forge.subscribe`, `forge.unsubscribe`,
   `forge.emit`, `forge.spawn` (events and tasks). A plugin can only subscribe
-  to and emit events the host or its libraries declared, and what it emits is
+  to and emit declared events: a plugin with a manifest emits only the events
+  its manifest declares (never the host's or another plugin's), and subscribes
+  only to those it lists. What it emits is
   validated against the declaration (types, limits, encoded values) before
   any handler sees it. Task arguments and results are opaque bytes that go
   back to the same plugin only, bounded by `Limits::max_string_bytes`.

@@ -898,9 +898,12 @@ int service_index(lua_State* L)
     const state& s = state_of(L);
     const std::string name = key_text(L, 2);
     if (lua_type(L, 2) == LUA_TSTRING && s.plugin->owner().registry().find(name) != nullptr) {
+        const manifest* m = s.plugin->manifest();
+        const bool unlisted = m != nullptr && !std::ranges::contains(m->integration.services, name);
         return raise_error(
             L, FORGE_ERROR_DENIED,
-            std::format("service '{}' is not available to plugin {} (Config::allow_service)", name, s.plugin->name()));
+            std::format("service '{}' is not available to plugin {} ({})", name, s.plugin->name(),
+                        unlisted ? "not in its manifest's integration.services" : "Config::allow_service"));
     }
     return raise_error(L, FORGE_ERROR_NOT_FOUND, std::format("unknown service '{}'", name));
 }
@@ -1088,6 +1091,9 @@ int events_on(lua_State* L)
     if (s.worker) {
         return raise(L, "forge.events.on: not from a task");
     }
+    if (std::string why = check_subscribe(*s.plugin, name); !why.empty()) {
+        return raise_error(L, FORGE_ERROR_DENIED, std::format("forge.events.on: {}", why));
+    }
     const int32_t id = s.plugin->subscribe(name);
     if (id < 0) {
         return raise_error(L, FORGE_ERROR_NOT_FOUND, std::format("forge.events.on: unknown event '{}'", name));
@@ -1131,6 +1137,9 @@ int events_emit(lua_State* L)
     const Event* decl = events.declaration(id);
     if (decl == nullptr) {
         return raise_error(L, FORGE_ERROR_NOT_FOUND, std::format("forge.events.emit: unknown event '{}'", name));
+    }
+    if (std::string why = check_emit(*s.plugin, name); !why.empty()) {
+        return raise_error(L, FORGE_ERROR_DENIED, std::format("forge.events.emit: {}", why));
     }
     const std::string where = std::format("forge.events.emit '{}'", name);
     const Signature& sig = decl->signature;

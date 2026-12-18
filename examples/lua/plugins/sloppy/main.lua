@@ -9,7 +9,7 @@ local plugin = {}
 local function turn(n)
     if n == 1 then
         log.print("turn 1: calling a service it may not use")
-        print(forge.service.hero.hp()) -- raises: not allowed (Config::allow_service)
+        print(forge.service.hero.hp()) -- raises: not in its manifest (integration.services)
     elseif n == 2 then
         log.print("turn 2: looping forever")
         while true do end -- stopped by Limits::call_timeout
@@ -30,7 +30,7 @@ function plugin.on_load()
     log.print("finalizers: ", select(2, pcall(setmetatable, {}, { __gc = print })))
     -- Misspelled names are errors, not nils.
     log.print("typo: ", tostring(select(2, pcall(function() return forge.service.hreo end))))
-    -- Events nobody declared are refused.
+    -- Events it doesn't declare (in its manifest) are refused.
     log.print("undeclared: ", tostring(select(2, pcall(forge.events.emit, "sloppy.anything", 1))))
 end
 

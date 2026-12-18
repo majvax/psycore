@@ -17,8 +17,9 @@ forge_add_lua_definitions(lua_game_definitions
     DEPENDS forge-example-lua
 )
 
+# Each plugin is a package: <plugin dir>/<its id>/, with its forge.toml.
 foreach(plugin quests loot sloppy)
-    forge_add_lua_plugin(lua_${plugin} SOURCE plugins/${plugin}.lua)
+    forge_add_lua_plugin(lua_${plugin} SOURCE plugins/${plugin}/main.lua PACKAGE plugins/${plugin}/forge.toml)
 endforeach()
 
 if(FORGE_BUILD_TESTS)

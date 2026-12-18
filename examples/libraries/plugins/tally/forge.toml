@@ -1,0 +1,15 @@
+manifest_version = 1
+
+[plugin]
+id = "example.tally"
+version = "0.1.0"
+
+[runtime]
+type = "lua"
+entrypoint = "main.lua"
+
+[integration]
+services = ["kv", "counter", "text"]
+
+[integration.events]
+subscribe = ["app.call"]

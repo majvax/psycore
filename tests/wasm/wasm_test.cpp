@@ -355,6 +355,40 @@ TEST_CASE("events go both ways, to the handlers plugins subscribe")
     CHECK(f.runtime.events().send(ping, int64_t{2}) == 0);
 }
 
+TEST_CASE("a plugin with a manifest emits its own events, and hears those it lists")
+{
+    fixture f;
+    f.runtime.registry().add_library("events", register_events);
+    forge::manifest m;
+    m.plugin = {"com.example.w", "1.0.0", {}, {}, {}};
+    m.runtime.type = "wasm";
+    m.runtime.entrypoint = "plugin.wasm";
+    m.integration.emit = {{"w.own", {{"n", "i64"}}}};
+    f.runtime.load_plugin(m, wasm(R"wat((module
+      (import "forge" "subscribe" (func $subscribe (param i32 i32 i32) (result i32)))
+      (import "forge" "emit" (func $emit (param i32 i32 i32 i32) (result i64)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "t.ping")
+      (data (i32.const 16) "t.pong")
+      (data (i32.const 32) "w.own")
+      (func (export "forge_alloc") (param i32) (result i32) (i32.const 32768))
+      (func (export "forge_dispatch") (param i32 i32 i32) (result i32) (i32.const 0))
+      ;; -2: not in its manifest.
+      (func (export "forge_listen") (result i32) (call $subscribe (i32.const 0) (i32.const 6) (i32.const 1)))
+      ;; Its own event (the i64 at 64) is posted; the host's is refused.
+      (func (export "forge_own") (result i32) (i32.wrap_i64 (call $emit (i32.const 32) (i32.const 5) (i32.const 64) (i32.const 8))))
+      (func (export "forge_spoof") (result i32)
+        (i64.eqz (call $emit (i32.const 16) (i32.const 6) (i32.const 64) (i32.const 8))))))wat"));
+    CHECK(f.runtime.call("com.example.w", "listen") == -2);
+    CHECK(f.runtime.call("com.example.w", "spoof") == 0); // a non-zero status
+    int64_t got = -1;
+    constexpr forge::event<int64_t> own{"w.own", {"n"}};
+    auto sub = f.runtime.events().subscribe(own, [&](int64_t n) { got = n; });
+    CHECK(f.runtime.call("com.example.w", "own") == 0);
+    f.runtime.pump();
+    CHECK(got == 0);
+}
+
 TEST_CASE("plugins built for the guest ABI before typed events are refused")
 {
     fixture f;

@@ -145,10 +145,11 @@ struct FORGE_ANY_THREAD text_service {
 
 // Every event is declared, with the types of its arguments: plugins get typed
 // handlers and emits from them, and the kernel refuses anything else.
-// The application's...
+// The application's, declared in register_app...
 inline constexpr forge::event<std::string_view> player_joined{"app.player_joined", {"player"}};
 inline constexpr forge::event<int64_t> tick{"app.tick", {"tick"}};
-// ...and the plugins' (until plugins declare their own).
+// ...and the plugins', which their manifests declare (forge.toml): what the
+// host expects of them, checked when it subscribes.
 inline constexpr forge::event<int64_t> ranked{"greeter.ranked", {"players"}};
 inline constexpr forge::event<std::string_view, int64_t> welcomed{"greeter.welcomed", {"player", "score"}};
 inline constexpr forge::event<std::string_view> announced{"announcer.announced", {"banner"}};
@@ -161,9 +162,6 @@ void register_app(forge::registrar& r, app_state& app)
     forge::bind<text_service>(r, "text");
     r.event(player_joined);
     r.event(tick);
-    r.event(ranked);
-    r.event(welcomed);
-    r.event(announced);
 }
 
 int write_bindings(const std::filesystem::path& out, bool lua)
@@ -196,35 +194,47 @@ int main(int argc, char** argv)
     config.log = forge::stderr_sink(forge::log_level::info);
     config.limits.call_timeout = std::chrono::milliseconds(250); // a stuck plugin is interrupted
     config.limits.max_memory_bytes = 16ull << 20; // 16 MiB per plugin
-    config.development_mode = true; // the plugins are bare files, as local.<name>
-    config.allow_service = [](std::string_view plugin, std::string_view service) {
-        return service != "scores" || plugin == "local.greeter"; // only the greeter keeps score
-    };
+    config.api_version = "1.0.0"; // what the plugins' [compatibility] api ranges are checked against
 
     forge::Runtime runtime(config);
     runtime.registry().add_library("app", [&](forge::registrar& r) { register_app(r, app); });
 
-    // The host listens to plugins too, with typed handlers.
+    // What is there, before anything runs (what an installer would show).
+    std::println("[host] plugins in {}:", plugin_dir.string());
+    for (const forge::plugin_info& p : runtime.discover(plugin_dir)) {
+        std::println("[host]   {} ({}, {}){}{}", p.id, p.type, forge::to_string(p.state), p.problem.empty() ? "" : ": ",
+                     p.problem);
+    }
+    runtime.load_plugins(plugin_dir); // each package, as its manifest says
+
+    // The host listens to plugins too, with typed handlers, to the events
+    // their manifests declared.
+    const auto declared = [&](std::string_view name) {
+        return runtime.events().declaration(runtime.events().find(name)) != nullptr;
+    };
     int welcomed_count = 0;
     int ranked_count = 0;
-    auto on_ranked = runtime.events().subscribe(ranked, [&](int64_t players) {
-        std::println("[host] the greeter read a scoreboard of {} players", players);
-        ++ranked_count;
-    });
-    auto on_welcome = runtime.events().subscribe(welcomed, [&](std::string_view player, int64_t score) {
-        std::println("[host] {} was welcomed, score {}", player, score);
-        ++welcomed_count;
-    });
-
-    // ...whatever language they are written in (announcer.lua).
     int announced_count = 0;
-    auto on_announce = runtime.events().subscribe(announced, [&](std::string_view banner) {
-        std::println("[host] announced {}", banner);
-        ++announced_count;
-    });
-
-    std::println("[host] loading plugins from {}", plugin_dir.string());
-    runtime.load_plugins(plugin_dir);
+    forge::Events::subscription on_ranked;
+    forge::Events::subscription on_welcome;
+    forge::Events::subscription on_announce;
+    if (declared(welcomed.name())) {
+        on_ranked = runtime.events().subscribe(ranked, [&](int64_t players) {
+            std::println("[host] the greeter read a scoreboard of {} players", players);
+            ++ranked_count;
+        });
+        on_welcome = runtime.events().subscribe(welcomed, [&](std::string_view player, int64_t score) {
+            std::println("[host] {} was welcomed, score {}", player, score);
+            ++welcomed_count;
+        });
+    }
+    // ...whatever language they are written in (the announcer is in Lua).
+    if (declared(announced.name())) {
+        on_announce = runtime.events().subscribe(announced, [&](std::string_view banner) {
+            std::println("[host] announced {}", banner);
+            ++announced_count;
+        });
+    }
     runtime.start();
 
     for (const char* player : {"ada", "grace", "linus"}) {
