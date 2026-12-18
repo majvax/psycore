@@ -49,6 +49,14 @@
             }
         },
         {
+            "name": "modules",
+            "displayName": "CI with the modules (HTTP: needs OpenSSL)",
+            "inherits": "ci",
+            "cacheVariables": {
+                "FORGE_MODULE_HTTP": "ON"
+            }
+        },
+        {
             "name": "embedded-only",
             "displayName": "No shared libraries (services linked into the application only)",
             "inherits": "ci",
@@ -86,6 +94,7 @@
         { "name": "dev", "configurePreset": "dev" },
         { "name": "release", "configurePreset": "release" },
         { "name": "ci", "configurePreset": "ci" },
+        { "name": "modules", "configurePreset": "modules" },
         { "name": "embedded-only", "configurePreset": "embedded-only" },
         { "name": "kernel-only", "configurePreset": "kernel-only" },
         { "name": "tidy", "configurePreset": "tidy" },
@@ -100,6 +109,7 @@
         },
         { "name": "dev", "inherits": "base", "configurePreset": "dev" },
         { "name": "ci", "inherits": "base", "configurePreset": "ci" },
+        { "name": "modules", "inherits": "base", "configurePreset": "modules" },
         { "name": "embedded-only", "inherits": "base", "configurePreset": "embedded-only" },
         { "name": "kernel-only", "inherits": "base", "configurePreset": "kernel-only" },
         { "name": "asan", "inherits": "base", "configurePreset": "asan" }
@@ -111,6 +121,14 @@
                 { "type": "configure", "name": "ci" },
                 { "type": "build", "name": "ci" },
                 { "type": "test", "name": "ci" }
+            ]
+        },
+        {
+            "name": "modules",
+            "steps": [
+                { "type": "configure", "name": "modules" },
+                { "type": "build", "name": "modules" },
+                { "type": "test", "name": "modules" }
             ]
         },
         {

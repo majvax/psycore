@@ -24,3 +24,5 @@
 #cmakedefine01 FORGE_MANIFEST_YAML
 // 1 if packages and libraries can be signed and verified (FORGE_SIGNING).
 #cmakedefine01 FORGE_SIGNING
+// 1 if the HTTP module is built (FORGE_MODULE_HTTP, forge/modules/http.hpp).
+#cmakedefine01 FORGE_MODULE_HTTP

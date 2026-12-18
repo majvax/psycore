@@ -104,6 +104,11 @@ return plugin
   package (`forge.sig`) or a library (`.sig`), made by `forge-sign` or by
   `SIGN_KEY` in CMake, checked against the keys the host trusts. Unsigned
   code loads in development mode only; see [docs/signing.md](docs/signing.md).
+- **An HTTP module.** `forge::modules::http::bind` gives plugins service
+  `http` (`FORGE_MODULE_HTTP`, off by default): only to the hosts their
+  manifest lists and the host allows, HTTPS only, no private or metadata
+  addresses, each redirect checked, with deadlines and size limits; see
+  [docs/http.md](docs/http.md).
 - **Secure by default.** See [Security](#security).
 - **Events** in both directions: the host and libraries call plugins back, and
   plugins notify the host and each other, whatever their language.

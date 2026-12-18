@@ -114,12 +114,28 @@ public:
 
     // Registers the services of a library linked into the application. `init`
     // is `void(forge::registrar&)` (or a C forge_library_init_fn). If it fails
-    // (throws), whatever it registered is removed and registry_error thrown.
+    // (throws), whatever it registered is removed and registry_error thrown,
+    // with the exception's message.
     template <class F>
         requires std::invocable<F&, registrar&>
     void add_library(std::string_view name, F&& init)
     {
-        add_library_impl(name, [&](const forge_registrar* r) { return run_library_init(r, init); });
+        std::string why;
+        add_library_impl(
+            name,
+            [&](const forge_registrar* r) -> int32_t {
+                try {
+                    registrar reg(r);
+                    init(reg);
+                    return 0;
+                } catch (const std::exception& e) {
+                    why = e.what();
+                } catch (...) {
+                    why = "an exception";
+                }
+                return 1;
+            },
+            &why);
     }
     void add_library(std::string_view name, forge_library_init_fn init);
 
@@ -168,7 +184,9 @@ public:
 private:
     class library_handle;
 
-    void add_library_impl(std::string_view name, const std::function<int32_t(const forge_registrar*)>& init);
+    // `why`: the init's own error, for the message, if it has one.
+    void add_library_impl(std::string_view name, const std::function<int32_t(const forge_registrar*)>& init,
+                          const std::string* why = nullptr);
     void check_open(std::string_view what) const;
 
     static int32_t add_service(void* host, const char* name, void* instance, void (*destroy)(void*));

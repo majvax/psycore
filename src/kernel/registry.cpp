@@ -224,7 +224,8 @@ void Registry::add_library(std::string_view name, forge_library_init_fn init)
     add_library_impl(name, [init](const forge_registrar* r) { return init(r); });
 }
 
-void Registry::add_library_impl(std::string_view name, const std::function<int32_t(const forge_registrar*)>& init)
+void Registry::add_library_impl(std::string_view name, const std::function<int32_t(const forge_registrar*)>& init,
+                                const std::string* why)
 {
     check_open(std::format("library {}", name));
     detail::log(log_, log_level::info, "Loading library {}", name);
@@ -256,6 +257,9 @@ void Registry::add_library_impl(std::string_view name, const std::function<int32
         }
         types_.truncate(types_before);
         permissions_.resize(permissions_before);
+        if (why != nullptr && !why->empty()) {
+            throw registry_error(std::format("library {} failed to initialize: {}", name, *why));
+        }
         throw registry_error(std::format("library {} failed to initialize (status {})", name, status));
     }
 }

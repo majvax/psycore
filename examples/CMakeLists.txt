@@ -31,6 +31,12 @@ else()
     message(STATUS "forge: FORGE_BACKEND_LUA is OFF, skipping examples/lua and examples/installer")
 endif()
 
+if(FORGE_MODULE_HTTP AND FORGE_BACKEND_LUA)
+    add_subdirectory(http)
+else()
+    message(STATUS "forge: FORGE_MODULE_HTTP or FORGE_BACKEND_LUA is OFF, skipping examples/http")
+endif()
+
 if(FORGE_SHARED_LIBRARIES AND FORGE_BACKEND_WASM)
     add_subdirectory(libraries)
 else()

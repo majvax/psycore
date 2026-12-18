@@ -27,6 +27,7 @@ option(FORGE_MANIFEST_TOML "Read plugin manifests written in TOML (forge.toml, w
 option(FORGE_MANIFEST_JSON "Read plugin manifests written in JSON (forge.json)" OFF)
 option(FORGE_MANIFEST_YAML "Read plugin manifests written in YAML (forge.yaml)" OFF)
 option(FORGE_SIGNING "Signed packages and libraries: Ed25519 with Monocypher, and the forge-sign tool" ON)
+option(FORGE_MODULE_HTTP "The HTTP client module (forge/modules/http.hpp): glaze's networking, asio and OpenSSL" OFF)
 option(FORGE_BUILD_BINDGEN "Build forge-bindgen (Rust bindings and Lua definitions from shared libraries)" ${FORGE_SHARED_LIBRARIES})
 option(FORGE_BUILD_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
 option(FORGE_BUILD_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
@@ -96,6 +97,7 @@ if(FORGE_BUILD_RUNTIME)
         src/kernel/registry.cpp
         src/kernel/runtime.cpp
         src/kernel/signing.cpp
+        src/modules/http/rules.cpp
         src/kernel/types.cpp
         # The schema: what bindings are generated from (JSON by glaze).
         src/schema/schema.cpp
@@ -118,6 +120,24 @@ if(FORGE_BUILD_RUNTIME)
         target_include_directories(forge SYSTEM PRIVATE "$<BUILD_INTERFACE:${FORGE_MONOCYPHER_INCLUDE_DIR}>")
         set_property(SOURCE src/kernel/signing.cpp TARGET_DIRECTORY forge APPEND PROPERTY
                      COMPILE_DEFINITIONS "MONOCYPHER_CPP_NAMESPACE=forge_monocypher")
+    endif()
+    if(FORGE_MODULE_HTTP)
+        include("${PROJECT_SOURCE_DIR}/cmake/build/http.cmake")
+        target_sources(forge PRIVATE src/modules/http/http.cpp)
+        # Only the module's sources see asio and GLZ_ENABLE_SSL.
+        set_property(SOURCE src/modules/http/http.cpp TARGET_DIRECTORY forge APPEND PROPERTY
+                     COMPILE_DEFINITIONS GLZ_ENABLE_SSL)
+        # asio, inlined at -O2, trips GCC's flow-based -Wnull-dereference in
+        # the files that include it (SYSTEM headers don't cover inlined code).
+        set(FORGE_ASIO_WARNINGS "$<$<CXX_COMPILER_ID:GNU,Clang>:-Wno-null-dereference>")
+        set_property(SOURCE src/modules/http/http.cpp TARGET_DIRECTORY forge APPEND PROPERTY
+                     COMPILE_OPTIONS "${FORGE_ASIO_WARNINGS}")
+        get_target_property(forge_asio_includes glaze::asio INTERFACE_INCLUDE_DIRECTORIES)
+        target_include_directories(forge SYSTEM PRIVATE "$<BUILD_INTERFACE:${forge_asio_includes}>")
+        target_link_libraries(forge PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        if(WIN32)
+            target_link_libraries(forge PRIVATE ws2_32 mswsock crypt32)
+        endif()
     endif()
     if(FORGE_BACKEND_WASM)
         include("${PROJECT_SOURCE_DIR}/cmake/build/wasmtime.cmake")

@@ -117,6 +117,18 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   revocation hook), `verify_package` and `verify_file`: trusted, untrusted,
   invalid or unsigned. `tools/forge-sign`: `keygen`, `sign`, `sign-file`,
   `verify`.
+- The HTTP module (`FORGE_MODULE_HTTP`, `<forge/modules/http.hpp>`,
+  docs/http.md): `forge::modules::http::bind` registers service `http`
+  (`get`, `request`, worker_only) behind permission `net.http`, whose
+  arguments list the hosts a plugin reaches. It runs over glaze's HTTP client
+  (asio, OpenSSL). Each request and redirect is checked: scheme, host against
+  the manifest and the application's `allowed_hosts`, every resolved address
+  public unless allowed. There is a deadline, size and concurrency limits, and
+  credentials are dropped across origins. The URL, host and address rules are
+  public functions, built in every configuration. `examples/http`; a
+  `modules` preset (CI on Linux).
+- `Registry::add_library` with a C++ init: a `registry_error` carries the
+  exception's message.
 - `forge::worker_only` (`FORGE_METHOD_WORKER_ONLY`, `FORGE_WORKER_ONLY`):
   a method that blocks, callable from plugins' tasks only. A call from a
   main instance is `DENIED`. Time spent in it doesn't count against the

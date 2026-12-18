@@ -23,12 +23,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        preset: [ci, embedded-only, kernel-only]
+        preset: [ci, modules, embedded-only, kernel-only]
     steps:
       - uses: actions/checkout@v4
       - name: Tools
         run: |
-          apt-get update && apt-get install -y --no-install-recommends cmake ninja-build curl ca-certificates
+          apt-get update && apt-get install -y --no-install-recommends cmake ninja-build curl ca-certificates libssl-dev
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --target wasm32-unknown-unknown
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/cache@v4

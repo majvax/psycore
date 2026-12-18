@@ -117,6 +117,13 @@ bounded by the size of their input (`table.sort`, `table.concat`,
   missing or added file invalidates a signature. The entrypoint is checked
   again when it is read. Libraries are verified, then loaded by path: keep
   their directory writable by your installer only.
+- **The network.** Plugins have none unless the host binds the HTTP module
+  ([http.md](http.md)), and then only to the hosts their manifest lists, the
+  host allows and the user granted. Every request and redirect is checked:
+  HTTPS only by default, and no loopback, private, link-local or metadata
+  addresses. Plain http connects to the address that was checked. HTTPS
+  resolves the name again, which leaves a DNS-rebinding gap, documented
+  there.
 - **Manifests** ([packages.md](packages.md)) are read strictly, with size and
   depth limits, and fuzzed in each format. A manifest can only lower the
   host's limits, and a plugin links only the services its manifest lists.

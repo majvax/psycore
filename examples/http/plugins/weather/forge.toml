@@ -1,0 +1,22 @@
+# Calls a weather API, from a task (the module's calls block). The hosts it
+# reaches are listed under its permission's arguments.
+manifest_version = 1
+
+[plugin]
+id = "example.weather"
+publisher = "forge-examples"
+version = "0.1.0"
+name = "Weather"
+
+[runtime]
+type = "lua"
+entrypoint = "main.lua"
+
+[permissions]
+required = ["net.http"]
+
+[permissions.net.http]
+hosts = ["127.0.0.1", "api.open-meteo.com"]
+
+[integration]
+services = ["http", "app"]

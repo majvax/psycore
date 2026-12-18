@@ -994,7 +994,16 @@ mismatch. Development mode also loads unsigned libraries. CMake gained
   unknown key.
 
 **Phase 8: HTTP module** (after permissions and signing, so it ships with
-real enforcement)
+real enforcement. Done 2026-12-18. The service is `http`, the permission
+`net.http`. "Async through tasks" became `worker_only` methods: a task calls
+them, and the time it spends in them doesn't count against its
+call_timeout, so no asynchronous service ABI was needed. Every method goes
+through glaze's `stream_request_v2`, the only public call that takes any
+method and can be cut off at a deadline. Plain http connects to the checked
+address with the name in `Host`, which closes the rebinding gap there; https
+keeps it, documented in docs/http.md and tested where it can be. The
+upstream glaze issue is not opened yet: that is for the maintainers to do.
+See CHANGELOG.md)
 - `FORGE_MODULE_HTTP`: the `net.http` service over `glz::http_client`
   (asio, OpenSSL), async through tasks.
 - Per-host allowlist, address checks, redirects followed by Forge (glaze's

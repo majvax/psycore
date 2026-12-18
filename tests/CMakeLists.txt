@@ -19,12 +19,21 @@ add_executable(forge-tests
     core/signing_test.cpp
     # Plugins end to end: Lua (and WebAssembly below).
     lua/lua_test.cpp
+    # Modules: their rules always; the modules themselves when built.
+    modules/http_test.cpp
 )
 target_link_libraries(forge-tests PRIVATE forge::forge doctest::doctest)
 if(FORGE_BACKEND_WASM)
     # wasmtime directly too: the wasm tests write their plugins in the text format (wat2wasm).
     target_sources(forge-tests PRIVATE wasm/wasm_test.cpp)
     target_link_libraries(forge-tests PRIVATE forge_wasmtime)
+endif()
+if(FORGE_MODULE_HTTP)
+    # A local server for the module to reach: glaze's, as the module's client.
+    target_link_libraries(forge-tests PRIVATE glaze::glaze OpenSSL::SSL OpenSSL::Crypto)
+    target_include_directories(forge-tests SYSTEM PRIVATE ${forge_asio_includes})
+    target_compile_definitions(forge-tests PRIVATE GLZ_ENABLE_SSL)
+    set_property(SOURCE modules/http_test.cpp APPEND PROPERTY COMPILE_OPTIONS "${FORGE_ASIO_WARNINGS}")
 endif()
 forge_target_defaults(forge-tests)
 
