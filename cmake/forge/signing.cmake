@@ -19,11 +19,14 @@ function(forge_add_signing_key target prefix)
         OUTPUT "${prefix}.key" "${prefix}.pub"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${dir}"
         COMMAND ${run} keygen --publisher "${arg_PUBLISHER}" "${prefix}"
-        DEPENDS ${dep}
+        # No file dependency on forge-sign: a rebuilt tool must not make a new key.
         COMMENT "Making signing key ${prefix}.key"
         VERBATIM
     )
     add_custom_target(${target} DEPENDS "${prefix}.key" "${prefix}.pub")
+    if(dep)
+        add_dependencies(${target} ${dep})
+    endif()
     set_target_properties(${target} PROPERTIES
         FORGE_SECRET_KEY "${prefix}.key"
         FORGE_PUBLIC_KEY "${prefix}.pub")
