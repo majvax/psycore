@@ -23,8 +23,17 @@ target_compile_definitions(forge-example-libraries PRIVATE
 add_dependencies(forge-example-libraries log store)
 forge_target_defaults(forge-example-libraries)
 
-forge_add_rust_plugin(libraries_hello MANIFEST plugins/hello/Cargo.toml OUTPUT_NAME hello SERVICES log)
-forge_add_rust_plugin(libraries_notes MANIFEST plugins/notes/Cargo.toml OUTPUT_NAME notes SERVICES log store)
+# The bindings of the host's own declarations (its event).
+forge_add_rust_bindings(libraries_app_bindings
+    OUTPUT_NAME app
+    COMMAND forge-example-libraries --rust-bindings
+    DEPENDS forge-example-libraries
+)
+
+forge_add_rust_plugin(libraries_hello MANIFEST plugins/hello/Cargo.toml OUTPUT_NAME hello
+                      SERVICES log libraries_app_bindings)
+forge_add_rust_plugin(libraries_notes MANIFEST plugins/notes/Cargo.toml OUTPUT_NAME notes
+                      SERVICES log store libraries_app_bindings)
 if(FORGE_BACKEND_LUA)
     forge_add_lua_plugin(libraries_tally SOURCE plugins/tally.lua)
 endif()

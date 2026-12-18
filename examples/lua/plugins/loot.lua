@@ -2,44 +2,32 @@
 -- to the hero. The host's errors are Lua errors: pcall catches them.
 
 ---@type forge.plugin
-local plugin = {}
-
-function plugin.on_load()
-    forge.subscribe("game.kill")
-end
-
-function plugin.on_event(name, ...)
-    if name == "game.kill" then
-        local monster, level = ...
-        -- Workers get a string: pass what they need in it.
-        forge.spawn("appraise", ("%s:%d"):format(monster, level))
-    elseif name == "forge.worker" then
-        local task, job, ok, output = ...
-        if not ok then
-            log.print("task ", task, " (", job, ") failed: ", output)
-            return
-        end
-        local item, value = output:match("^(.-)=(%d+)$")
-        value = math.tointeger(value)
-        -- hero.give_gold refuses worthless loot: catch it rather than fail.
-        local given, err = pcall(hero.give_gold, value)
-        if given then
-            forge.emit("loot.collected", item, value)
-        else
-            log.print("left the ", item, " behind: ", err)
-        end
-    end
-end
+local plugin = { tasks = {} }
 
 -- On a worker thread, in a Lua state of its own: it shares nothing with the
--- one above, and may only call any_thread services (items, not hero).
-function plugin.worker(job, input)
-    assert(job == "appraise", "unknown job " .. job)
-    local monster, level = input:match("^(%a+):(%d+)$")
-    level = math.tointeger(level)
-    local item = items.name(level)
+-- plugin's, gets copies of its arguments, and may only call any_thread
+-- services (items, not hero).
+function plugin.tasks.appraise(monster, level)
     assert(not pcall(hero.gold), "hero.gold is not callable from a worker")
-    return ("%s's %s=%d"):format(monster, item, items.value(level))
+    return { item = ("%s's %s"):format(monster, items.name(level)), value = items.value(level) }
+end
+
+function plugin.on_load()
+    forge.events.on("game.kill", function(monster, level)
+        forge.tasks.spawn("appraise", monster, level):then_(function(ok, loot)
+            if not ok then
+                log.print("appraising a ", monster, " failed: ", tostring(loot))
+                return
+            end
+            -- hero.give_gold refuses worthless loot: catch it rather than fail.
+            local given, err = pcall(hero.give_gold, loot.value)
+            if given then
+                forge.events.emit("loot.collected", loot.item, loot.value)
+            else
+                log.print("left the ", loot.item, " behind: ", tostring(err))
+            end
+        end)
+    end)
 end
 
 return plugin

@@ -141,12 +141,29 @@ struct FORGE_ANY_THREAD text_service {
     }
 };
 
+// ---------------------------------------------------------------- events
+
+// Every event is declared, with the types of its arguments: plugins get typed
+// handlers and emits from them, and the kernel refuses anything else.
+// The application's...
+inline constexpr forge::event<std::string_view> player_joined{"app.player_joined", {"player"}};
+inline constexpr forge::event<int64_t> tick{"app.tick", {"tick"}};
+// ...and the plugins' (until plugins declare their own).
+inline constexpr forge::event<int64_t> ranked{"greeter.ranked", {"players"}};
+inline constexpr forge::event<std::string_view, int64_t> welcomed{"greeter.welcomed", {"player", "score"}};
+inline constexpr forge::event<std::string_view> announced{"announcer.announced", {"banner"}};
+
 // All of the plugin API, in one place.
 void register_app(forge::registrar& r, app_state& app)
 {
     forge::bind<console_service>(r, "console", app);
     forge::bind<scores_service>(r, "scores", app);
     forge::bind<text_service>(r, "text");
+    r.event(player_joined);
+    r.event(tick);
+    r.event(ranked);
+    r.event(welcomed);
+    r.event(announced);
 }
 
 int write_bindings(const std::filesystem::path& out, bool lua)
@@ -186,26 +203,23 @@ int main(int argc, char** argv)
     forge::Runtime runtime(config);
     runtime.registry().add_library("app", [&](forge::registrar& r) { register_app(r, app); });
 
-    // The host listens to plugins too.
-    int welcomed = 0;
-    int ranked = 0;
-    auto on_ranked = runtime.events().subscribe("greeter.ranked", [&](const forge::args& a) {
-        std::println("[host] the greeter read a scoreboard of {} players", a.get<int64_t>(0));
-        ++ranked;
-        return 0;
+    // The host listens to plugins too, with typed handlers.
+    int welcomed_count = 0;
+    int ranked_count = 0;
+    auto on_ranked = runtime.events().subscribe(ranked, [&](int64_t players) {
+        std::println("[host] the greeter read a scoreboard of {} players", players);
+        ++ranked_count;
     });
-    auto on_welcome = runtime.events().subscribe("greeter.welcomed", [&](const forge::args& a) {
-        std::println("[host] {} was welcomed, score {}", a.get<std::string_view>(0), a.get<int64_t>(1));
-        ++welcomed;
-        return 0;
+    auto on_welcome = runtime.events().subscribe(welcomed, [&](std::string_view player, int64_t score) {
+        std::println("[host] {} was welcomed, score {}", player, score);
+        ++welcomed_count;
     });
 
     // ...whatever language they are written in (announcer.lua).
-    int announced = 0;
-    auto on_announce = runtime.events().subscribe("announcer.announced", [&](const forge::args& a) {
-        std::println("[host] announced {}", a.get<std::string_view>(0));
-        ++announced;
-        return 0;
+    int announced_count = 0;
+    auto on_announce = runtime.events().subscribe(announced, [&](std::string_view banner) {
+        std::println("[host] announced {}", banner);
+        ++announced_count;
     });
 
     std::println("[host] loading plugins from {}", plugin_dir.string());
@@ -213,23 +227,24 @@ int main(int argc, char** argv)
     runtime.start();
 
     for (const char* player : {"ada", "grace", "linus"}) {
-        runtime.events().send("app.player_joined", player);
+        player_joined.send(player);
     }
-    for (int64_t tick = 0; tick < 3; ++tick) {
-        runtime.events().send("app.tick", tick);
+    for (int64_t t = 0; t < 3; ++t) {
+        tick.send(t);
         runtime.pump();
     }
 
-    // Workers' results come back as events: pump until they are in.
+    // Tasks' results come back to their continuations: pump until they are in.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     const int expected_announcements = runtime.supports("lua") ? 3 : 0;
-    while ((welcomed < 3 || announced < expected_announcements) && std::chrono::steady_clock::now() < deadline) {
+    while ((welcomed_count < 3 || announced_count < expected_announcements)
+           && std::chrono::steady_clock::now() < deadline) {
         runtime.pump();
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
     runtime.stop();
     std::println("[host] leader: {}, {} console lines, {} welcomes, {} announcements", scores_service(app).leader(),
-                 app.console_lines, welcomed, announced);
-    return welcomed == 3 && ranked == 1 && announced == expected_announcements ? 0 : 1;
+                 app.console_lines, welcomed_count, announced_count);
+    return welcomed_count == 3 && ranked_count == 1 && announced_count == expected_announcements ? 0 : 1;
 }

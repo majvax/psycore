@@ -4,32 +4,25 @@ local console = require "console"
 local text = require "text"
 
 ---@type forge.plugin
-local plugin = {}
-
-function plugin.on_load()
-    forge.subscribe("greeter.welcomed")
-    console.print("announcer ready (", _VERSION, ")")
-end
-
-function plugin.on_event(name, ...)
-    if name == "greeter.welcomed" then
-        local player, score = ...
-        forge.spawn("banner", ("%s (%d points)"):format(player, score))
-    elseif name == "forge.worker" then
-        local task, _, ok, output = ...
-        if not ok then
-            error(("banner %d failed: %s"):format(task, output))
-        end
-        console.print(output)
-        forge.emit("announcer.announced", output)
-    end
-end
+local plugin = { tasks = {} }
 
 -- On a worker thread, in a Lua state of its own: only any-thread services
 -- (text.upper) can be called here, console.print would be refused.
-function plugin.worker(job, input)
-    assert(job == "banner", "unknown job " .. job)
-    return "*** " .. text.upper(input) .. " ***"
+function plugin.tasks.banner(player, score)
+    return "*** " .. text.upper(("%s (%d points)"):format(player, score)) .. " ***"
+end
+
+function plugin.on_load()
+    forge.events.on("greeter.welcomed", function(player, score)
+        forge.tasks.spawn("banner", player, score):then_(function(ok, banner)
+            if not ok then
+                error(("banner for %s failed: %s"):format(player, banner))
+            end
+            console.print(banner)
+            forge.events.emit("announcer.announced", banner)
+        end)
+    end)
+    console.print("announcer ready (", _VERSION, ")")
 end
 
 function plugin.on_unload()

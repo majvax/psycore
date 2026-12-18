@@ -33,8 +33,55 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   (`Error::new(msg)` instead of `Error(msg)`).
 - Lua: a failed service call raises a `forge.error` table (`code`, `message`,
   `where`; `tostring(e)` is the old text) instead of a string.
+- Events must be declared, with the types of their arguments
+  (`registrar::event(forge::event<A...>)`, or `add_event`, a new last field of
+  the C ABI's `forge_registrar`). Sending, posting or emitting an undeclared
+  event, or one with arguments that don't fit, is refused (and logged once
+  per event); so is subscribing to one. Until plugins can declare their own,
+  the host declares the events its plugins emit.
+- `forge::event` is a class template, `forge::event<A...>{name, {arg names}}`,
+  with `send`, `post` and `wanted`. `Events` lost its untyped, by-name
+  overloads (`send(name, ...)`, `post(name, ...)`, `subscribe(name,
+  handler(const args&))`, `post_to`): use a declared event, or the id-based
+  overloads, which check values against the declaration.
+  `Events::subscribe(event, handler)` gives the handler typed arguments.
+- Wasm guest ABI: `forge_on_event` and `forge_worker` are replaced by
+  `forge_dispatch(handler, ptr, len)` and one export per task,
+  `forge_task_<name>(args, len)`;
+  `forge.subscribe` takes a handler, `forge.unsubscribe` a subscription,
+  `forge.emit` takes encoded arguments and returns a status, and `forge.spawn`
+  takes a task name, encoded arguments and a handler. Modules exporting the
+  old hooks are refused ([docs/guest-abi.md](docs/guest-abi.md)).
+- Rust SDK: `Plugin::on_event`, `Plugin::worker`, `subscribe`,
+  `unsubscribe`, `emit` and `spawn(job, input)` are gone. Events are types
+  generated with the bindings (`AppTick::emit(dt)`); handlers are methods
+  marked `#[on(AppTick)]` in a `#[forge_sdk::plugin]` impl block, which also
+  replaces `export_plugin!` (still there for plugins that subscribe by hand,
+  `AppTick::on(Self::tick)`). Tasks are functions marked `#[task]`;
+  `name::spawn(args)?.then(...)` gets the result. The attributes come from a
+  new crate, `forge-sdk-macros`, which `forge-sdk` depends on and re-exports.
+- Lua: `plugin.on_event`, `plugin.worker`, `forge.subscribe`,
+  `forge.unsubscribe`, `forge.emit` and `forge.spawn` are gone (a plugin
+  table with `on_event` or `worker` is refused when it loads). Use
+  `forge.events.on(name, handler)`, `forge.events.emit(name, ...)`,
+  `plugin.tasks` and `forge.tasks.spawn(name, ...):then_(continuation)`.
+- Backend interface version 2: `plugin_worker::run(task, args)` returns a
+  `task_outcome`, which the runtime gives back to `plugin::complete`;
+  `plugin::has_worker` is `has_tasks`, `plugin_host::spawn` takes a task name
+  and arguments, and `plugin_host::worker_event` is gone.
+- Schema version 3: `events`. Versions 1 and 2 are still read.
 
 ### Added
+
+- Typed events and tasks. Host handlers get typed arguments
+  (`events.subscribe(tick, [](int64_t dt) {...})`, structured types
+  included). Plugins subscribe one handler per event, any number of them, and
+  cancel them one by one. Tasks run a plugin's function on a worker with
+  arguments of any type (Rust: anything the codec encodes; Lua: nil,
+  booleans, numbers, strings and tables), and their result or error (with its
+  code) comes back to a continuation at the next `Runtime::pump`. Generated
+  Rust bindings define an event type per event, and LuaLS definitions type
+  `forge.events.on` and `emit` for each.
 
 - `forge::error` (`<forge/error.hpp>`): a code (`errc::failed`, `denied`,
   `invalid_argument`, `not_found`, or a service's own from `errc::user`) and

@@ -6,7 +6,7 @@
 //
 //   quests.lua  keeps state between events, rewards the hero, emits events,
 //               answers a custom hook the host calls
-//   loot.lua    appraises loot on worker threads, handles a service's errors
+//   loot.lua    appraises loot in tasks on worker threads, handles a service's errors
 //   sloppy.lua  misbehaves on purpose: the sandbox contains it
 //   (inline)    a plugin loaded from a string, listening to another plugin
 //
@@ -88,6 +88,13 @@ int32_t value(int32_t level)
 
 } // namespace FORGE_SERVICE FORGE_ANY_THREAD items
 
+// The game's events, and the plugins' (declared by the host until plugins
+// declare their own): plugins' handlers get their arguments, checked.
+inline constexpr forge::event<int64_t> tick{"game.tick", {"turn"}};
+inline constexpr forge::event<std::string_view, int32_t> kill{"game.kill", {"monster", "level"}};
+inline constexpr forge::event<std::string_view, int64_t> quest_completed{"quests.completed", {"quest", "reward"}};
+inline constexpr forge::event<std::string_view, int64_t> loot_collected{"loot.collected", {"item", "value"}};
+
 // The whole plugin API, bound by C++26 reflection: every public method of a
 // class, every function of a namespace, with their parameters' names.
 void register_game(forge::registrar& r, hero_state& hero)
@@ -95,17 +102,19 @@ void register_game(forge::registrar& r, hero_state& hero)
     forge::bind<log_service>(r, "log");
     forge::bind<hero_service>(r, "hero", hero); // made with this constructor argument
     FORGE_BIND_ANNOTATED(r); // whatever is annotated FORGE_SERVICE: items
+    r.event(tick);
+    r.event(kill);
+    r.event(quest_completed);
+    r.event(loot_collected);
 }
 
 // A plugin needs no file: this one comes from a string, and listens to
 // another plugin's event.
 constexpr std::string_view inline_plugin = R"lua(
-    local herald = {}
-    function herald.on_load() forge.subscribe("quests.completed") end
-    function herald.on_event(name, quest, reward)
+    forge.events.on("quests.completed", function(quest, reward)
         log.print("hear ye! the hero completed '", quest, "' for ", reward, " gold")
-    end
-    return herald
+    end)
+    return {}
 )lua";
 
 struct monster {
@@ -147,14 +156,10 @@ int main(int argc, char** argv)
     // The host hears plugins' events too.
     int completed = 0;
     int collected = 0;
-    auto on_quest = runtime.events().subscribe("quests.completed", [&](const forge::args&) {
-        ++completed;
-        return 0;
-    });
-    auto on_loot = runtime.events().subscribe("loot.collected", [&](const forge::args& a) {
-        std::println("[host] loot: {} worth {}", a.get<std::string_view>(0), a.get<int64_t>(1));
+    auto on_quest = runtime.events().subscribe(quest_completed, [&](std::string_view, int64_t) { ++completed; });
+    auto on_loot = runtime.events().subscribe(loot_collected, [&](std::string_view item, int64_t value) {
+        std::println("[host] loot: {} worth {}", item, value);
         ++collected;
-        return 0;
     });
 
     std::println("[host] loading Lua plugins from {}", plugin_dir.string());
@@ -166,13 +171,14 @@ int main(int argc, char** argv)
     for (int64_t turn = 1; turn <= static_cast<int64_t>(kills.size()); ++turn) {
         const monster& m = kills.at(static_cast<size_t>(turn - 1));
         std::println("[host] turn {}: the hero kills a {} (level {})", turn, m.name, m.level);
-        runtime.events().send("game.tick", turn);
-        runtime.events().send("game.kill", m.name, m.level);
+        tick.send(turn);
+        kill.send(m.name, m.level);
         runtime.pump();
     }
 
-    // Workers' results come back as events: pump until they are in. The rat's
-    // loot is worthless, which hero.give_gold refuses: 4 of 5 are collected.
+    // Tasks' results come back to their continuations: pump until they are in.
+    // The rat's loot is worthless, which hero.give_gold refuses: 4 of 5 are
+    // collected.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (collected < 4 && std::chrono::steady_clock::now() < deadline) {
         runtime.pump();

@@ -17,32 +17,37 @@ struct scoreboard {
     std::string leader() const;
 };
 
+constexpr forge::event<int64_t> tick{"app.tick", {"dt"}};   // a declared, typed event
+
 forge::Runtime runtime;
 runtime.registry().add_library("app", [&](forge::registrar& r) {
     forge::bind<scoreboard>(r, "scores");  // add(player, points), leader()
+    r.event(tick);
 });
 runtime.load_plugins("plugins");           // *.wasm and *.lua, each in its own sandbox
 runtime.start();                           // their on_load hooks
-runtime.events().send("app.tick", int64_t{1});
+tick.send(1);                              // to every handler of app.tick
 ```
 
 A Rust plugin, compiled to WebAssembly:
 
 ```rust
 use forge_sdk::prelude::*;
-use forge_sdk::services::scores;      // generated from the host's services
+use forge_sdk::services::{AppTick, scores};  // generated from the host's declarations
 
 #[derive(Default)]
 struct MyPlugin;
 
-impl Plugin for MyPlugin {
-    fn on_load(&mut self) -> Result<()> {
-        scores::add("ada", 10)?;      // a typed call into the host
-        subscribe("app.tick")?;
+#[plugin]
+impl MyPlugin {
+    #[on(AppTick)]
+    fn tick(&mut self, dt: i64) -> Result<()> {  // the event's arguments, typed
+        scores::add("ada", dt)?;      // a typed call into the host
         Ok(())
     }
 }
-export_plugin!(MyPlugin);
+
+impl Plugin for MyPlugin {}           // on_load, on_unload: optional
 ```
 
 The same in Lua, as a plain `.lua` file:
@@ -51,8 +56,9 @@ The same in Lua, as a plain `.lua` file:
 local plugin = {}
 
 function plugin.on_load()
-    scores.add("ada", 10)             -- a Lua error if the host refuses it
-    forge.subscribe("app.tick")
+    forge.events.on("app.tick", function(dt)
+        scores.add("ada", dt)         -- a Lua error if the host refuses it
+    end)
 end
 
 return plugin
@@ -78,6 +84,11 @@ return plugin
   structs in Rust, tables in Lua. Rust bindings and Lua editor definitions
   are generated from the host, so a wrong call doesn't compile (Rust) or is
   flagged by your editor (Lua).
+- **Typed events and tasks.** Events are declared with the types of their
+  arguments (`forge::event<std::string_view, int64_t>`): plugins subscribe a
+  handler per event and get its arguments typed, and what anyone emits is
+  checked against the declaration. Work for the thread pool goes to tasks,
+  functions with typed arguments whose result comes back to a continuation.
 - **Secure by default.** See [Security](#security).
 - **Events** in both directions: the host and libraries call plugins back, and
   plugins notify the host and each other, whatever their language.
@@ -176,7 +187,7 @@ What a plugin gets:
   writes wasm memory only through bounds-checked copies, and a bad pointer is a
   trap, never a host memory access.
 - The services the host registered, filtered by `Config::allow_service`, and a
-  few `forge` functions (errors, events, workers). No WASI, and only Lua's safe
+  few `forge` functions (errors, events, tasks). No WASI, and only Lua's safe
   standard libraries: no files, network, clock or environment unless a service
   provides them.
 - Bounded resources. Memory, tables, stack, string and argument sizes are capped

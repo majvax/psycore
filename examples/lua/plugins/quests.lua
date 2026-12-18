@@ -12,15 +12,7 @@ local quests = {
 local kills = {} -- monster name -> count
 local completed = 0
 
-function plugin.on_load()
-    forge.subscribe("game.kill")
-    log.print(#quests, " quests available, the hero has ", hero.gold(), " gold")
-end
-
-function plugin.on_event(name, monster, level)
-    if name ~= "game.kill" then
-        return
-    end
+local function killed(monster)
     kills[monster] = (kills[monster] or 0) + 1
     for _, quest in ipairs(quests) do
         if not quest.done and quest.monster == monster and kills[monster] >= quest.needed then
@@ -28,9 +20,14 @@ function plugin.on_event(name, monster, level)
             completed = completed + 1
             local gold = hero.give_gold(quest.reward)
             log.print("quest '", quest.name, "' completed: +", quest.reward, " gold (now ", gold, ")")
-            forge.emit("quests.completed", quest.name, quest.reward)
+            forge.events.emit("quests.completed", quest.name, quest.reward)
         end
     end
+end
+
+function plugin.on_load()
+    forge.events.on("game.kill", killed)
+    log.print(#quests, " quests available, the hero has ", hero.gold(), " gold")
 end
 
 -- Called by the host: Runtime::call("quests", "report"). An integer result

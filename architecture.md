@@ -920,11 +920,17 @@ states, which move to phase 5 with `Runtime::discover`. See CHANGELOG.md)
 - Done when: `result<std::vector<user>>` round-trips through wasm and Lua, and
   every limit (depth, sizes) is tested with hostile inputs.
 
-**Phase 3: Typed events and tasks**
+**Phase 3: Typed events and tasks** (done 2026-12-18. See CHANGELOG.md)
 - `forge::event<T...>` and declared events. Per-event handlers in Lua
-  (`forge.events.on`) and Rust (`#[on]`). `forge_dispatch`.
+  (`forge.events.on`) and Rust (`#[on]`). `forge_dispatch`. (done: events are
+  declared with `registrar::event`, also through the C ABI's `add_event`;
+  plugin events are declared by the host until manifests (phase 5). Rust:
+  `#[forge_sdk::plugin]` and `#[on(AppTick)]`, from a `forge-sdk-macros`
+  crate, over a typed API usable by hand, `AppTick::on(Self::tick)`.)
 - Typed tasks with continuations. Remove `on_event` dispatch, `forge_worker`
-  and the `forge.worker` event.
+  and the `forge.worker` event. (done: `#[task]` in Rust, `plugin.tasks` in
+  Lua; the old hooks are refused when a plugin loads. A wasm module exports
+  each task, `forge_task_<name>`, so no list of tasks is kept by hand.)
 - Done when: the examples contain no event switch and no string-encoded worker
   input.
 
