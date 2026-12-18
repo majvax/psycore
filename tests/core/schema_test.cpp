@@ -179,7 +179,7 @@ TEST_CASE("schema: events, from version 3")
 {
     const auto doc = sample();
     REQUIRE(doc.events.size() == 2);
-    CHECK(doc.events[0] == forge::schema::event{"app.tick", "app", {{"dt", "i64"}}});
+    CHECK(doc.events[0] == forge::schema::event{"app.tick", "app", {{"dt", "i64"}}, {}});
     CHECK(doc.events[1].params == std::vector<forge::schema::param>{{"arg0", "str"}, {"arg1", "list<option<i32>>"}});
     CHECK(forge::schema::from_json(forge::schema::to_json(doc)) == doc);
 
@@ -201,4 +201,42 @@ TEST_CASE("schema: events, from version 3")
 
     // Older documents, without events, are still read.
     CHECK(forge::schema::from_json(R"({"version":2,"forge":"0","records":[],"services":[]})").events.empty());
+}
+
+TEST_CASE("schema: permissions, from version 4")
+{
+    struct vault {
+        int64_t open() { return 1; }
+    };
+    static constexpr forge::event<int64_t> opened{"vault.opened", {"count"}, "vault.watch"};
+    forge::Registry registry;
+    registry.declare_permission("networking", "Access the network");
+    registry.add_library("app", [](forge::registrar& r) {
+        r.service<vault>("vault").method<&vault::open>("open", {}, forge::requires_("vault.open", "networking"));
+        r.event(opened);
+    });
+    const auto doc = forge::schema::of(registry);
+    using names = std::vector<std::string>;
+    CHECK(doc.permissions
+          == std::vector<forge::schema::permission>{
+              {"networking", "Access the network", ""}, {"vault.open", "", "app"}, {"vault.watch", "", "app"}});
+    CHECK(doc.services[0].methods[0].permissions == names{"networking", "vault.open"});
+    CHECK(doc.events[0].permissions == names{"vault.watch"});
+    CHECK(forge::schema::from_json(forge::schema::to_json(doc)) == doc);
+
+    auto bad = doc;
+    bad.version = 3;
+    CHECK(forge::schema::validate(bad).contains("version 4"));
+    bad = doc;
+    bad.permissions[0].name = "Net";
+    CHECK(forge::schema::validate(bad).contains("invalid permission name"));
+    bad = doc;
+    bad.permissions.push_back(doc.permissions[0]);
+    CHECK(forge::schema::validate(bad).contains("described twice"));
+    bad = doc;
+    bad.services[0].methods[0].permissions.emplace_back("unlisted");
+    CHECK(forge::schema::validate(bad).contains("permission unlisted is not listed"));
+    bad = doc;
+    bad.events[0].permissions.emplace_back("unlisted");
+    CHECK(forge::schema::validate(bad).contains("permission unlisted is not listed"));
 }

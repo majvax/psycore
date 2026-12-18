@@ -1,4 +1,5 @@
 #include <forge/events.hpp>
+#include <forge/manifest.hpp>
 #include <forge/registry.hpp>
 #include <forge/version.hpp>
 
@@ -122,6 +123,66 @@ const Event* Registry::find_event(std::string_view name) const
     return it == events_list_.end() ? nullptr : &*it;
 }
 
+void Registry::declare_permission(std::string_view name, std::string_view description)
+{
+    check_open(std::format("permission {}", name));
+    const std::string n(name);
+    const std::string d(description);
+    if (declare_permission(this, n.c_str(), d.c_str()) != 0) {
+        throw registry_error(std::format("cannot declare permission '{}': invalid name ([a-z0-9_] segments "
+                                         "joined by dots, at most 128 bytes)",
+                                         name));
+    }
+}
+
+const Permission* Registry::find_permission(std::string_view name) const
+{
+    auto it = std::ranges::find(permissions_, name, &Permission::name);
+    return it == permissions_.end() ? nullptr : &*it;
+}
+
+int32_t Registry::permission_id(std::string_view name) const
+{
+    auto it = std::ranges::find(permissions_, name, &Permission::name);
+    return it == permissions_.end() ? -1 : static_cast<int32_t>(it - permissions_.begin());
+}
+
+std::string Registry::use_permissions(const forge_signature& sig, std::string_view owner,
+                                      std::vector<std::string>& names, std::vector<uint32_t>& ids)
+{
+    if (sig.permission_count > 64 || (sig.permission_count > 0 && sig.permissions == nullptr)) {
+        return "invalid permissions";
+    }
+    for (uint32_t i = 0; i < sig.permission_count; ++i) {
+        const char* name = sig.permissions[i];
+        if (name == nullptr || !valid_permission_name(name)) {
+            return std::format("'{}' is not a permission name ([a-z0-9_] segments joined by dots)",
+                               name != nullptr ? name : "");
+        }
+        const std::string_view n(name);
+        int32_t id = permission_id(n);
+        if (id < 0) {
+            // One of the owner's own: declared by using it.
+            if (owner.empty() || !n.starts_with(owner) || n.size() <= owner.size() + 1 || n[owner.size()] != '.') {
+                return std::format(
+                    "permission {} is not declared (declare_permission), nor one of {}'s own ({}.<scope>)", n,
+                    owner.empty() ? std::string_view("a service") : owner,
+                    owner.empty() ? std::string_view("<service>") : owner);
+            }
+            permissions_.push_back({std::string(n), {}, current_library_});
+            id = static_cast<int32_t>(permissions_.size() - 1);
+        }
+        if (!std::ranges::contains(ids, static_cast<uint32_t>(id))) {
+            ids.push_back(static_cast<uint32_t>(id));
+        }
+    }
+    std::ranges::sort(ids);
+    for (uint32_t id : ids) {
+        names.push_back(permissions_[id].name);
+    }
+    return {};
+}
+
 bool Registry::supports_shared_libraries()
 {
     return FORGE_WITH_SHARED_LIBRARIES != 0;
@@ -170,8 +231,10 @@ void Registry::add_library_impl(std::string_view name, const std::function<int32
     const size_t before = services_.size();
     const size_t types_before = types_.types().size();
     const size_t events_before = events_list_.size();
+    const size_t permissions_before = permissions_.size();
     current_library_ = name;
-    const forge_registrar registrar{FORGE_ABI_VERSION, this, events_, &add_service, &add_method, &add_type, &add_event};
+    const forge_registrar registrar{FORGE_ABI_VERSION, this,      events_,    &add_service,
+                                    &add_method,       &add_type, &add_event, &declare_permission};
     int32_t status = 1;
     try {
         status = init(&registrar);
@@ -191,6 +254,7 @@ void Registry::add_library_impl(std::string_view name, const std::function<int32
             events_list_.pop_back();
         }
         types_.truncate(types_before);
+        permissions_.resize(permissions_before);
         throw registry_error(std::format("library {} failed to initialize (status {})", name, status));
     }
 }
@@ -296,9 +360,16 @@ int32_t Registry::add_method(void* host, int32_t service, const char* name, cons
         return reject("unsupported signature");
     }
 
+    // A scoped permission is under the service's name, in lowercase only.
+    std::vector<std::string> permissions;
+    std::vector<uint32_t> permission_ids;
+    if (std::string why = self.use_permissions(*sig, svc.name, permissions, permission_ids); !why.empty()) {
+        return reject(why);
+    }
+
     std::string import = import_name(self.types_, name, signature);
-    svc.methods.push_back(
-        {name, std::move(signature), fn, sig->flags & FORGE_METHOD_ANY_THREAD, std::move(import), &self.types_});
+    svc.methods.push_back({name, std::move(signature), fn, sig->flags & FORGE_METHOD_ANY_THREAD, std::move(import),
+                           &self.types_, std::move(permissions), std::move(permission_ids)});
     detail::log(self.log_, log_level::debug, "    method {}.{}", svc.name, svc.methods.back().import_name());
     return 0;
 }
@@ -369,19 +440,49 @@ int32_t Registry::add_event(void* host, const char* name, const forge_signature*
     if (signature.variadic() || !valid_signature(self.types_, signature)) {
         return reject("unsupported argument types");
     }
+    // An event's permissions: declared ones, or those of one of the library's services.
+    std::vector<std::string> permissions;
+    std::vector<uint32_t> permission_ids;
+    std::string_view owner;
+    const std::string_view n(name);
+    for (const Service& svc : self.services_) {
+        if (svc.library == self.current_library_ && n.starts_with(svc.name) && n.size() > svc.name.size()
+            && n[svc.name.size()] == '.') {
+            owner = svc.name;
+        }
+    }
+    if (std::string why = self.use_permissions(*sig, owner, permissions, permission_ids); !why.empty()) {
+        return reject(why);
+    }
     if (const Event* other = self.find_event(name)) {
         // The same event from another library: fine if it carries the same values.
-        if (other->signature.params != signature.params) {
-            return reject(std::format("declared by library {} with other types", other->library));
+        if (other->signature.params != signature.params || other->permissions != permissions) {
+            return reject(std::format("declared by library {} with other types or permissions", other->library));
         }
         return 0;
     }
-    self.events_list_.push_back({name, std::move(signature), self.current_library_, &self.types_});
+    self.events_list_.push_back({name, std::move(signature), self.current_library_, &self.types_,
+                                 std::move(permissions), std::move(permission_ids)});
     if (self.declare_to_ != nullptr && !self.declare_to_->declare(self.events_list_.back())) {
         self.events_list_.pop_back();
         return reject("refused by the runtime's events");
     }
     detail::log(self.log_, log_level::debug, "  event {}", name);
+    return 0;
+}
+
+int32_t Registry::declare_permission(void* host, const char* name, const char* description)
+{
+    auto& self = *static_cast<Registry*>(host);
+    if (name == nullptr || !valid_permission_name(name) || self.sealed_) {
+        detail::log(self.log_, log_level::error, "Library {}: cannot declare permission '{}'", self.current_library_,
+                    name != nullptr ? name : "");
+        return -1;
+    }
+    if (self.find_permission(name) == nullptr) {
+        self.permissions_.push_back({name, description != nullptr ? description : "", self.current_library_});
+        detail::log(self.log_, log_level::debug, "  permission {}", name);
+    }
     return 0;
 }
 

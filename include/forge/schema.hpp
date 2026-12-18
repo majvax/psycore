@@ -11,7 +11,7 @@
 // Versioned: `version` is bumped on any change a reader must know about.
 // Unknown fields are refused when reading, so a newer schema is never
 // half-understood. Version 2 added records and structured types, version 3
-// events.
+// events, version 4 permissions.
 //
 // Types are written as text: the scalars "i32" "i64" "f64" "bool" "str"
 // "bytes", "list<T>", "option<T>", or the name of a record of `records`.
@@ -27,7 +27,7 @@
 
 namespace forge::schema {
 
-inline constexpr uint32_t current_version = 3;
+inline constexpr uint32_t current_version = 4;
 
 // A schema could not be read, or does not describe a valid set of services.
 class schema_error : public std::runtime_error {
@@ -56,6 +56,7 @@ struct method {
     std::vector<param> params;
     std::string result = "void"; // a param type but "args", or "void"
     bool any_thread = false; // callable from plugin workers
+    std::vector<std::string> permissions; // needed to call it (all of them)
 
     bool operator==(const method&) const = default;
 };
@@ -74,8 +75,18 @@ struct event {
     std::string name;
     std::string library; // the library that declared it first
     std::vector<param> params;
+    std::vector<std::string> permissions; // needed to get it (all of them)
 
     bool operator==(const event&) const = default;
+};
+
+// A permission plugins may be granted (Registry::permissions).
+struct permission {
+    std::string name;
+    std::string description;
+    std::string library; // "" for the host
+
+    bool operator==(const permission&) const = default;
 };
 
 struct document {
@@ -84,6 +95,7 @@ struct document {
     std::vector<record> records;
     std::vector<service> services;
     std::vector<event> events;
+    std::vector<permission> permissions; // those methods and events use are listed
 
     bool operator==(const document&) const = default;
 };

@@ -29,6 +29,11 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   a deprecation warning.
 - Error messages from service calls that the kernel refuses now read
   `<service>.<method>: <why>`.
+- C ABI version 5 (`FORGE_ABI_VERSION`): libraries must be rebuilt.
+  `forge_signature` gained `permissions` and `permission_count` (what a
+  method needs, or an event), and `forge_registrar` `declare_permission`.
+- Schema version 4: `permissions`, on methods and events and as a list.
+  Older documents are still read.
 - C ABI version 4 (`FORGE_ABI_VERSION`): libraries must be rebuilt.
   `forge_signature`'s parameter and result types are `uint32_t` type
   references, `forge_registrar` gained `add_type`, and `FORGE_TYPE_BYTES`
@@ -92,6 +97,17 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   ones.
 
 ### Added
+
+- Permissions, declared (docs/permissions.md). A service's own are scoped
+  under its name (`user.write`); global ones (`networking`) are declared by
+  the host (`Registry::declare_permission`) or a library
+  (`registrar::permission`). Methods need them by annotation
+  (`[[= forge::perm::scoped("write")]]`, `[[= forge::perm::global("networking")]]`,
+  on a class or namespace for each of its methods) or by hand
+  (`.method<&f>("f", {}, forge::requires_("user.write"))`), and an event by
+  its declaration (`forge::event<...>{"user.changed", {"id"}, "user.observe"}`).
+  `Registry::permissions()`, `Method::permissions`, `Event::permissions`;
+  generated bindings document what each method needs.
 
 - Plugins declare their own events in their manifest
   (`integration.events.emit`, with the types of their arguments), and the

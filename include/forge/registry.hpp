@@ -46,6 +46,10 @@ struct Method {
     std::string import;
     // The registry's types, which the signature's structured types refer to.
     const type_table* types = nullptr;
+    // The permissions a plugin needs to call it (all of them): their names,
+    // and their indices in Registry::permissions(), sorted.
+    std::vector<std::string> permissions;
+    std::vector<uint32_t> permission_ids;
 
     [[nodiscard]] bool any_thread() const { return (flags & FORGE_METHOD_ANY_THREAD) != 0; }
     [[nodiscard]] const std::string& import_name() const { return import; }
@@ -66,6 +70,18 @@ struct Event {
     std::string library; // the first library that declared it
     // The registry's types, which the signature's structured types refer to.
     const type_table* types = nullptr;
+    // The permissions a plugin needs to get it (all of them), as Method's.
+    std::vector<std::string> permissions;
+    std::vector<uint32_t> permission_ids;
+};
+
+// A permission plugins may be granted: "networking" (declared by the host or
+// a library), "user.write" (one of service user's own, declared by its
+// methods using it).
+struct Permission {
+    std::string name;
+    std::string description; // what it gives, for the user; may be empty
+    std::string library; // the library that declared it ("" for the host)
 };
 
 // Event names: segments of [A-Za-z_][A-Za-z0-9_]* joined by dots ("app.tick"),
@@ -124,6 +140,17 @@ public:
     [[nodiscard]] const std::deque<Event>& events() const { return events_list_; }
     [[nodiscard]] const Event* find_event(std::string_view name) const;
 
+    // Declares permission `name` ([a-z0-9_] segments joined by dots, at most
+    // 128 bytes), giving what it is for. Declaring it again changes nothing.
+    // Before the registry is sealed; throws registry_error.
+    void declare_permission(std::string_view name, std::string_view description);
+    // The declared permissions, in declaration order: a permission's index
+    // here is its id (Method::permission_ids).
+    [[nodiscard]] const std::deque<Permission>& permissions() const { return permissions_; }
+    [[nodiscard]] const Permission* find_permission(std::string_view name) const;
+    // Its index in permissions(), or -1.
+    [[nodiscard]] int32_t permission_id(std::string_view name) const;
+
     // No more libraries: plugins are being linked against these services.
     void seal() { sealed_ = true; }
     [[nodiscard]] bool sealed() const { return sealed_; }
@@ -139,6 +166,11 @@ private:
                               forge_method_fn fn);
     static uint32_t add_type(void* host, const forge_type_desc* desc);
     static int32_t add_event(void* host, const char* name, const forge_signature* signature);
+    static int32_t declare_permission(void* host, const char* name, const char* description);
+    // The ids of `sig`'s permissions, in `names` too (sorted): each declared,
+    // or one of service `owner`'s own (declared now); an error message if not.
+    std::string use_permissions(const forge_signature& sig, std::string_view owner, std::vector<std::string>& names,
+                                std::vector<uint32_t>& ids);
 
     const forge_events* events_;
     Events* declare_to_ = nullptr;
@@ -150,6 +182,7 @@ private:
     std::vector<Service> services_;
     type_table types_;
     std::deque<Event> events_list_; // stable addresses: Events points to them
+    std::deque<Permission> permissions_;
 };
 
 } // namespace forge

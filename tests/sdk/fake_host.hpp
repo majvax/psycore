@@ -21,6 +21,7 @@ struct fake_host {
         forge::type_ref result;
         uint32_t flags;
         forge_method_fn fn;
+        std::vector<std::string> permissions;
     };
     struct service {
         std::string name;
@@ -32,9 +33,15 @@ struct fake_host {
         std::string name;
         std::vector<forge::type_ref> params;
         std::vector<std::string> names;
+        std::vector<std::string> permissions;
+    };
+    struct permission {
+        std::string name;
+        std::string description;
     };
     std::vector<service> services;
     std::vector<event> events;
+    std::vector<permission> permissions;
     forge::type_table types;
 
     ~fake_host()
@@ -61,9 +68,12 @@ struct fake_host {
                 },
                 [](void* host, int32_t svc, const char* name, const forge_signature* sig, forge_method_fn fn) {
                     auto& self = *static_cast<fake_host*>(host);
-                    method m{name, {sig->params, sig->params + sig->param_count}, {}, sig->result, sig->flags, fn};
+                    method m{name, {sig->params, sig->params + sig->param_count}, {}, sig->result, sig->flags, fn, {}};
                     for (uint32_t i = 0; i < sig->param_count; ++i) {
                         m.names.emplace_back(sig->param_names[i]);
+                    }
+                    for (uint32_t i = 0; i < sig->permission_count; ++i) {
+                        m.permissions.emplace_back(sig->permissions[i]);
                     }
                     self.services[static_cast<size_t>(svc)].methods.push_back(std::move(m));
                     return 0;
@@ -88,11 +98,18 @@ struct fake_host {
                 },
                 [](void* host, const char* name, const forge_signature* sig) -> int32_t {
                     auto& self = *static_cast<fake_host*>(host);
-                    event e{name, {sig->params, sig->params + sig->param_count}, {}};
+                    event e{name, {sig->params, sig->params + sig->param_count}, {}, {}};
                     for (uint32_t i = 0; i < sig->param_count; ++i) {
                         e.names.emplace_back(sig->param_names[i]);
                     }
+                    for (uint32_t i = 0; i < sig->permission_count; ++i) {
+                        e.permissions.emplace_back(sig->permissions[i]);
+                    }
                     self.events.push_back(std::move(e));
+                    return 0;
+                },
+                [](void* host, const char* name, const char* description) -> int32_t {
+                    static_cast<fake_host*>(host)->permissions.push_back({name, description});
                     return 0;
                 }};
     }

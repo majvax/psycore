@@ -67,7 +67,9 @@ inline int32_t count(const forge::args& a)
 {
     return static_cast<int32_t>(a.size());
 }
-FORGE_IGNORE inline void debug(const int*) { }
+FORGE_IGNORE inline void debug(const int*)
+{
+}
 
 namespace inner {
 inline int64_t hidden()
@@ -122,10 +124,11 @@ TEST_CASE("bind<^^ns> exports the functions of a namespace, with no object")
 {
     fake_host host;
     const forge_registrar r = host.registrar();
-    REQUIRE(forge::run_library_init(&r, [](forge::registrar& reg) {
-                forge::bind<^^geometry>(reg);
-                forge::bind<^^geometry>(reg, "geo"); // under another name
-            })
+    REQUIRE(forge::run_library_init(&r,
+                                    [](forge::registrar& reg) {
+                                        forge::bind<^^geometry>(reg);
+                                        forge::bind<^^geometry>(reg, "geo"); // under another name
+                                    })
             == 0);
 
     CHECK(host.instance("geometry") == nullptr);
@@ -156,7 +159,7 @@ inline bool valid(int64_t score)
 {
     return score >= 0;
 }
-} // namespace FORGE_SERVICE FORGE_ANY_THREAD rules
+} // namespace FORGE_SERVICEFORGE_ANY_THREAD rules
 
 } // namespace game
 
@@ -184,4 +187,76 @@ TEST_CASE("FORGE_BIND_ANNOTATED finds annotated classes and namespaces at any de
     CHECK(invoke(host, "rules", "valid", {forge::to_abi(int64_t{-1})}).value.as.b == false);
     CHECK(host.find("rules", "valid").flags == FORGE_METHOD_ANY_THREAD);
     CHECK(invoke(host, "local", "one", {}).value.as.i64 == 1);
+}
+
+// ---------------------------------------------------------------- permissions
+
+namespace accounts {
+
+class FORGE_SERVICE[[= forge::perm::scoped("read")]] user_t {
+public:
+    int64_t get(int64_t id) const { return id; } // user.read
+
+    [[= forge::perm::scoped("write")]][[= forge::perm::global("networking")]] int64_t fetch_and_update()
+    {
+        return 2;
+    } // user.read, user.write, networking
+};
+
+namespace FORGE_SERVICE audit {
+[[= forge::perm::global("admin")]] inline int64_t entries()
+{
+    return 0;
+}
+inline int64_t open() // none
+{
+    return 1;
+}
+} // namespace FORGE_SERVICE audit
+
+} // namespace accounts
+
+TEST_CASE("permission annotations: a class's apply to each method, a method's add to them")
+{
+    fake_host host;
+    const forge_registrar r = host.registrar();
+    REQUIRE(forge::run_library_init(&r,
+                                    [](forge::registrar& reg) {
+                                        forge::bind<accounts::user_t>(reg);
+                                        forge::bind<accounts::user_t>(
+                                            reg, "member"); // scoped ones follow the service's name
+                                        forge::bind<^^accounts::audit>(reg);
+                                    })
+            == 0);
+    using names = std::vector<std::string>;
+    CHECK(host.find("user", "get").permissions == names{"user.read"});
+    CHECK(host.find("user", "fetch_and_update").permissions == names{"user.read", "user.write", "networking"});
+    CHECK(host.find("member", "fetch_and_update").permissions == names{"member.read", "member.write", "networking"});
+    CHECK(host.find("audit", "entries").permissions == names{"admin"});
+    CHECK(host.find("audit", "open").permissions.empty());
+}
+
+TEST_CASE("permissions by hand: requires_, registrar::permission, an event's permission")
+{
+    struct box {
+        int64_t open() { return 1; }
+    };
+    static constexpr forge::event<int64_t> opened{"box.opened", {"count"}, "box.watch"};
+    fake_host host;
+    const forge_registrar r = host.registrar();
+    REQUIRE(forge::run_library_init(&r,
+                                    [](forge::registrar& reg) {
+                                        reg.permission("networking", "Access the network");
+                                        reg.service<box>("box").method<&box::open>(
+                                            "open", {}, forge::requires_("box.open", "networking"), forge::any_thread);
+                                        reg.event(opened);
+                                    })
+            == 0);
+    using names = std::vector<std::string>;
+    CHECK(host.permissions.size() == 1);
+    CHECK(host.permissions.at(0).name == "networking");
+    CHECK(host.permissions.at(0).description == "Access the network");
+    CHECK(host.find("box", "open").permissions == names{"box.open", "networking"});
+    CHECK(host.find("box", "open").flags == FORGE_METHOD_ANY_THREAD);
+    CHECK(host.events.at(0).permissions == names{"box.watch"});
 }

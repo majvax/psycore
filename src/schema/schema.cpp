@@ -1,6 +1,7 @@
 // The schema (forge/schema.hpp), read and written as JSON by glaze: the
 // structs are plain aggregates, which glaze reflects over, so the JSON keys
 // are the field names.
+#include <forge/manifest.hpp>
 #include <forge/schema.hpp>
 #include <forge/version.hpp>
 
@@ -117,7 +118,7 @@ document of(const Registry& registry)
     for (const Service& s : registry.services()) {
         service out{s.name, s.library, {}};
         for (const Method& m : s.methods) {
-            method mo{m.name, {}, name(m.signature.result), m.any_thread()};
+            method mo{m.name, {}, name(m.signature.result), m.any_thread(), m.permissions};
             for (size_t i = 0; i < m.signature.params.size(); ++i) {
                 mo.params.push_back({i < m.signature.names.size() ? m.signature.names[i] : std::format("arg{}", i),
                                      name(m.signature.params[i])});
@@ -127,12 +128,15 @@ document of(const Registry& registry)
         doc.services.push_back(std::move(out));
     }
     for (const Event& e : registry.events()) {
-        event out{e.name, e.library, {}};
+        event out{e.name, e.library, {}, e.permissions};
         for (size_t i = 0; i < e.signature.params.size(); ++i) {
             out.params.push_back({i < e.signature.names.size() ? e.signature.names[i] : std::format("arg{}", i),
                                   name(e.signature.params[i])});
         }
         doc.events.push_back(std::move(out));
+    }
+    for (const Permission& p : registry.permissions()) {
+        doc.permissions.push_back({p.name, p.description, p.library});
     }
     return doc;
 }
@@ -149,6 +153,27 @@ std::string validate(const document& doc)
     if (doc.version < 3 && !doc.events.empty()) {
         return "events need schema version 3";
     }
+    if (doc.version < 4 && !doc.permissions.empty()) {
+        return "permissions need schema version 4";
+    }
+    std::unordered_set<std::string_view> permissions;
+    for (const permission& p : doc.permissions) {
+        if (!valid_permission_name(p.name)) {
+            return std::format("invalid permission name '{}'", p.name);
+        }
+        if (!permissions.insert(p.name).second) {
+            return std::format("permission {} is described twice", p.name);
+        }
+    }
+    // Why `list` (of `where`) names a permission the document doesn't list.
+    const auto unlisted = [&](std::string_view where, const std::vector<std::string>& list) -> std::string {
+        for (const std::string& name : list) {
+            if (!permissions.contains(name)) {
+                return std::format("{}: permission {} is not listed in permissions", where, name);
+            }
+        }
+        return {};
+    };
     type_table types;
     try {
         types = types_of(doc);
@@ -180,6 +205,9 @@ std::string validate(const document& doc)
             if (!methods.insert(m.name).second) {
                 return std::format("{} is described twice", where);
             }
+            if (std::string why = unlisted(where, m.permissions); !why.empty()) {
+                return why;
+            }
             const type_ref result = m.result == "void" ? type_ref{FORGE_TYPE_VOID} : type_ref_of(m.result);
             if ((result == 0 && m.result != "void") || result == FORGE_TYPE_ARGS) {
                 return std::format("{}: invalid result type '{}'", where, m.result);
@@ -206,6 +234,9 @@ std::string validate(const document& doc)
         }
         if (!events.insert(e.name).second) {
             return std::format("event {} is described twice", e.name);
+        }
+        if (std::string why = unlisted(std::format("event {}", e.name), e.permissions); !why.empty()) {
+            return why;
         }
         std::unordered_set<std::string_view> params;
         for (const param& p : e.params) {

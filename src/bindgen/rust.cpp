@@ -233,6 +233,11 @@ void method_bindings(std::string& out, const type_table& types, std::string_view
     if (method.any_thread()) {
         signature_doc += " (callable from workers)";
     }
+    if (!method.permissions.empty()) {
+        signature_doc += std::format("\n    ///\n    /// Needs permission{} {} (in the manifest, and granted):\n"
+                                     "    /// `Error::Denied` otherwise.",
+                                     method.permissions.size() == 1 ? "" : "s", detail::join(method.permissions));
+    }
     std::format_to(o(out), "{}\n    pub fn {}({}) -> Result<{}> {{\n{}        {}\n    }}\n\n", signature_doc, name,
                    params, rust_result, prelude, body);
 }

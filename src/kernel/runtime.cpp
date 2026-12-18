@@ -302,7 +302,7 @@ struct Runtime::impl final : plugin_host {
                 }
                 plugin_event& pe = plugin_events.emplace_back();
                 pe.types = std::move(types);
-                pe.event = Event{e.name, std::move(sig), id, pe.types.get()};
+                pe.event = Event{e.name, std::move(sig), id, pe.types.get(), {}, {}};
                 pe.owner = id;
                 if (!events_.declare(pe.event)) {
                     pe.live = false;

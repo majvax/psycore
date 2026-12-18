@@ -36,6 +36,19 @@
 //         .method<&scores::leader>("leader", {}, forge::any_thread);
 //     r.service("math").function<&square_root>("sqrt", {"x"});  // plain functions: no object
 //
+// Permissions: what a plugin must be granted to call a method (docs/permissions.md).
+// A service's own are scoped under its name (`user.write`); global ones
+// (`networking`) are declared by the host (Registry::declare_permission) or
+// a library (registrar::permission) first. On a class or a namespace, they
+// apply to each of its methods; on a method, they add to those:
+//
+//     class FORGE_SERVICE [[= forge::perm::scoped("read")]] user_t {    // user.read
+//         [[= forge::perm::scoped("write")]] [[= forge::perm::global("networking")]]
+//         std::vector<std::string> fetch_and_update();                  // + user.write, networking
+//     };
+//     r.service<user_t>("user").method<&user_t::fetch_and_update>("fetch_and_update", {},
+//                                                                 forge::requires_("user.write", "networking"));
+//
 // Parameter and return types: int32_t, int64_t, double, bool, std::string_view,
 // std::string (and void results), or a single `const forge::args&` parameter
 // for variadic methods. Exceptions thrown by a method become errors returned
@@ -60,6 +73,7 @@
 #include <forge/error.hpp>
 #include <forge/value.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <concepts>
@@ -69,6 +83,7 @@
 #include <format>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -93,6 +108,47 @@ namespace forge {
 
 // Method flag: safe to call from any thread (plugin workers may call it).
 inline constexpr uint32_t any_thread = FORGE_METHOD_ANY_THREAD;
+
+// The permissions a method needs (all of them), by their full names:
+// service_ref::method<&user_t::fetch>("fetch", {}, forge::requires_("user.write", "networking")).
+struct permission_list {
+    std::vector<std::string> names;
+};
+
+template <class... S>
+    requires(std::constructible_from<std::string, S> && ...)
+permission_list requires_(S&&... names)
+{
+    return {{std::string(std::forward<S>(names))...}};
+}
+
+namespace perm {
+
+// Annotations: a permission a service's methods need (on the class or the
+// namespace) or a method needs (on it).
+#if defined(__cpp_impl_reflection)
+// One of the service's own, under its name: scoped("write") on service user is user.write.
+struct scoped {
+    const char* scope;
+    consteval explicit scoped(std::string_view s) : scope(std::define_static_string(s)) { }
+};
+// One declared by the host or a library: global("networking").
+struct global {
+    const char* name;
+    consteval explicit global(std::string_view s) : name(std::define_static_string(s)) { }
+};
+#else
+struct scoped {
+    const char* scope;
+    constexpr explicit scoped(const char* s) : scope(s) { }
+};
+struct global {
+    const char* name;
+    constexpr explicit global(const char* s) : name(s) { }
+};
+#endif
+
+} // namespace perm
 
 namespace detail {
 
@@ -348,7 +404,8 @@ void thunk(void* instance, forge_call* call) noexcept
 // Registers one method of service `id` with the host. Throws on refusal.
 template <class Info>
 void add_method(const forge_registrar* r, int32_t id, std::string_view service, std::string_view name,
-                std::span<const char* const> param_names, uint32_t flags, forge_method_fn fn)
+                std::span<const char* const> param_names, uint32_t flags, forge_method_fn fn,
+                std::span<const std::string> permissions = {})
 {
     using traits = typename Info::traits;
     const std::string method_name(name);
@@ -357,7 +414,13 @@ void add_method(const forge_registrar* r, int32_t id, std::string_view service, 
         return std::array<type_ref, traits::arity>{type_ref_of<std::tuple_element_t<I, typename traits::params>>(r)...};
     }(std::make_index_sequence<traits::arity>{});
     const type_ref result = type_ref_of<typename Info::result_type>(r);
-    const forge_signature sig{params.data(), param_names.data(), static_cast<uint32_t>(params.size()), result, flags};
+    std::vector<const char*> perms;
+    perms.reserve(permissions.size());
+    for (const std::string& p : permissions) {
+        perms.push_back(p.c_str());
+    }
+    const forge_signature sig{params.data(), param_names.data(), static_cast<uint32_t>(params.size()), result,
+                              flags,         perms.data(),       static_cast<uint32_t>(perms.size())};
     if (r->add_method(r->host, id, method_name.c_str(), &sig, fn) != 0) {
         throw std::runtime_error(std::format("cannot register method {}.{}", service, name));
     }
@@ -377,7 +440,8 @@ inline std::vector<std::string> param_names_or_default(size_t count, std::initia
 // Registers F (described by Info) with the names in `param_names`.
 template <auto F, class Info, class Self>
 void add_described(const forge_registrar* r, int32_t id, std::string_view service, std::string_view name,
-                   std::initializer_list<std::string_view> param_names, uint32_t flags)
+                   std::initializer_list<std::string_view> param_names, uint32_t flags,
+                   const permission_list& permissions = {})
 {
     static_assert(Info::valid_result, "unsupported forge result type: use void, int32_t, int64_t, double, "
                                       "bool, std::string, std::string_view, or an encodable type "
@@ -392,7 +456,7 @@ void add_described(const forge_registrar* r, int32_t id, std::string_view servic
     for (const std::string& n : names) {
         ptrs.push_back(n.c_str());
     }
-    add_method<Info>(r, id, service, name, ptrs, flags, &thunk<F, Info, Self>);
+    add_method<Info>(r, id, service, name, ptrs, flags, &thunk<F, Info, Self>, permissions.names);
 }
 
 // The host's events, set when the library is initialized. One per binary: each
@@ -430,12 +494,34 @@ public:
         return *this;
     }
 
+    // The same, for a method needing `permissions` (forge::requires_(...)).
+    template <auto F>
+    service_ref& method(std::string_view name, std::initializer_list<std::string_view> param_names,
+                        const permission_list& permissions, uint32_t flags = 0)
+    {
+        static_assert(!std::is_void_v<T>, "this service has no object: export plain functions with function<&f>()");
+        using info = detail::method_info<F>;
+        static_assert(std::is_same_v<typename info::cls, T> || std::is_base_of_v<typename info::cls, T>,
+                      "the method belongs to another class");
+        detail::add_described<F, info, T>(r_, id_, name_, name, param_names, flags, permissions);
+        return *this;
+    }
+
     // Exports plain function F (`R f(P...)`, no object) as `name`.
     template <auto F>
     service_ref& function(std::string_view name, std::initializer_list<std::string_view> param_names = {},
                           uint32_t flags = 0)
     {
         detail::add_described<F, detail::function_info<F>, void>(r_, id_, name_, name, param_names, flags);
+        return *this;
+    }
+
+    // The same, for a function needing `permissions` (forge::requires_(...)).
+    template <auto F>
+    service_ref& function(std::string_view name, std::initializer_list<std::string_view> param_names,
+                          const permission_list& permissions, uint32_t flags = 0)
+    {
+        detail::add_described<F, detail::function_info<F>, void>(r_, id_, name_, name, param_names, flags, permissions);
         return *this;
     }
 
@@ -489,6 +575,18 @@ public:
     // invalid, or was declared with other types.
     template <class... A>
     void event(const forge::event<A...>& e);
+
+    // Declares permission `name` ([a-z0-9_] segments joined by dots, at most
+    // 128 bytes), with what it gives, for the user. Declaring it again
+    // changes nothing. Throws if the name is invalid.
+    void permission(std::string_view name, std::string_view description = {})
+    {
+        const std::string n(name);
+        const std::string d(description);
+        if (r_->declare_permission == nullptr || r_->declare_permission(r_->host, n.c_str(), d.c_str()) != 0) {
+            throw std::runtime_error(std::format("cannot declare permission '{}'", name));
+        }
+    }
 
     [[nodiscard]] const forge_registrar* abi() const { return r_; }
 
@@ -573,10 +671,19 @@ public:
     static constexpr size_t arity = sizeof...(A);
 
     // `names` name the arguments in generated bindings (argN if empty).
-    constexpr explicit event(std::string_view name, names_type names = {}) : name_(name), names_(names) { }
+    // `permission`: what a plugin must be granted to get it ("" for none);
+    // declared, or one of a service of the same library's ("user.observe"
+    // for event user.changed).
+    constexpr explicit event(std::string_view name, names_type names = {}, std::string_view permission = {})
+        : name_(name)
+        , names_(names)
+        , permission_(permission)
+    {
+    }
 
     [[nodiscard]] constexpr std::string_view name() const { return name_; }
     [[nodiscard]] constexpr const names_type& names() const { return names_; }
+    [[nodiscard]] constexpr std::string_view permission() const { return permission_; }
 
     // Whether anyone subscribed to it: skip building costly arguments.
     [[nodiscard]] bool wanted() const
@@ -619,6 +726,7 @@ private:
 
     std::string_view name_;
     names_type names_;
+    std::string_view permission_;
 };
 
 template <class... A>
@@ -640,9 +748,18 @@ void registrar::event(const forge::event<A...>& e)
     for (size_t i = 0; i < names.size(); ++i) {
         ptrs[i] = names[i].c_str();
     }
-    const forge_signature sig{params.data(), ptrs.data(), static_cast<uint32_t>(sizeof...(A)), FORGE_TYPE_VOID, 0};
+    const std::string permission(e.permission());
+    const char* perm = permission.c_str();
+    const forge_signature sig{params.data(),
+                              ptrs.data(),
+                              static_cast<uint32_t>(sizeof...(A)),
+                              FORGE_TYPE_VOID,
+                              0,
+                              &perm,
+                              permission.empty() ? 0u : 1u};
     if (r_->add_event(r_->host, name.c_str(), &sig) != 0) {
-        throw std::runtime_error(std::format("cannot declare event {} (invalid, or declared with other types)", name));
+        throw std::runtime_error(
+            std::format("cannot declare event {} (invalid, or declared with other types or permissions)", name));
     }
 }
 
@@ -806,8 +923,45 @@ consteval std::string_view unsupported_message(meta::info m)
           "std::string_view, void results, or a single const forge::args&); mark it FORGE_IGNORE to leave it out");
 }
 
-// Registers member M (a method of Self, or a namespace's function).
-template <meta::info M, class Self>
+// The scopes of the perm::scoped annotations on `entity`.
+consteval std::vector<const char*> scoped_permissions(meta::info entity)
+{
+    std::vector<const char*> out;
+    for (meta::info a : meta::annotations_of_with_type(entity, ^^perm::scoped)) {
+        out.push_back(meta::extract<perm::scoped>(a).scope);
+    }
+    return out;
+}
+
+// The names of the perm::global annotations on `entity`.
+consteval std::vector<const char*> global_permissions(meta::info entity)
+{
+    std::vector<const char*> out;
+    for (meta::info a : meta::annotations_of_with_type(entity, ^^perm::global)) {
+        out.push_back(meta::extract<perm::global>(a).name);
+    }
+    return out;
+}
+
+// The permissions a member of service `service` annotated so needs.
+template <meta::info Entity>
+std::vector<std::string> annotated_permissions(std::string_view service)
+{
+    static constexpr auto scoped = std::define_static_array(scoped_permissions(Entity));
+    static constexpr auto global = std::define_static_array(global_permissions(Entity));
+    std::vector<std::string> out;
+    for (const char* scope : scoped) {
+        out.push_back(std::format("{}.{}", service, scope));
+    }
+    for (const char* name : global) {
+        out.emplace_back(name);
+    }
+    return out;
+}
+
+// Registers member M (a method of Self, or a namespace's function) of
+// Entity: with Entity's permissions and its own.
+template <meta::info Entity, meta::info M, class Self>
 void add_reflected_member(const forge_registrar* r, int32_t id, std::string_view service, uint32_t inherited)
 {
     using info = std::conditional_t<std::is_void_v<Self>, function_info<&[:M:]>, method_info<&[:M:]>>;
@@ -815,7 +969,9 @@ void add_reflected_member(const forge_registrar* r, int32_t id, std::string_view
     static constexpr auto names = std::define_static_array(param_names(M));
     constexpr uint32_t flags = annotated(M, ^^any_thread_tag) ? any_thread : 0u;
     static constexpr const char* name = std::define_static_string(meta::identifier_of(M));
-    add_method<info>(r, id, service, name, names, flags | inherited, &thunk<&[:M:], info, Self>);
+    std::vector<std::string> permissions = annotated_permissions<Entity>(service);
+    std::ranges::move(annotated_permissions<M>(service), std::back_inserter(permissions));
+    add_method<info>(r, id, service, name, names, flags | inherited, &thunk<&[:M:], info, Self>, permissions);
 }
 
 // Registers the methods of Entity (class Self, or a namespace with Self void)
@@ -828,7 +984,7 @@ void add_reflected(const forge_registrar* r, int32_t id, std::string_view servic
     constexpr uint32_t inherited = annotated(Entity, ^^any_thread_tag) ? any_thread : 0u;
     template for (constexpr meta::info m : members)
     {
-        add_reflected_member<m, Self>(r, id, service, inherited);
+        add_reflected_member<Entity, m, Self>(r, id, service, inherited);
     }
 }
 

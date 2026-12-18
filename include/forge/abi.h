@@ -37,7 +37,7 @@ extern "C" {
 
 /* Bumped on any incompatible change. A library built for another version is
  * refused by the host (forge_library_init gets a registrar it rejects). */
-#define FORGE_ABI_VERSION 4u
+#define FORGE_ABI_VERSION 5u
 #define FORGE_LIBRARY_INIT_SYMBOL "forge_library_init"
 
 /* Value types. I32..STR double as indices (+1) of forge::value's variant. */
@@ -121,6 +121,13 @@ typedef struct forge_signature {
     uint32_t param_count;
     uint32_t result; /* a type reference, or FORGE_TYPE_VOID */
     uint32_t flags; /* FORGE_METHOD_* */
+    /* The permissions a plugin needs (all of them) to call the method, or to
+     * get the event: full names ("user.write", "networking"), each declared
+     * (forge_registrar::declare_permission) or one of the service's own
+     * ("<service>.<scope>", declared by using it). May be null if
+     * permission_count is 0. */
+    const char* const* permissions;
+    uint32_t permission_count;
 } forge_signature;
 
 /* One method invocation. Arguments already match the signature: for
@@ -188,6 +195,11 @@ typedef struct forge_registrar {
      * share an event). Returns 0, or -1 if it is invalid or was declared with
      * other parameters. The signature is copied. */
     int32_t (*add_event)(void* host, const char* name, const forge_signature* signature);
+    /* Declares a permission: its name ([a-z0-9_] segments joined by dots, at
+     * most 128 bytes: "networking") and what it gives, for the user
+     * ("Access the network"). Declaring it again is accepted (the first
+     * description stays). Returns 0, or -1 if the name is invalid. */
+    int32_t (*declare_permission)(void* host, const char* name, const char* description);
 } forge_registrar;
 
 /* Returns 0 on success. */

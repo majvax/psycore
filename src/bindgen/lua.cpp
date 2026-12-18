@@ -61,6 +61,10 @@ void lua_method(std::string& out, const type_table& types, std::string_view tabl
     auto o = std::back_inserter(out);
     std::format_to(o, "---`{}.{}`{}\n", service.name, method.name,
                    method.any_thread() ? " (callable from workers)" : "");
+    if (!method.permissions.empty()) {
+        std::format_to(o, "---Needs permission{} {} (in the manifest, and granted).\n",
+                       method.permissions.size() == 1 ? "" : "s", detail::join(method.permissions));
+    }
     std::string params;
     if (sig.variadic()) {
         out += "---@param ... integer|number|boolean|string\n";
