@@ -5,6 +5,7 @@
 #include <forge/bindgen.hpp>
 #include <forge/config.hpp>
 #include <forge/events.hpp>
+#include <forge/grants.hpp>
 #include <forge/log.hpp>
 #include <forge/registry.hpp>
 #include <forge/runtime.hpp>

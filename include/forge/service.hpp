@@ -353,6 +353,13 @@ inline void fail(forge_call* call, std::string_view msg, int32_t code = FORGE_ER
     call->fail(call->ctx, code, msg.data(), msg.size());
 }
 
+// The call the current thread is in (thunk sets it), or null.
+inline const forge_call*& current_call()
+{
+    thread_local const forge_call* call = nullptr;
+    return call;
+}
+
 // The C entry point of F: unpacks the arguments, calls F (on the service's
 // object, a Self, when it has one), packs its result; exceptions become
 // call->fail. Self may derive from the class F belongs to.
@@ -360,6 +367,13 @@ template <auto F, class Info = method_info<F>, class Self = typename Info::cls>
 void thunk(void* instance, forge_call* call) noexcept
 {
     using traits = typename Info::traits;
+    struct scope {
+        const forge_call* saved;
+        explicit scope(const forge_call* c) : saved(std::exchange(current_call(), c)) { }
+        ~scope() { current_call() = saved; }
+        scope(const scope&) = delete;
+        scope& operator=(const scope&) = delete;
+    } in_call(call);
     try {
         if (!Info::variadic && call->arg_count != traits::arity) {
             fail(call, "wrong number of arguments", FORGE_ERROR_INVALID_ARGUMENT);
@@ -533,6 +547,29 @@ private:
     int32_t id_;
     std::string name_;
 };
+
+// During a call to one of your methods, from a plugin (on the thread that
+// runs it): the caller's id, "" outside a call.
+inline std::string_view caller()
+{
+    const forge_call* c = detail::current_call();
+    return c != nullptr && c->caller != nullptr ? std::string_view(c->caller) : std::string_view();
+}
+
+// During a call to one of your methods: the arguments the caller's manifest
+// gives permission `permission` ([permissions.<name>]), as JSON text; "" if
+// it gives none (or outside a call). What your service makes of them is up
+// to it: the hosts a networking permission allows, a quota...
+inline std::string_view permission_arguments(std::string_view permission)
+{
+    const forge_call* c = detail::current_call();
+    if (c == nullptr || c->permission_arguments == nullptr) {
+        return {};
+    }
+    const char* json = nullptr;
+    const size_t len = c->permission_arguments(c->ctx, permission.data(), permission.size(), &json);
+    return json != nullptr ? std::string_view(json, len) : std::string_view();
+}
 
 // What a library's init function gets: registers services with the host.
 class registrar {

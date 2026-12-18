@@ -15,6 +15,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1245,6 +1246,95 @@ TEST_CASE("permissions: without a policy for requests, they are refused; a reply
     }
     REQUIRE(late);
     late(true); // the runtime is gone
+}
+
+TEST_CASE("permissions: the grant store remembers decisions, and an update is asked only about new ones")
+{
+    const auto dir = std::filesystem::temp_directory_path() / std::format("forge-grants-{}", std::random_device{}());
+    std::filesystem::create_directories(dir);
+    const auto path = dir / "grants.json";
+    std::vector<std::string> asked;
+    const auto config = [&] {
+        forge::Config c = lua_fixture::quiet();
+        c.grants = forge::file_grant_store(path);
+        c.policy.on_install = [&](const forge::manifest& m, std::span<const std::string> required,
+                                  std::span<const std::string> optional) {
+            std::string line = m.plugin.id + ":";
+            for (const std::string& p : required) {
+                line += " +" + p;
+            }
+            for (const std::string& p : optional) {
+                line += " ?" + p;
+            }
+            asked.push_back(line);
+            std::vector<std::string> out(required.begin(), required.end());
+            if (std::ranges::contains(optional, std::string("vault.peek"))) {
+                out.emplace_back("vault.peek");
+            }
+            return out;
+        };
+        return c;
+    };
+    const std::string id = "com.example.saver";
+    {
+        vault_fixture f(config());
+        f.runtime.load_plugin(vault_fixture::manifest(id, {"vault.open"}, {"vault.peek", "vault.watch"}), "return {}");
+        CHECK(f.runtime.granted(id) == std::vector<std::string>{"vault.open", "vault.peek"});
+        f.runtime.revoke(id, "vault.peek");
+    }
+    CHECK(asked == std::vector<std::string>{id + ": +vault.open ?vault.peek ?vault.watch"});
+    {
+        // The next run: nothing to ask; the revoke stayed.
+        vault_fixture f(config());
+        f.runtime.load_plugin(vault_fixture::manifest(id, {"vault.open"}, {"vault.peek", "vault.watch"}), "return {}");
+        CHECK(f.runtime.granted(id) == std::vector<std::string>{"vault.open"});
+        f.runtime.grant(id, "vault.watch");
+    }
+    CHECK(asked.size() == 1);
+    {
+        // An update that needs money too: asked about money only.
+        vault_fixture f(config());
+        f.runtime.load_plugin(vault_fixture::manifest(id, {"vault.open", "money"}, {"vault.peek", "vault.watch"}),
+                              "return {}");
+        CHECK(f.runtime.granted(id) == std::vector<std::string>{"money", "vault.open", "vault.watch"});
+    }
+    CHECK(asked == std::vector<std::string>{id + ": +vault.open ?vault.peek ?vault.watch", id + ": +money"});
+
+    // What is in the file, and what a broken one does.
+    const auto store = forge::file_grant_store(path);
+    const auto record = store->load(id, "");
+    REQUIRE(record);
+    CHECK(record->granted == std::vector<std::string>{"vault.open", "vault.watch", "money"});
+    CHECK(record->refused == std::vector<std::string>{"vault.peek"});
+    CHECK_FALSE(store->load(id, "another-key"));
+    CHECK_FALSE(store->load("com.example.other", ""));
+    std::ofstream(path) << R"({"version":1,"plugins":[],"extra":1})";
+    CHECK_THROWS_AS(static_cast<void>(forge::file_grant_store(path)), std::runtime_error);
+    std::filesystem::remove_all(dir);
+    CHECK_FALSE(forge::file_grant_store(path)->load(id, "")); // missing: empty
+}
+
+TEST_CASE("permissions: a service reads the arguments the caller's manifest gives a permission")
+{
+    struct gate {
+        std::string allowed() const
+        {
+            return std::format("{} {}", forge::caller(), forge::permission_arguments("gate.pass"));
+        }
+    };
+    forge::Runtime runtime(vault_fixture::silent(lua_fixture::quiet()));
+    runtime.registry().add_library("app", [](forge::registrar& r) {
+        r.service<gate>("gate").method<&gate::allowed>("allowed", {}, forge::requires_("gate.pass"));
+    });
+    forge::manifest m = vault_fixture::manifest("com.example.visitor", {"gate.pass"});
+    m.integration.services = {"gate"};
+    m.permissions.arguments["gate.pass"] = R"({"hosts":["a.example"]})";
+    runtime.load_plugin(m, R"lua(
+        return { check = function()
+            return forge.service.gate.allowed() == 'com.example.visitor {"hosts":["a.example"]}'
+        end }
+    )lua");
+    CHECK(runtime.call("com.example.visitor", "check") == 0);
 }
 
 #else

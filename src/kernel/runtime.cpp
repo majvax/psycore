@@ -162,6 +162,7 @@ struct Runtime::impl final : plugin_host {
         , log_(cfg.log ? cfg.log : stderr_sink(log_level::warn))
         , events_(log_, cfg.limits)
         , registry_(events_, log_)
+        , grants(cfg.grants ? cfg.grants : memory_grant_store())
     {
 #if FORGE_WITH_WASM
         add(detail::make_wasm_backend(cfg));
@@ -272,10 +273,12 @@ struct Runtime::impl final : plugin_host {
                 continue;
             }
             const auto ids = std::array{a.permission};
-            if (a.granted && p->declares(ids) && !p->holds(ids)) {
-                p->set_granted(a.permission, true);
-                detail::log(log_, log_level::info, "Plugin {} was granted permission {}", a.plugin,
-                            registry_.permissions()[a.permission].name);
+            if (p->declares(ids) && !p->holds(ids)) {
+                set_grant(*p, a.permission, a.granted);
+                if (a.granted) {
+                    detail::log(log_, log_level::info, "Plugin {} was granted permission {}", a.plugin,
+                                registry_.permissions()[a.permission].name);
+                }
             }
             try {
                 p->answer(a.request, p->holds(ids));
@@ -490,17 +493,50 @@ struct Runtime::impl final : plugin_host {
         if (required.empty() && optional.empty()) {
             return;
         }
-        const std::vector<std::string> given =
-            cfg.policy.on_install ? cfg.policy.on_install(m, required, optional) : required;
-        for (const std::string& name : given) {
-            const int32_t id = registry_.permission_id(name);
-            if (id < 0 || !spec.declared[static_cast<size_t>(id)]) {
-                detail::log(log_, log_level::warn,
-                            "The host's policy granted plugin {} permission {}, which it doesn't ask for: ignored",
-                            spec.id, name);
-                continue;
+        // What was decided before: only the rest goes to the policy.
+        const grant_record before = load_grants(spec.id).value_or(grant_record{});
+        grant_record after = before;
+        const auto decided = [&](const std::string& name) {
+            return std::ranges::contains(before.granted, name) || std::ranges::contains(before.refused, name);
+        };
+        std::vector<std::string> new_required;
+        std::vector<std::string> new_optional;
+        for (const std::string& name : required) {
+            if (!std::ranges::contains(before.granted, name)) {
+                new_required.push_back(name); // refused before: asked again (else it never loads)
             }
-            spec.granted[static_cast<size_t>(id)] = true;
+        }
+        for (const std::string& name : optional) {
+            if (!decided(name)) {
+                new_optional.push_back(name);
+            }
+        }
+        for (const std::string& name : before.granted) {
+            const int32_t id = registry_.permission_id(name);
+            if (id >= 0 && spec.declared[static_cast<size_t>(id)]) {
+                spec.granted[static_cast<size_t>(id)] = true;
+            }
+        }
+        if (!new_required.empty() || !new_optional.empty()) {
+            const std::vector<std::string> given =
+                cfg.policy.on_install ? cfg.policy.on_install(m, new_required, new_optional) : new_required;
+            for (const std::string& name : given) {
+                const int32_t id = registry_.permission_id(name);
+                if (id < 0
+                    || (!std::ranges::contains(new_required, name) && !std::ranges::contains(new_optional, name))) {
+                    detail::log(log_, log_level::warn,
+                                "The host's policy granted plugin {} permission {}, which it doesn't ask for: ignored",
+                                spec.id, name);
+                    continue;
+                }
+                spec.granted[static_cast<size_t>(id)] = true;
+                remember(after, name, true);
+            }
+            for (const std::string& name : new_optional) {
+                if (!std::ranges::contains(given, name)) {
+                    remember(after, name, false);
+                }
+            }
         }
         for (const std::string& name : required) {
             if (!spec.granted[static_cast<size_t>(registry_.permission_id(name))]) {
@@ -508,6 +544,50 @@ struct Runtime::impl final : plugin_host {
                     std::format("plugin {} requires permission {}, which the host did not grant", spec.id, name));
             }
         }
+        if (after != before) {
+            save_grants(spec.id, after);
+        }
+    }
+
+    // `name` granted (or refused) in `r`.
+    static void remember(grant_record& r, const std::string& name, bool granted)
+    {
+        std::erase(r.granted, name);
+        std::erase(r.refused, name);
+        (granted ? r.granted : r.refused).push_back(name);
+    }
+
+    // The store's record for plugin `id` (signer: none until packages are
+    // signed). A failing store is logged, and decides nothing.
+    std::optional<grant_record> load_grants(const std::string& id)
+    {
+        try {
+            return grants->load(id, "");
+        } catch (const std::exception& e) {
+            detail::log(log_, log_level::error, "Grant store: cannot load plugin {}'s grants: {}", id, e.what());
+            return std::nullopt;
+        }
+    }
+
+    void save_grants(const std::string& id, const grant_record& r)
+    {
+        try {
+            grants->save(id, "", r);
+        } catch (const std::exception& e) {
+            detail::log(log_, log_level::error, "Grant store: cannot save plugin {}'s grants: {}", id, e.what());
+        }
+    }
+
+    // Plugin `p` holds permission `perm` (or not) from now on, and the store keeps it.
+    void set_grant(plugin& p, uint32_t perm, bool granted)
+    {
+        p.set_granted(perm, granted);
+        if (p.manifest() == nullptr) {
+            return; // trusted code: nothing to remember
+        }
+        grant_record r = load_grants(p.name()).value_or(grant_record{});
+        remember(r, registry_.permissions()[perm].name, granted);
+        save_grants(p.name(), r);
     }
 
     // Plugin `id`'s permission `name`, checked for grant and revoke.
@@ -986,6 +1066,7 @@ struct Runtime::impl final : plugin_host {
         std::vector<answer> list;
     };
     std::shared_ptr<answer_queue> answers = std::make_shared<answer_queue>();
+    std::shared_ptr<GrantStore> grants;
     std::mutex workers_mutex;
     std::vector<std::jthread> workers; // last: stopped first
 };
@@ -1223,13 +1304,13 @@ const manifest* Runtime::plugin_manifest(std::string_view name) const
 void Runtime::grant(std::string_view id, std::string_view permission)
 {
     auto [p, perm] = impl_->permission_of(id, permission);
-    p->set_granted(perm, true);
+    impl_->set_grant(*p, perm, true);
 }
 
 void Runtime::revoke(std::string_view id, std::string_view permission)
 {
     auto [p, perm] = impl_->permission_of(id, permission);
-    p->set_granted(perm, false);
+    impl_->set_grant(*p, perm, false);
 }
 
 std::vector<std::string> Runtime::granted(std::string_view id) const

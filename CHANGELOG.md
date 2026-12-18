@@ -37,7 +37,8 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   Backends link only the methods a plugin `declares()`.
 - C ABI version 5 (`FORGE_ABI_VERSION`): libraries must be rebuilt.
   `forge_signature` gained `permissions` and `permission_count` (what a
-  method needs, or an event), and `forge_registrar` `declare_permission`.
+  method needs, or an event), `forge_registrar` `declare_permission`, and
+  `forge_call` `permission_arguments`.
 - Schema version 4: `permissions`, on methods and events and as a list.
   Older documents are still read.
 - C ABI version 4 (`FORGE_ABI_VERSION`): libraries must be rebuilt.
@@ -130,6 +131,16 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   `Config::policy.on_permission_request`, which replies once, now or later,
   from any thread; the plugin gets the answer on a later pump.
   `plugin_host::request_permission` and `plugin::answer` for backends.
+- Grant stores (`<forge/grants.hpp>`): `Config::grants` keeps the host's
+  decisions between runs, keyed by plugin id and signer, so an update is
+  asked only about the permissions it adds. `file_grant_store(path)` (JSON),
+  `memory_grant_store()` (the default), or your own `GrantStore`.
+- Permission arguments reach the service: during a call,
+  `forge::permission_arguments(name)` is the caller's `[permissions.<name>]`
+  table as JSON, and `forge::caller()` its id.
+- `examples/installer`: an install dialog and a run-time request, answered
+  by a scripted user, and remembered in a grant file.
+- docs/permissions.md.
 
 - Plugins declare their own events in their manifest
   (`integration.events.emit`, with the types of their arguments), and the

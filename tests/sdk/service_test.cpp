@@ -272,3 +272,25 @@ TEST_CASE("events are declared with the types of their arguments")
     CHECK(ticked.send(int64_t{1}) == 0);
     CHECK_FALSE(ticked.wanted());
 }
+
+TEST_CASE("a method reads its caller and the arguments of a permission during the call")
+{
+    struct net {
+        std::string who() const { return std::string(forge::caller()); }
+        std::string hosts() const { return std::string(forge::permission_arguments("networking")); }
+        std::string other() const { return std::string(forge::permission_arguments("storage")); }
+    };
+    forge_test::fake_host host;
+    const forge_registrar r = host.registrar();
+    REQUIRE(forge::run_library_init(
+                &r,
+                [](forge::registrar& reg) {
+                    reg.service<net>("net").method<&net::who>("who").method<&net::hosts>("hosts").method<&net::other>(
+                        "other");
+                })
+            == 0);
+    CHECK(forge_test::invoke(host, "net", "who", {}).str == "tester");
+    CHECK(forge_test::invoke(host, "net", "hosts", {}).str == R"({"hosts":["example.com"]})");
+    CHECK(forge_test::invoke(host, "net", "other", {}).str.empty());
+    CHECK(forge::caller().empty()); // outside a call
+}

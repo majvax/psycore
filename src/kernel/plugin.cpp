@@ -223,10 +223,11 @@ call_result invoke(const plugin& caller, const Limits& limits, const Service& se
 
         struct state {
             call_result* out;
+            const plugin* caller;
             bool failed = false;
             int32_t code = FORGE_ERROR_FAILED;
             std::string error;
-        } st{&out, false, FORGE_ERROR_FAILED, {}};
+        } st{&out, &caller, false, FORGE_ERROR_FAILED, {}};
         forge_call call{
             caller.name().c_str(),
             args.data(),
@@ -239,6 +240,18 @@ call_result invoke(const plugin& caller, const Limits& limits, const Service& se
                 s.failed = true;
                 s.code = code != 0 ? code : FORGE_ERROR_FAILED;
                 s.error.assign(msg, len);
+            },
+            [](void* ctx, const char* permission, size_t len, const char** json) -> size_t {
+                const manifest* m = static_cast<state*>(ctx)->caller->manifest();
+                if (m != nullptr && permission != nullptr) {
+                    auto it = m->permissions.arguments.find(std::string(permission, len));
+                    if (it != m->permissions.arguments.end()) {
+                        *json = it->second.c_str();
+                        return it->second.size();
+                    }
+                }
+                *json = nullptr;
+                return 0;
             },
         };
         method.fn(service.instance.get(), &call);

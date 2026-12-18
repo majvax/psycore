@@ -1,0 +1,18 @@
+manifest_version = 1
+
+[plugin]
+id = "example.cloud"
+version = "1.0.0"
+name = "Cloud sync"
+description = "Copies the notes online, if it may."
+
+[runtime]
+type = "lua"
+entrypoint = "main.lua"
+
+[integration]
+services = ["notes"]
+
+[permissions]
+required = ["notes.write"]
+optional = ["networking"]   # asked for when it is needed

@@ -95,6 +95,11 @@ return plugin
   made for, the services it imports, the events it emits, lower limits, and
   sections for your application. Manifests are read strictly and fuzzed; see
   [docs/packages.md](docs/packages.md). Bare files load in development mode.
+- **Permissions.** Methods and events can need permissions (`user.write`,
+  `networking`), declared by annotation. A package asks for them in its
+  manifest, the host's policy grants them (an install dialog, a request at
+  run time), a grant store remembers the answers, and every call is checked;
+  see [docs/permissions.md](docs/permissions.md).
 - **Secure by default.** See [Security](#security).
 - **Events** in both directions: the host and libraries call plugins back, and
   plugins notify the host and each other, whatever their language.
@@ -224,6 +229,7 @@ cmake --build --preset dev
 ctest --preset dev
 build/dev/examples/embedded/forge-example-embedded   # Rust and Lua plugins
 build/dev/examples/lua/forge-example-lua             # Lua plugins only
+build/dev/examples/installer/forge-example-installer # permissions: install, request, grant file
 ```
 
 Other presets: `release`, `ci` (warnings as errors), `kernel-only` (no backend
@@ -268,6 +274,7 @@ examples/
   embedded            services in the application; Rust and Lua plugins
   libraries           services in shared libraries; Rust and Lua plugins
   lua                 Lua plugins only: no Rust needed
+  installer           permissions asked of a user, and remembered
 tests/                sdk/, core/, wasm/ (plugins in WAT), lua/
-docs/                 guest ABI (wasm), Lua plugins, security
+docs/                 guest ABI (wasm), Lua plugins, packages, permissions, security
 ```

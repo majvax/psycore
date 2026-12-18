@@ -1,0 +1,17 @@
+manifest_version = 1
+
+[plugin]
+id = "example.greedy"
+version = "1.0.0"
+name = "Greedy"
+description = "Wants the network, or nothing."
+
+[runtime]
+type = "lua"
+entrypoint = "main.lua"
+
+[integration]
+services = ["notes"]
+
+[permissions]
+required = ["networking"]   # the user refuses it: not loaded

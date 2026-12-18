@@ -967,7 +967,10 @@ CHANGELOG.md)
 - Done when: every example plugin is a package, and the loader is fuzzed with
   malformed manifests in each format.
 
-**Phase 6: Permissions**
+**Phase 6: Permissions** (done 2026-12-18. Workers read a plugin's grants
+atomically at each call rather than a snapshot taken when the task starts: a
+revoke applies to their next call. Events carry one permission, needed to
+receive them; see docs/permissions.md and CHANGELOG.md)
 - Annotations (`forge::perm::scoped/global`), declarations, and C ABI fields.
 - Granted bitsets, call-time checks, grant and revoke.
 - Permission arguments (`[permissions.<name>]`), passed to the declaring

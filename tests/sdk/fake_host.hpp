@@ -161,6 +161,15 @@ inline call_result invoke(const fake_host& host, std::string_view s, std::string
             r.failed = true;
             r.code = code;
             r.error.assign(msg, len);
+        },
+        [](void*, const char* permission, size_t len, const char** json) -> size_t {
+            static const std::string networking = R"({"hosts":["example.com"]})";
+            if (std::string_view(permission, len) != "networking") {
+                *json = nullptr;
+                return 0;
+            }
+            *json = networking.c_str();
+            return networking.size();
         }};
     host.find(s, m).fn(host.instance(s), &call);
     out.value = call.result;

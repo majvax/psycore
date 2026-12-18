@@ -1,0 +1,17 @@
+manifest_version = 1
+
+[plugin]
+id = "example.journal"
+version = "1.0.0"
+name = "Journal"
+description = "Writes a note each day."
+
+[runtime]
+type = "lua"
+entrypoint = "main.lua"
+
+[integration]
+services = ["notes"]
+
+[permissions]
+required = ["notes.write"]

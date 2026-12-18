@@ -88,6 +88,7 @@ if(FORGE_BUILD_RUNTIME)
     add_library(forge STATIC
         # The kernel: the runtime, whatever the plugins' language.
         src/kernel/events.cpp
+        src/kernel/grants.cpp
         src/kernel/log.cpp
         src/kernel/manifest.cpp
         src/kernel/plugin.cpp

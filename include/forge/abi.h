@@ -144,6 +144,10 @@ typedef struct forge_call {
     /* Fails the call with a FORGE_ERROR_* code (or one of the service's own)
      * and a message (copied). */
     void (*fail)(void* ctx, int32_t code, const char* msg, size_t len);
+    /* The arguments the caller's manifest gives permission `permission`
+     * ([permissions.<name>]), as JSON text in *json (valid during the call):
+     * its length, or 0 (and *json null) if it gives none. May be null. */
+    size_t (*permission_arguments)(void* ctx, const char* permission, size_t len, const char** json);
 } forge_call;
 
 /* Must not throw / unwind. Report errors with call->fail. */

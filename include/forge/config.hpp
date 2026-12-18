@@ -5,6 +5,7 @@
 // code if you need to.
 #pragma once
 
+#include <forge/grants.hpp>
 #include <forge/log.hpp>
 #include <forge/policy.hpp>
 
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -75,6 +77,10 @@ struct Config {
 
     // The host's decisions about plugins (forge/policy.hpp).
     Policy policy;
+
+    // Where decisions about plugins' permissions persist (forge/grants.hpp):
+    // file_grant_store(path), or your own. Null: in memory, for this runtime.
+    std::shared_ptr<GrantStore> grants;
 
     // Lua plugins (docs/lua.md).
     struct lua_options {
