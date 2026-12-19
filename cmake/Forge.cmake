@@ -34,8 +34,10 @@
 #       a development-mode file: <dir>/<name>.wasm or .lua. SERVICES are
 #       forge_add_services targets (their schemas are written first). TYPE
 #       native: a shared library from SOURCES (C or C++, forge/native.hpp),
-#       always a package (MANIFEST), named as its runtime.entrypoint; no
-#       SERVICES (it calls them by name). Not sandboxed: docs/native.md.
+#       always a package (MANIFEST), named as its runtime.entrypoint.
+#       SERVICES (optional) put their headers on its include path, for typed
+#       calls (host::call<^^service::method>); never linked. Not sandboxed:
+#       docs/native.md.
 #
 # Deprecated, for one release: forge_add_library (forge_add_services SHARED),
 # forge_add_rust_plugin and forge_add_lua_plugin (forge_add_plugin).

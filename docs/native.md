@@ -104,6 +104,14 @@ FORGE_NATIVE_PLUGIN(particles)
   encoding (`forge/codec.hpp`; records need C++26 reflection). A failure
   throws `forge::native::error`, with the kernel's code: `denied`,
   `invalid_argument`, `not_found`, or the service's own.
+- **Typed calls**, if the plugin includes the services' header (the host's
+  own, with its `FORGE_SERVICE` declarations):
+  `host().call<^^world::canvas_service::spark>(x, y)`. The service and
+  method names (and `forge::name`), parameter types and result type come
+  from the declaration, so a wrong name, argument count or type, or a
+  narrowing conversion, doesn't compile. The host checks the call as any
+  other: the plugin may have been built against another version of the
+  header. Both forms can be mixed; the string form needs no header.
 - **Events.** `on(event, handler)` takes the event's arguments as C++ types;
   the handler returns nothing, a `bool` or an `int` (non-zero: handled). It
   returns an id for `off()`. `host().emit(event, args...)` posts an event the
@@ -153,13 +161,15 @@ entrypoint = "particles.plugin"
 
 ```cmake
 forge_add_plugin(particles TYPE native SOURCES particles.cpp MANIFEST forge.toml
-                 SIGN_KEY ${MY_KEY})
+                 SERVICES world_services SIGN_KEY ${MY_KEY})
 ```
 
 This builds a `MODULE` library named as the entrypoint, in the package
 directory, with the manifest next to it and the package signed. Symbols are
-hidden by default: only `forge_plugin_init` is exported. A native plugin
-calls services by name, so it takes no `SERVICES`.
+hidden by default: only `forge_plugin_init` is exported. `SERVICES
+<forge_add_services targets>` is optional: it puts their headers on the
+plugin's include path, for typed calls. They are never linked: the plugin
+calls the host's services, and compiles nothing of them it doesn't use.
 
 ## What isn't enforced
 

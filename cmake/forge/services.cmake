@@ -58,8 +58,11 @@ function(_forge_schema target headers link library name extra_json)
     set(_FORGE_SCHEMA_EXTRACT "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/schema_extract.cmake")
     set(dir "${CMAKE_CURRENT_BINARY_DIR}/forge/${target}")
     set(includes "")
+    set(header_dirs "")
     foreach(header IN LISTS headers)
         cmake_path(ABSOLUTE_PATH header BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
+        cmake_path(GET header PARENT_PATH header_dir)
+        list(APPEND header_dirs "${header_dir}")
         if(NOT EXISTS "${header}")
             message(FATAL_ERROR "forge_add_services(${target}): ${header} does not exist")
         endif()
@@ -110,7 +113,8 @@ FORGE_SCHEMA_PAYLOAD(\"${library}\");
     set_target_properties(${target} PROPERTIES
         FORGE_SCHEMA_FILE "${json}"
         FORGE_LUA_DEFINITIONS "${lua}"
-        FORGE_SCHEMA_TARGET ${target}_schema_files)
+        FORGE_SCHEMA_TARGET ${target}_schema_files
+        FORGE_SERVICE_HEADER_DIRS "${header_dirs}")
 endfunction()
 
 function(forge_add_services target)

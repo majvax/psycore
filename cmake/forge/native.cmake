@@ -2,7 +2,8 @@
 #
 # A native plugin is a MODULE library built from SOURCES against forge::sdk
 # (headers only: forge/native.hpp), in a package: the runtime never loads a
-# bare native file. The library is the package's entrypoint, named as the
+# bare native file. SERVICES (optional) put their headers within reach, for
+# typed calls; without, the plugin calls services by name. The library is the package's entrypoint, named as the
 # manifest says; the manifest is copied next to it, and the package signed
 # with SIGN_KEY, after each build.
 
@@ -17,10 +18,6 @@ function(_forge_native_plugin target)
     if(NOT arg_PACKAGE)
         message(FATAL_ERROR "forge_add_plugin(${target}): TYPE native needs a MANIFEST: native plugins load "
                             "only from packages")
-    endif()
-    if(arg_SERVICES)
-        message(FATAL_ERROR "forge_add_plugin(${target}): TYPE native has no SERVICES: it calls them by name "
-                            "(forge::native::host::call)")
     endif()
     if(arg_OUTPUT_NAME)
         message(FATAL_ERROR "forge_add_plugin(${target}): TYPE native is named by its manifest's entrypoint, "
@@ -50,6 +47,21 @@ function(_forge_native_plugin target)
         FORGE_PLUGIN_PACKAGE "${package}"
     )
     set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${arg_PACKAGE}")
+    # SERVICES (optional): their headers, for typed calls (host::call<^^...>):
+    # their directories, and the include directories and definitions their
+    # targets pass on. Never linked: the plugin calls the host's services.
+    foreach(service IN LISTS arg_SERVICES)
+        if(NOT TARGET ${service})
+            message(FATAL_ERROR "forge_add_plugin(${target}): SERVICES ${service} is not a target")
+        endif()
+        get_target_property(dirs ${service} FORGE_SERVICE_HEADER_DIRS)
+        if(NOT dirs)
+            message(FATAL_ERROR "forge_add_plugin(${target}): ${service} was not made by forge_add_services")
+        endif()
+        target_include_directories(${target} PRIVATE ${dirs}
+                                   "$<TARGET_PROPERTY:${service},INTERFACE_INCLUDE_DIRECTORIES>")
+        target_compile_definitions(${target} PRIVATE "$<TARGET_PROPERTY:${service},INTERFACE_COMPILE_DEFINITIONS>")
+    endforeach()
     set(sign_commands "")
     if(arg_SIGN_KEY)
         # Signed last, once every file is in the package.

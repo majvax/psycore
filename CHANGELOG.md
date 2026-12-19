@@ -123,6 +123,15 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
 
 ### Added
 
+- Libraries by annotation: `registry.add_library<^^ns>(args...)` registers
+  every `FORGE_SERVICE`, `FORGE_EVENT` and `FORGE_PERMISSION` of namespace
+  `ns`, under its `forge::library("name")` or the namespace's name; class
+  services are made from `args`. `forge::bind_library<^^ns>(r, args...)` does
+  it on a registrar. The examples' hosts register this way.
+- Native plugins: typed calls, `host().call<^^service::method>(args...)`,
+  from the services' own header (names and types from the declaration,
+  checked at compile time). `forge_add_plugin(... TYPE native SERVICES ...)`
+  puts the headers on the include path.
 - Native plugins (docs/native.md, `FORGE_BACKEND_NATIVE`): shared libraries
   loaded by the native backend once the host sets `Config::native_plugins`.
   The C ABI is `<forge/native.h>`, and `<forge/native.hpp>` is a

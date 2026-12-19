@@ -2,6 +2,8 @@
 // part of the SDK and reports through the test's probe service.
 #include <forge/native.hpp>
 
+#include "typed_probe.hpp"
+
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -55,6 +57,16 @@ public:
             h.call("probe", "record", h.call<int32_t>("probe", "twice", 21));
             h.call("probe", "record", h.call<int32_t>("probe", "count", 1, "a", 2.5, true));
             h.call("probe", "take", h.call<std::string>("probe", "echo", std::string_view("hi")));
+            return true;
+        }
+        if (name == "typed") {
+            using native_typed::typed_probe;
+            h.call("probe", "record", h.call<^^typed_probe::add>(40, 2)); // int -> int64_t
+            h.call("probe", "take", h.call<^^typed_probe::echo>("why")); // std::string result
+            h.call("probe", "record", int64_t{h.call<^^typed_probe::count>(1, "two", 3.0)});
+            const native_typed::point p = h.call<^^typed_probe::sum>(std::vector<native_typed::point>{{1, 2}, {3, 4}});
+            h.call("probe", "record", int64_t{(p.x * 100) + p.y});
+            h.call("probe", "record", static_cast<int64_t>(h.call<^^typed_probe::half>(9.0) * 10)); // forge::name
             return true;
         }
         if (name == "structured") {

@@ -15,8 +15,9 @@ target_compile_definitions(forge-example-native PRIVATE FORGE_EXAMPLE_TRUST="${F
                            FORGE_EXAMPLE_PLUGIN_DIR="${FORGE_PLUGIN_DIR}")
 forge_target_defaults(forge-example-native)
 
+# SERVICES: world.hpp on its include path, for typed calls (never linked).
 forge_add_plugin(native_particles TYPE native SOURCES plugins/particles/particles.cpp
-                 MANIFEST plugins/particles/forge.toml SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY})
+                 MANIFEST plugins/particles/forge.toml SERVICES native_world SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY})
 forge_target_defaults(native_particles)
 add_dependencies(forge-example-native native_particles)
 

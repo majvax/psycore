@@ -33,6 +33,7 @@
 
 #include <forge/codec.hpp>
 #include <forge/native.h>
+#include <forge/service.hpp>
 
 #include <concepts>
 #include <cstdint>
@@ -42,6 +43,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -310,6 +312,41 @@ public:
         }
     }
 
+#if FORGE_HAS_REFLECTION // (0 only for editors: FORGE_TOOLING_ONLY)
+    // Calls `Method` (^^Service::method, or ^^ns::function), of a service
+    // whose header the plugin includes: its service and method names (and
+    // forge::name), parameter types and result type come from the
+    // declaration, so a wrong name or argument doesn't compile. The host
+    // checks the call as any other (its header may be another version).
+    //
+    //     host().call<^^world::canvas_service::text>("hello");
+    //     int64_t f = host().call<^^world::canvas_service::frame>();
+    template <std::meta::info Method, class... A>
+    auto call(const A&... args)
+    {
+        static_assert(std::meta::is_function(Method), "host::call<^^...>: give a service's method or function");
+        constexpr std::meta::info service = std::meta::parent_of(Method);
+        static_assert(forge::detail::annotated(service, ^^forge::service_tag),
+                      "host::call<^^...>: its class or namespace isn't a FORGE_SERVICE");
+        static constexpr auto params =
+            std::define_static_array(std::meta::parameters_of(Method) | std::views::transform([](std::meta::info p) {
+                                         return std::meta::remove_cvref(std::meta::type_of(p));
+                                     }));
+        using R = std::remove_cvref_t<typename[:std::meta::return_type_of(Method):]>;
+        using result = std::conditional_t<std::same_as<R, std::string_view>, std::string, R>;
+        static const std::string svc = forge::detail::service_name(service);
+        static const std::string name = forge::detail::member_name(Method);
+        if constexpr (params.size() == 1 && params[0] == ^^forge::args) {
+            return call<result>(svc, name, args...); // variadic: each by its own type
+        } else {
+            static_assert(sizeof...(A) == params.size(), "host::call<^^...>: wrong number of arguments");
+            return [&]<size_t... I>(std::index_sequence<I...>) -> result {
+                return call<result>(svc, name, parameter<typename[:params[I]:]>(args)...);
+            }(std::index_sequence_for<A...>());
+        }
+    }
+#endif
+
     // Writes to the host's log, as the plugin's.
     void log(int32_t level, std::string_view message) const { h_->log(h_->ctx, level, message.data(), message.size()); }
     template <class... A>
@@ -352,6 +389,20 @@ public:
     }
 
 private:
+    // `arg` as parameter type P: a narrowing conversion doesn't compile.
+    template <class P, class A>
+    static decltype(auto) parameter(const A& arg)
+    {
+        if constexpr (std::same_as<A, P>) {
+            return arg; // a const A&: decltype(auto) keeps the reference
+        } else {
+            static_assert(
+                requires { P{arg}; },
+                "host::call<^^...>: an argument doesn't convert to its parameter's type (without narrowing)");
+            return P{arg};
+        }
+    }
+
     template <class T>
     static forge_value argument(const T& v, std::deque<std::string>& storage, std::string_view where)
     {

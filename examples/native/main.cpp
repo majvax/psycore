@@ -48,11 +48,7 @@ int main(int argc, char** argv)
         std::println(stderr, "this build has no native backend (FORGE_BACKEND_NATIVE=OFF)");
         return 1;
     }
-    runtime.registry().add_library("world", [&](forge::registrar& r) {
-        forge::bind<world::canvas_service>(r, "canvas", state);
-        forge::bind<^^world::noise>(r);
-        r.event(world::frame);
-    });
+    runtime.registry().add_library<^^world>(state); // canvas (with `state`), noise, app.frame
 
     std::println("[host] loading native plugins from {}", plugin_dir.string());
     runtime.load_plugins(plugin_dir);

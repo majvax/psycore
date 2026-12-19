@@ -5,6 +5,8 @@
 #include <forge/runtime.hpp>
 #include <forge/version.hpp>
 
+#include "typed_probe.hpp"
+
 #include <doctest/doctest.h>
 
 #include <algorithm>
@@ -93,6 +95,7 @@ struct native_fixture {
                 .method<&native_probe::fail>("fail")
                 .method<&native_probe::total>("total", {"spots"})
                 .method<&native_probe::secret>("secret", {}, forge::requires_("probe.secret"));
+            forge::bind<native_typed::typed_probe>(r, "typed");
         });
     }
 
@@ -232,6 +235,15 @@ TEST_CASE("native: plugins call services, and their hooks run")
 
     f.runtime.unload_plugin("p");
     CHECK(f.records().back() == -1);
+}
+
+TEST_CASE("native: typed calls, from a service's header (host::call<^^...>)")
+{
+    native_fixture f;
+    f.runtime.load_plugin("native", "p", probe_bytes());
+    CHECK(f.runtime.call("p", "typed") == 0);
+    CHECK(f.records() == std::vector<int64_t>{42, 3, 406, 45});
+    CHECK(f.taken() == std::vector<std::string>{"why?"});
 }
 
 TEST_CASE("native: events, both ways")

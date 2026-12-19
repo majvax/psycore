@@ -1,7 +1,14 @@
 // A native plugin in C++ (forge/native.hpp): plain C++ code, run in the
 // host's process, at native speed. It moves particles each frame, draws them
 // through the canvas service, and seeds a burst in a task on a worker.
+//
+// It includes the host's world.hpp (forge_add_plugin SERVICES native_world)
+// and calls its services typed: host().call<^^world::canvas_service::spark>
+// takes the names and types from the declaration, so a mistake doesn't
+// compile. (Without the header: host().call("canvas", "spark", x, y).)
 #include <forge/native.hpp>
+
+#include "world.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -26,7 +33,7 @@ public:
             const int64_t count = std::stoll(std::string(args));
             std::string out;
             for (int64_t i = 0; i < count; ++i) {
-                out += std::format("{} ", worker.call<double>("noise", "at", i));
+                out += std::format("{} ", worker.call<^^world::noise::at>(i));
             }
             return out;
         });
@@ -34,7 +41,7 @@ public:
 
     void on_load() override
     {
-        host().call("canvas", "text", std::format("{} loaded (native, not sandboxed)", host().id()));
+        host().call<^^world::canvas_service::text>(std::format("{} loaded (native, not sandboxed)", host().id()));
         spawn("seed", "64", [this](const forge::native::task_result& r) {
             if (!r.ok) {
                 host().warn("seeding failed: {}", r.data);
@@ -52,7 +59,8 @@ public:
 
     void on_unload() override
     {
-        host().call("canvas", "text", std::format("{} unloaded with {} particles", host().id(), particles_.size()));
+        host().call<^^world::canvas_service::text>(
+            std::format("{} unloaded with {} particles", host().id(), particles_.size()));
     }
 
 private:
@@ -62,7 +70,7 @@ private:
             p.x += p.vx * dt;
             p.y += p.vy * dt;
             p.vy -= 0.5 * dt; // gravity
-            host().call("canvas", "spark", p.x, p.y);
+            host().call<^^world::canvas_service::spark>(p.x, p.y);
         }
     }
 
