@@ -37,7 +37,8 @@ constructed. Because the compiler writes the text, it is the same for every
 target: a cross-compiled build gives the same files, byte for byte
 (`tests/cross` checks a 32-bit Windows build against a native one).
 
-What it sees is what `FORGE_BIND_ANNOTATED` registers, in the same order:
+What it sees is what `add_library<^^ns>` (for a namespace) or
+`FORGE_BIND_ANNOTATED` (for everything) registers, in the same order:
 
 ```cpp
 FORGE_PERMISSION inline constexpr forge::permission_info radio{"radio", "Talk on the radio"};
@@ -64,9 +65,22 @@ FORGE_EVENT inline constexpr forge::event<int64_t> tick{"app.tick", {"tick"}};
   descriptions. A service's own (`scores.write`) need none. A global one a
   method uses must be declared, or the schema doesn't compile.
 
-The host binds services with constructor arguments itself
-(`forge::bind<scores_service>(r, "scores", app)`), under the name the schema
-gives them. The schema is checked against the runtime's in
+The host registers them in one line, if they are in a namespace:
+
+```cpp
+namespace [[= forge::library("app")]] app { /* the declarations above */ }
+runtime.registry().add_library<^^app>(state);
+```
+
+The library is named by `forge::library`, or after the namespace (match
+`forge_add_services`' `LIBRARY`). Its permissions are declared first, then
+its services (at any depth, and the namespace itself if it is a
+`FORGE_SERVICE`), then its events. A class is made from all the arguments
+if it can be, else from the first one it can be made from (as an lvalue: a
+`scores_service(app_state&)` refers to the host's), else by default; none of
+those fails to compile. With other arguments per service, bind them one by
+one (`forge::bind<scores_service>(r, "scores", app)`), under the name the
+schema gives them. The schema is checked against the runtime's in
 `tests/core/describe_test.cpp`: `schema::of(registry)` after the host's own
 registration gives the same document.
 

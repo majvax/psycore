@@ -30,16 +30,6 @@ namespace {
 
 using namespace embedded;
 
-// All of the plugin API, in one place.
-void register_app(forge::registrar& r, app_state& app)
-{
-    forge::bind<console_service>(r, "console", app);
-    forge::bind<scores_service>(r, "scores", app);
-    forge::bind<text_service>(r, "text");
-    r.event(player_joined);
-    r.event(tick);
-}
-
 } // namespace
 
 int main(int argc, char** argv)
@@ -63,7 +53,9 @@ int main(int argc, char** argv)
     config.api_version = "1.0.0"; // what the plugins' [compatibility] api ranges are checked against
 
     forge::Runtime runtime(config);
-    runtime.registry().add_library("app", [&](forge::registrar& r) { register_app(r, app); });
+    // All of the plugin API: library "app", namespace embedded (services.hpp).
+    // Its services that take an app_state& get this one.
+    runtime.registry().add_library<^^embedded>(app);
 
     // What is there, before anything runs (what an installer would show).
     std::println("[host] plugins in {}:", plugin_dir.string());

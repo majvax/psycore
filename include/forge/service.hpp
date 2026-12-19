@@ -21,7 +21,10 @@
 //
 //     FORGE_LIBRARY()                            // a shared library: registers every FORGE_SERVICE
 //
-//     // In the host: one at a time, with a name and constructor arguments...
+//     // In the host: a namespace of them, as a library (services made from `state`)...
+//     namespace [[= forge::library("app")]] app { struct FORGE_SERVICE logger_t { ... }; ... }
+//     registry.add_library<^^app>(state);
+//     // ...or one at a time, with a name and constructor arguments...
 //     registry.add_library("app", [&](forge::registrar& r) {
 //         forge::bind<scores>(r, "scores", app_state);   // every public method, on a scores(app_state)
 //         forge::bind<^^text>(r);                        // every function of namespace text
@@ -865,6 +868,12 @@ struct name {
     const char* value;
     consteval explicit name(std::string_view s) : value(std::define_static_string(s)) { }
 };
+// Annotation naming a library (a namespace: Registry::add_library<^^ns>)
+// other than the namespace's name: `namespace [[= forge::library("world")]] world { ... }`.
+struct library {
+    const char* value;
+    consteval explicit library(std::string_view s) : value(std::define_static_string(s)) { }
+};
 #endif
 
 } // namespace forge
@@ -911,6 +920,15 @@ consteval const char* service_name(meta::info entity)
         name.remove_suffix(2);
     }
     return std::define_static_string(name);
+}
+
+// Library `ns`'s name: its forge::library, or the namespace's.
+consteval const char* library_name(meta::info ns)
+{
+    if (!meta::annotations_of_with_type(ns, ^^::forge::library).empty()) {
+        return meta::extract<::forge::library>(meta::annotations_of_with_type(ns, ^^::forge::library).front()).value;
+    }
+    return std::define_static_string(meta::identifier_of(ns));
 }
 
 // What member `m` is exported as: its forge::name, or its own.
@@ -1156,6 +1174,39 @@ consteval std::vector<meta::info> annotated_permissions()
     return out;
 }
 
+// The same, in library `ns` only (and itself, if it is a FORGE_SERVICE).
+consteval std::vector<meta::info> library_services(meta::info ns)
+{
+    std::vector<meta::info> out;
+    if (annotated(ns, ^^service_tag)) {
+        out.push_back(ns);
+    }
+    collect_annotated(ns, out);
+    return out;
+}
+consteval std::vector<meta::info> library_events(meta::info ns)
+{
+    std::vector<meta::info> out;
+    collect_annotated_variables(ns, ^^event_tag, meta::info{}, out);
+    return out;
+}
+consteval std::vector<meta::info> library_permissions(meta::info ns)
+{
+    std::vector<meta::info> out;
+    collect_annotated_variables(ns, ^^permission_tag, ^^permission_info, out);
+    return out;
+}
+
+// The index of the first of A... a T can be made from, or sizeof...(A).
+template <class T, class... A>
+consteval size_t constructor_argument()
+{
+    size_t i = 0;
+    size_t found = sizeof...(A);
+    ((found == sizeof...(A) && std::is_constructible_v<T, A&> ? found = i : 0, ++i), ...);
+    return found;
+}
+
 } // namespace detail
 
 // Registers service `name`, made of every public method of T (those declared
@@ -1198,6 +1249,69 @@ void bind(registrar& r, std::string_view name = detail::service_name(Entity))
                       "forge::bind<^^T>: T is not default constructible; use forge::bind<T>(r, name, args...)");
         bind<T>(r, name);
     }
+}
+
+namespace detail {
+
+// Binds annotated service `Entity` of a library: a class made from all of
+// `args` if it can be, else from the first it can be made from, else by
+// default.
+template <std::meta::info Entity, class... A>
+void bind_library_service(registrar& r, A&... args)
+{
+    if constexpr (std::meta::is_namespace(Entity)) {
+        bind<Entity>(r);
+    } else {
+        using T = typename[:Entity:];
+        constexpr std::string_view name = service_name(Entity);
+        constexpr size_t one = constructor_argument<T, A...>();
+        if constexpr (sizeof...(A) > 1 && std::is_constructible_v<T, A&...>) {
+            bind<T>(r, name, args...);
+        } else if constexpr (one < sizeof...(A)) {
+            bind<T>(r, name, std::get<one>(std::tie(args...)));
+        } else {
+            static_assert(std::is_default_constructible_v<T>,
+                          "forge::add_library<^^ns>: a service of the library can't be made from the arguments "
+                          "given, nor by default");
+            bind<T>(r, name);
+        }
+    }
+}
+
+} // namespace detail
+
+// Registers library `Library` (^^ns, a namespace): its FORGE_PERMISSIONs,
+// then its FORGE_SERVICE classes and namespaces, at any depth (and ns itself
+// if it is one), then its FORGE_EVENTs. A class is made from all of `args`
+// if it can be, else from the first one it can be (as an lvalue: a T(state&)
+// refers to yours), else by default. Registry::add_library<^^ns>(args...)
+// calls it.
+template <std::meta::info Library, class... A>
+void bind_library(registrar& r, A&... args)
+{
+    static_assert(std::meta::is_namespace(Library) && !std::meta::is_namespace_alias(Library),
+                  "forge::bind_library<^^ns>: ns is a namespace");
+    static constexpr auto permissions = std::define_static_array(detail::library_permissions(Library));
+    static constexpr auto services = std::define_static_array(detail::library_services(Library));
+    static constexpr auto events = std::define_static_array(detail::library_events(Library));
+    static_assert(!services.empty() || !events.empty(),
+                  "forge::bind_library<^^ns>: ns has no FORGE_SERVICE and no FORGE_EVENT");
+    // (GCC 16 -Wshadow sees an expansion statement's variable as shadowing itself.)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wshadow"
+    template for (constexpr std::meta::info p : permissions)
+    {
+        r.permission([:p:].name, [:p:].description);
+    }
+    template for (constexpr std::meta::info s : services)
+    {
+        detail::bind_library_service<s>(r, args...);
+    }
+    template for (constexpr std::meta::info e : events)
+    {
+        r.event([:e:]);
+    }
+#pragma GCC diagnostic pop
 }
 
 // Registers T as a service with every public method (see bind).

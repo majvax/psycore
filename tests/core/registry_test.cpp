@@ -5,7 +5,9 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -145,4 +147,79 @@ TEST_CASE("permissions: declared, or a service's own; methods and events carry t
     CHECK(registry.permissions().size() == 5);
     registry.seal();
     CHECK_THROWS_AS(registry.declare_permission("late", ""), forge::registry_error);
+}
+
+// A library declared by annotation: a namespace, its services, events and
+// permissions, registered by Registry::add_library<^^ns>.
+namespace[[= forge::library("geometry")]] library_ns {
+
+struct counter_state {
+    int64_t n = 0;
+};
+
+class FORGE_SERVICE counter_t {
+public:
+    explicit counter_t(counter_state& s) : s_(s) { }
+    int64_t bump() { return ++s_.n; }
+
+private:
+    counter_state& s_;
+};
+
+struct FORGE_SERVICE plain_t {
+    [[nodiscard]] int32_t one() const { return 1; }
+};
+
+class FORGE_SERVICE both_t {
+public:
+    both_t(counter_state& s, int32_t base) : n(s.n + base) { }
+    [[nodiscard]] int64_t value() const { return n; }
+
+private:
+    int64_t n;
+};
+
+namespace FORGE_SERVICE shapes {
+inline double area(double w, double h)
+{
+    return w * h;
+}
+} // namespace FORGE_SERVICE shapes
+
+FORGE_EVENT inline constexpr forge::event<int64_t> moved{"geometry.moved", {"by"}};
+FORGE_PERMISSION inline constexpr forge::permission_info draw{"draw", "Draw on the screen"};
+
+} // namespace library_ns
+
+namespace unnamed_library {
+struct FORGE_SERVICE thing_t {
+    [[nodiscard]] int32_t get() const { return 2; }
+};
+} // namespace unnamed_library
+
+TEST_CASE("a library declared by annotation: add_library<^^ns>")
+{
+    forge::Registry registry;
+    library_ns::counter_state state{.n = 10};
+    int32_t base = 5;
+    registry.add_library<^^library_ns>(state, base);
+
+    for (const char* name : {"counter", "plain", "both", "shapes"}) {
+        const forge::Service* svc = registry.find(name);
+        REQUIRE_MESSAGE(svc != nullptr, name);
+        CHECK(svc->library == "geometry");
+    }
+    // counter_t(state&): the host's state, not a copy.
+    auto* counter = static_cast<library_ns::counter_t*>(registry.find("counter")->instance.get());
+    CHECK(counter->bump() == 11);
+    CHECK(state.n == 11);
+    // both_t(state&, int): every argument.
+    CHECK(static_cast<library_ns::both_t*>(registry.find("both")->instance.get())->value() == 15);
+    CHECK(registry.find_permission("draw") != nullptr);
+    CHECK(std::ranges::contains(registry.events(), std::string_view("geometry.moved"), &forge::Event::name));
+
+    // Without forge::library: named after the namespace.
+    registry.add_library<^^unnamed_library>();
+    REQUIRE(registry.find("thing") != nullptr);
+    CHECK(registry.find("thing")->library == "unnamed_library");
 }

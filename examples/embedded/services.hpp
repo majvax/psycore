@@ -17,7 +17,9 @@
 #include <string_view>
 #include <vector>
 
-namespace embedded {
+// Library "app": every FORGE_SERVICE, FORGE_EVENT and FORGE_PERMISSION in
+// this namespace, which the host registers with add_library<^^embedded>.
+namespace[[= forge::library("app")]] embedded {
 
 // ---------------------------------------------------------------- the application
 
@@ -139,7 +141,7 @@ struct[[= forge::name("text")]] FORGE_SERVICE FORGE_ANY_THREAD text_service {
 
 // Every event is declared, with the types of its arguments: plugins get typed
 // handlers and emits from them, and the kernel refuses anything else.
-// The application's (FORGE_EVENT: in its schema), declared in register_app...
+// The application's (FORGE_EVENT: in its schema, and declared by add_library)...
 FORGE_EVENT inline constexpr forge::event<std::string_view> player_joined{"app.player_joined", {"player"}};
 FORGE_EVENT inline constexpr forge::event<int64_t> tick{"app.tick", {"tick"}};
 // ...and the plugins', which their manifests declare (forge.toml): what the

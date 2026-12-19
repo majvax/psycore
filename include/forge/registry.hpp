@@ -1,6 +1,8 @@
 // The services plugins can call, and the libraries that provide them.
 //
 // A library is a set of services registered by one init function. It can be:
+//   - a namespace of your application: registry.add_library<^^world>(state);
+//                                      (its FORGE_SERVICE, FORGE_EVENT, FORGE_PERMISSION)
 //   - linked into your application:   registry.add_library("app", register_app);
 //   - a shared object loaded at run time (if built with FORGE_SHARED_LIBRARIES):
 //                                     registry.load_library("libs/store.so");
@@ -138,6 +140,22 @@ public:
             &why);
     }
     void add_library(std::string_view name, forge_library_init_fn init);
+
+#if FORGE_HAS_REFLECTION // (0 only for editors: FORGE_TOOLING_ONLY)
+    // Registers library `Library` (^^ns, a namespace), named by its
+    // forge::library annotation or after the namespace: every FORGE_SERVICE,
+    // FORGE_EVENT and FORGE_PERMISSION in it (forge::bind_library). Its
+    // classes are made from `args` (lvalues: a service taking a state& refers
+    // to yours).
+    //
+    //     namespace [[= forge::library("world")]] world { class FORGE_SERVICE canvas { ... }; ... }
+    //     registry.add_library<^^world>(state);
+    template <std::meta::info Library, class... A>
+    void add_library(A&... args)
+    {
+        add_library(detail::library_name(Library), [&](registrar& r) { bind_library<Library>(r, args...); });
+    }
+#endif
 
     // Loads a shared library and registers its services (its name is the
     // file's stem). Its dependencies are searched next to it, never in the

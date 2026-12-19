@@ -12,19 +12,22 @@ C++26 static reflection writes the bindings: every public method of a class,
 or every function of a namespace, becomes a service plugins can call.
 
 ```cpp
-struct scoreboard {
+namespace [[= forge::library("app")]] app {                    // a library: what's annotated in it
+
+class [[= forge::name("scores")]] FORGE_SERVICE scoreboard {
+public:
+    explicit scoreboard(game_state& game);
     int64_t add(std::string_view player, int64_t points);
     std::string leader() const;
 };
 
-constexpr forge::event<int64_t> tick{"app.tick", {"dt"}};   // a declared, typed event
+FORGE_EVENT inline constexpr forge::event<int64_t> tick{"app.tick", {"dt"}};   // a declared, typed event
+
+} // namespace app
 
 forge::Runtime runtime;
-runtime.registry().add_library("app", [&](forge::registrar& r) {
-    forge::bind<scoreboard>(r, "scores");  // add(player, points), leader()
-    r.event(tick);
-});
-runtime.load_plugins("plugins");           // packages: wasm and Lua, each in its own sandbox
+runtime.registry().add_library<^^app>(game);  // scores (made with `game`): add(player, points), leader()
+runtime.load_plugins("plugins");             // packages: wasm and Lua, each in its own sandbox
 runtime.start();                           // their on_load hooks
 tick.send(1);                              // to every handler of app.tick
 ```
@@ -76,8 +79,11 @@ return plugin
   calls are checked like every plugin's, but they are not sandboxed: the host
   turns them on (`Config::native_plugins`), and only packages signed by a key
   it trusts load. See [docs/native.md](docs/native.md).
-- **Bindings written by reflection.** `forge::bind<T>(r, "name", args...)`
-  binds a class, `forge::bind<^^ns>(r)` a namespace, and annotations do the rest:
+- **Bindings written by reflection.** `registry.add_library<^^ns>(args...)`
+  registers a namespace as a library: its `FORGE_SERVICE` classes and
+  namespaces, events and permissions, the classes made from `args`. Or one at
+  a time: `forge::bind<T>(r, "name", args...)` binds a class,
+  `forge::bind<^^ns>(r)` a namespace, and annotations do the rest:
   `struct FORGE_SERVICE logger_t {...}`, `FORGE_ANY_THREAD`, `FORGE_IGNORE`. The
   registrar also takes methods one by one, when you want other names.
 - **Services where you want them.** In your own application, or in

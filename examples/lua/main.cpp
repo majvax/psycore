@@ -35,17 +35,6 @@ namespace {
 
 using namespace game;
 
-// The whole plugin API, bound by C++26 reflection: every public method of a
-// class, every function of a namespace, with their parameters' names.
-void register_game(forge::registrar& r, hero_state& hero)
-{
-    forge::bind<log_service>(r, "log");
-    forge::bind<hero_service>(r, "hero", hero); // made with this constructor argument
-    forge::bind<^^items>(r); // a namespace: its functions
-    r.event(tick);
-    r.event(kill);
-}
-
 // A plugin needs no package: this one, trusted, comes from a string (and has
 // no manifest), and listens to another plugin's event.
 constexpr std::string_view inline_plugin = R"lua(
@@ -88,7 +77,11 @@ int main(int argc, char** argv)
         std::println(stderr, "this build has no Lua support (FORGE_BACKEND_LUA=OFF)");
         return 1;
     }
-    runtime.registry().add_library("game", [&](forge::registrar& r) { register_game(r, hero); });
+    // The whole plugin API, bound by C++26 reflection: library "game" is
+    // namespace game (game.hpp), its FORGE_SERVICE classes and namespaces
+    // (every public method, every function) and FORGE_EVENTs. hero_service
+    // is made with `hero`.
+    runtime.registry().add_library<^^game>(hero);
 
     // Each plugin is a package: its manifest says which services it may
     // import (sloppy: only log) and which events it emits.
