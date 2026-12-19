@@ -112,7 +112,7 @@ With `Config::require_signed_libraries` (on by default when the build has
 libraries with a `<file>.sig` by a key the trust store has for libraries
 (`trust_scope::libraries` or `all`). In development mode an unsigned library
 loads too, with a warning. An invalid or untrusted signature is still
-refused. A `Registry` made on its own, as forge-bindgen does, checks nothing
+refused. A `Registry` made on its own checks nothing
 unless you call `require_signed_libraries(trust, allow_unsigned)` on it.
 
 The file is verified, then loaded by its path. Someone who can write the
@@ -125,11 +125,11 @@ directory that only your installer can write.
 forge_add_signing_key(dev_key "${CMAKE_BINARY_DIR}/keys/dev" PUBLISHER studio)   # made once, when missing
 get_target_property(dev_key_file dev_key FORGE_SECRET_KEY)
 
-forge_add_lua_plugin(quests SOURCE plugins/quests/main.lua PACKAGE plugins/quests/forge.toml
-                     SIGN_KEY ${dev_key_file})
-forge_add_rust_plugin(crm MANIFEST plugins/crm/Cargo.toml PACKAGE plugins/crm/forge.toml
-                      SIGN_KEY keys/release.key)
-forge_add_library(store SOURCES store.cpp SIGN_KEY ${dev_key_file})               # store.so.sig
+forge_add_plugin(quests TYPE lua SOURCES plugins/quests/main.lua MANIFEST plugins/quests/forge.toml
+                 SIGN_KEY ${dev_key_file})
+forge_add_plugin(crm TYPE wasm CARGO plugins/crm/Cargo.toml MANIFEST plugins/crm/forge.toml
+                 SIGN_KEY keys/release.key)
+forge_add_services(store SHARED HEADERS store.hpp SOURCES store.cpp SIGN_KEY ${dev_key_file})   # store.so.sig
 ```
 
 `SIGN_KEY` signs once every file is in place, and again whenever they

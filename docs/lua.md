@@ -311,11 +311,10 @@ cost is bounded by the memory limit, not by the budget.
 [lua-language-server](https://luals.github.io) completes and type-checks
 service calls, event handlers and emits from generated definitions:
 
-- your application's services: `forge::write_lua_definitions(registry, "app.lua")`,
-  or `forge_add_lua_definitions(<target> COMMAND app --lua-definitions DEPENDS app)`;
-- a shared library's: `forge-bindgen --lua -o store.lua store.dll`.
-  `forge_add_library` writes them for you, next to the Rust bindings
-  (`FORGE_BINDINGS_DIR/<name>.lua`).
+- `forge_add_services` writes them, from the services' headers, next to the
+  schema: `FORGE_BINDINGS_DIR/<name>.lua` ([bindings.md](bindings.md));
+- from any schema: `forge::schema::lua_definitions(forge::schema::from_json(text))`,
+  or of what a registry holds: `lua_definitions(schema::of(registry))`.
 
 Then point LuaLS at them and at the `forge` module's definitions
 (`sdk/lua/forge.lua`), in `.luarc.json`:
@@ -332,6 +331,7 @@ Annotate the hooks table with `---@type forge.plugin` to have hooks checked too.
 ## CMake
 
 ```cmake
-forge_add_lua_plugin(announcer SOURCE plugins/announcer/main.lua      # FORGE_PLUGIN_DIR/<its id>/
-                     PACKAGE plugins/announcer/forge.toml)          # a package (without: a bare file)
+forge_add_plugin(announcer TYPE lua SOURCES plugins/announcer/main.lua   # FORGE_PLUGIN_DIR/<its id>/
+                 MANIFEST plugins/announcer/forge.toml                  # a package (without: a bare file)
+                 SERVICES app_services)                                 # their definitions written first
 ```

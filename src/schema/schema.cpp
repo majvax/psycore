@@ -2,6 +2,7 @@
 // structs are plain aggregates, which glaze reflects over, so the JSON keys
 // are the field names.
 #include <forge/manifest.hpp>
+#include <forge/registry.hpp>
 #include <forge/schema.hpp>
 #include <forge/version.hpp>
 
@@ -15,7 +16,7 @@ namespace forge::schema {
 
 namespace {
 
-constexpr std::array<std::string_view, 8> type_names{"void", "i32", "i64", "f64", "bool", "str", "args", "bytes"};
+constexpr std::span<const std::string_view> type_names{scalar_names};
 
 // The same identifiers as the registry accepts: [A-Za-z_][A-Za-z0-9_]{0,127}.
 bool valid_identifier(std::string_view name)

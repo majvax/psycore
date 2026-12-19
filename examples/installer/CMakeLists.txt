@@ -10,8 +10,8 @@ forge_target_defaults(forge-example-installer)
 
 # Each plugin is a package: <plugin dir>/<its id>/, with its forge.toml.
 foreach(plugin journal cloud greedy)
-    forge_add_lua_plugin(installer_${plugin} SOURCE plugins/${plugin}/main.lua PACKAGE plugins/${plugin}/forge.toml
-        SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY})
+    forge_add_plugin(installer_${plugin} TYPE lua SOURCES plugins/${plugin}/main.lua MANIFEST plugins/${plugin}/forge.toml
+                     SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY})
 endforeach()
 
 if(FORGE_BUILD_TESTS)

@@ -175,7 +175,7 @@ struct scalar_codec {
     static void encode(wire::writer& w, T v) { w.le(v); }
     static T decode(wire::reader& r) { return r.le<T>(); }
     template <class Sink>
-    static type_ref add(Sink&)
+    static constexpr type_ref add(Sink&)
     {
         return Type;
     }
@@ -200,7 +200,7 @@ struct codec<bool> {
     static void encode(wire::writer& w, bool v) { w.u8(v ? 1 : 0); }
     static bool decode(wire::reader& r) { return r.flag(); }
     template <class Sink>
-    static type_ref add(Sink&)
+    static constexpr type_ref add(Sink&)
     {
         return FORGE_TYPE_BOOL;
     }
@@ -222,7 +222,7 @@ struct codec<std::string> {
         return std::string(s);
     }
     template <class Sink>
-    static type_ref add(Sink&)
+    static constexpr type_ref add(Sink&)
     {
         return FORGE_TYPE_STR;
     }
@@ -233,7 +233,7 @@ template <>
 struct codec<std::string_view> {
     static void encode(wire::writer& w, std::string_view v) { codec<std::string>::encode(w, v); }
     template <class Sink>
-    static type_ref add(Sink&)
+    static constexpr type_ref add(Sink&)
     {
         return FORGE_TYPE_STR;
     }
@@ -253,7 +253,7 @@ struct codec<std::vector<std::byte>> {
         return {b, b + s.size()};
     }
     template <class Sink>
-    static type_ref add(Sink&)
+    static constexpr type_ref add(Sink&)
     {
         return bytes_type;
     }
@@ -282,7 +282,7 @@ struct codec<std::vector<T>> {
         return out;
     }
     template <class Sink>
-    static type_ref add(Sink& sink)
+    static constexpr type_ref add(Sink& sink)
     {
         return sink.add_list(codec<T>::add(sink));
     }
@@ -309,7 +309,7 @@ struct codec<std::optional<T>> {
         return out;
     }
     template <class Sink>
-    static type_ref add(Sink& sink)
+    static constexpr type_ref add(Sink& sink)
     {
         return sink.add_option(codec<T>::add(sink));
     }
@@ -368,7 +368,7 @@ struct codec<T> {
     }
 
     template <class Sink>
-    static type_ref add(Sink& sink)
+    static constexpr type_ref add(Sink& sink)
     {
         std::vector<field> out;
         template for (constexpr std::meta::info f : fields)

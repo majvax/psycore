@@ -2,43 +2,40 @@
 # by forge's own build. Everything Forge builds needs C++26 static reflection
 # (GCC 16: -std=c++26 -freflection), which forge::sdk passes on.
 #
-# Services (forge/libraries.cmake):
-#   forge_add_library(<target> SOURCES <src>... [LINK <dep>...]
-#                     [OUTPUT_NAME <name>] [OUTPUT_DIRECTORY <dir>] [NO_BINDINGS]
-#                     [SIGN_KEY <file.key>])
-#       A shared library of services (.dll/.so/.dylib), loaded at run time with
-#       Registry::load_library; its sources end with FORGE_LIBRARY(). Unless
-#       NO_BINDINGS, forge-bindgen writes what plugins build against into
-#       FORGE_BINDINGS_DIR: <name>.rs (Rust) and <name>.lua (Lua).
+# Services (forge/services.cmake):
+#   forge_add_services(<target> HEADERS <header>... [SOURCES <src>...] [SHARED]
+#                      [LINK <dep>...] [LIBRARY <name>] [OUTPUT_NAME <name>]
+#                      [OUTPUT_DIRECTORY <dir>] [SIGN_KEY <file.key>])
+#       Services and their schema. HEADERS declare them: FORGE_SERVICE classes
+#       and namespaces, FORGE_EVENT and FORGE_PERMISSION variables. Their
+#       schema, made by the compiler with nothing run (so cross-compiling
+#       works too), goes to FORGE_BINDINGS_DIR: <name>.forge.json, which Rust
+#       plugins build against, and <name>.lua, Lua definitions for editors.
+#       SHARED: a shared library (.dll/.so/.dylib) for Registry::load_library,
+#       its sources ending with FORGE_LIBRARY(), its schema copied next to it.
+#       Otherwise a static library (or, without SOURCES, an interface one) the
+#       application links and binds itself. LIBRARY: the library name in the
+#       schema (default: OUTPUT_NAME, default the target's).
+#       Target properties: FORGE_SCHEMA_FILE, FORGE_LUA_DEFINITIONS (and
+#       FORGE_LIBRARY_FILE when SHARED).
 #
-# Rust plugins, compiled to WebAssembly (forge/rust.cmake):
-#   forge_add_rust_bindings(<target> COMMAND <cmd>... [OUTPUT_NAME <name>] [DEPENDS <dep>...])
-#       Rust bindings written by a command of yours, typically your application
-#       calling forge::write_rust_bindings for the services linked into it. The
-#       command gets the output path (FORGE_BINDINGS_DIR/<name>.rs) as its last
-#       argument.
-#   forge_add_rust_plugin(<target> MANIFEST <Cargo.toml> [PACKAGE <forge.toml>]
-#                         [SERVICES <target>...] [OUTPUT_NAME <name>]
-#                         [OUTPUT_DIRECTORY <dir>] [CARGO_ARGS <arg>...]
-#                         [SIGN_KEY <file.key>])
-#       A Rust plugin built to wasm32-unknown-unknown with cargo. With PACKAGE
-#       (its manifest: forge.toml, .json or .yaml), a package: <dir>/<plugin.id>/
-#       with the manifest and the module as its runtime.entrypoint. Without, a
-#       development-mode file: <dir>/<name>.wasm. SERVICES are forge_add_library
-#       / forge_add_rust_bindings targets whose bindings it uses (built first);
-#       the forge-sdk crate finds them through FORGE_BINDINGS.
+# Plugins (forge/plugins.cmake):
+#   forge_add_plugin(<target> TYPE wasm|lua [MANIFEST <forge.toml>]
+#                    [CARGO <Cargo.toml>] [SOURCES <file.lua>...]
+#                    [SERVICES <target>...] [OUTPUT_NAME <name>]
+#                    [OUTPUT_DIRECTORY <dir>] [CARGO_ARGS <arg>...]
+#                    [SIGN_KEY <file.key>])
+#       A plugin. TYPE wasm: a Rust crate (CARGO) built to
+#       wasm32-unknown-unknown by cargo, its forge-sdk generating
+#       forge_sdk::services from the SERVICES' schemas (FORGE_SCHEMA). TYPE
+#       lua: SOURCES, the entrypoint first. With MANIFEST (forge.toml, .json
+#       or .yaml), a package: <dir>/<plugin.id>/ with the manifest, and the
+#       module or the sources (the first as its runtime.entrypoint). Without,
+#       a development-mode file: <dir>/<name>.wasm or .lua. SERVICES are
+#       forge_add_services targets (their schemas are written first).
 #
-# Lua plugins (forge/lua.cmake):
-#   forge_add_lua_definitions(<target> COMMAND <cmd>... [OUTPUT_NAME <name>] [DEPENDS <dep>...])
-#       Lua definitions (for lua-language-server) written by a command of yours,
-#       typically your application calling forge::write_lua_definitions. The
-#       command gets the output path (FORGE_BINDINGS_DIR/<name>.lua) as its last
-#       argument.
-#   forge_add_lua_plugin(<target> SOURCE <file.lua> [PACKAGE <forge.toml>]
-#                        [OUTPUT_NAME <name>] [OUTPUT_DIRECTORY <dir>] [SIGN_KEY <file.key>])
-#       A Lua plugin. With PACKAGE, a package: <dir>/<plugin.id>/ with the
-#       manifest and the source as its runtime.entrypoint. Without, a
-#       development-mode file: <dir>/<name>.lua (name: the source's stem).
+# Deprecated, for one release: forge_add_library (forge_add_services SHARED),
+# forge_add_rust_plugin and forge_add_lua_plugin (forge_add_plugin).
 #
 # Signing (forge/signing.cmake, docs/signing.md; needs forge::sign):
 #   SIGN_KEY <file.key> on the functions above signs what they build: a
@@ -51,22 +48,28 @@
 # Also forge_check_reflection(<var>): whether the C++ compiler has C++26 reflection.
 #
 # Variables:
-#   FORGE_BINDINGS_DIR   where bindings go (default <build>/forge/bindings)
+#   FORGE_BINDINGS_DIR   where schemas and Lua definitions go (default <build>/forge/bindings)
 #   FORGE_LIBRARY_DIR    default OUTPUT_DIRECTORY of libraries (<build>/forge/libraries)
 #   FORGE_PLUGIN_DIR     default OUTPUT_DIRECTORY of plugins (<build>/forge/plugins)
 #   FORGE_CARGO          cargo (found on PATH or in ~/.cargo/bin)
 
 include_guard(GLOBAL)
 
-if(NOT DEFINED FORGE_BINDINGS_DIR)
-    set(FORGE_BINDINGS_DIR "${CMAKE_BINARY_DIR}/forge/bindings")
-endif()
-if(NOT DEFINED FORGE_LIBRARY_DIR)
-    set(FORGE_LIBRARY_DIR "${CMAKE_BINARY_DIR}/forge/libraries")
-endif()
-if(NOT DEFINED FORGE_PLUGIN_DIR)
-    set(FORGE_PLUGIN_DIR "${CMAKE_BINARY_DIR}/forge/plugins")
-endif()
+# The defaults of the variables above, where they aren't set: in the scope of
+# the function calling it (a project that add_subdirectory()'s forge doesn't
+# see the variables of forge's own directory).
+macro(_forge_default_dirs)
+    if(NOT FORGE_BINDINGS_DIR)
+        set(FORGE_BINDINGS_DIR "${CMAKE_BINARY_DIR}/forge/bindings")
+    endif()
+    if(NOT FORGE_LIBRARY_DIR)
+        set(FORGE_LIBRARY_DIR "${CMAKE_BINARY_DIR}/forge/libraries")
+    endif()
+    if(NOT FORGE_PLUGIN_DIR)
+        set(FORGE_PLUGIN_DIR "${CMAKE_BINARY_DIR}/forge/plugins")
+    endif()
+endmacro()
+_forge_default_dirs()
 
 include(CheckCXXSourceCompiles)
 
@@ -104,24 +107,9 @@ function(_forge_tool_target name out_run out_dep)
     endif()
 endfunction()
 
-# A target running `command <output>`, where the command itself leaves
-# <output> unchanged when it would not change (so that plugins are not rebuilt
-# for nothing). Records it as a bindings target (FORGE_BINDINGS_TARGET).
-function(_forge_generated target output what command depends)
-    file(MAKE_DIRECTORY "${FORGE_BINDINGS_DIR}")
-    add_custom_target(${target} ALL
-        COMMAND ${command} "${output}"
-        BYPRODUCTS "${output}"
-        DEPENDS ${depends}
-        COMMENT "Generating ${what}"
-        VERBATIM
-        COMMAND_EXPAND_LISTS
-    )
-    set_target_properties(${target} PROPERTIES FORGE_BINDINGS_TARGET ${target})
-endfunction()
-
 include("${CMAKE_CURRENT_LIST_DIR}/forge/signing.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/forge/libraries.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/forge/services.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/forge/package.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/forge/rust.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/forge/lua.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/forge/plugins.cmake")

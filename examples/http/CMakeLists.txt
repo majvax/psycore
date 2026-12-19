@@ -13,8 +13,8 @@ target_compile_definitions(forge-example-http PRIVATE GLZ_ENABLE_SSL FORGE_EXAMP
 forge_target_defaults(forge-example-http)
 target_compile_options(forge-example-http PRIVATE ${FORGE_ASIO_WARNINGS}) # after forge's warnings
 
-forge_add_lua_plugin(http_weather SOURCE plugins/weather/main.lua PACKAGE plugins/weather/forge.toml
-    SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY})
+forge_add_plugin(http_weather TYPE lua SOURCES plugins/weather/main.lua MANIFEST plugins/weather/forge.toml
+                     SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY})
 
 if(FORGE_BUILD_TESTS)
     add_test(NAME example.http COMMAND forge-example-http)

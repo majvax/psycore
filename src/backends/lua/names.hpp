@@ -1,5 +1,5 @@
 // Internal: names the Lua side of forge treats specially, shared by the Lua
-// plugin runtime and the Lua definitions (bindgen/lua.cpp).
+// plugin runtime and the Lua definitions (forge/describe.hpp).
 #pragma once
 
 #include <algorithm>

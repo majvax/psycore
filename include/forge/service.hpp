@@ -145,6 +145,7 @@ struct scoped {
     const char* scope;
     constexpr explicit scoped(const char* s) : scope(s) { }
 };
+struct name;
 struct global {
     const char* name;
     constexpr explicit global(const char* s) : name(s) { }
@@ -841,6 +842,30 @@ inline constexpr worker_only_tag worker_only_annotation{};
 // Annotation keeping a public method (or a namespace's function) out of the service.
 struct ignore_tag { };
 inline constexpr ignore_tag ignore_annotation{};
+// Annotations marking a namespace-scope `forge::event<...>` variable as an
+// event of the library, and a `forge::permission_info` one as a permission it
+// declares: FORGE_BIND_ANNOTATED declares them, and the library's schema
+// lists them (forge_add_services).
+struct event_tag { };
+inline constexpr event_tag event_annotation{};
+struct permission_tag { };
+inline constexpr permission_tag permission_annotation{};
+
+// A permission a library declares, with what it gives, for the user:
+//     FORGE_PERMISSION inline constexpr forge::permission_info networking{"networking", "Reach the network"};
+struct permission_info {
+    std::string_view name;
+    std::string_view description;
+};
+
+#if FORGE_HAS_REFLECTION
+// Annotation naming a service (on its class or namespace) or a method other
+// than its C++ name: `class [[= forge::name("scores")]] FORGE_SERVICE scores_service`.
+struct name {
+    const char* value;
+    consteval explicit name(std::string_view s) : value(std::define_static_string(s)) { }
+};
+#endif
 
 } // namespace forge
 
@@ -850,6 +875,8 @@ inline constexpr ignore_tag ignore_annotation{};
 #define FORGE_ANY_THREAD [[= ::forge::any_thread_annotation]]
 #define FORGE_WORKER_ONLY [[= ::forge::worker_only_annotation]]
 #define FORGE_IGNORE [[= ::forge::ignore_annotation]]
+#define FORGE_EVENT [[= ::forge::event_annotation]]
+#define FORGE_PERMISSION [[= ::forge::permission_annotation]]
 
 namespace forge {
 
@@ -862,14 +889,34 @@ consteval bool annotated(meta::info entity, meta::info tag)
     return !meta::annotations_of_with_type(entity, tag).empty();
 }
 
-// "logger_t" -> "logger"; a namespace keeps its name.
+// Whether `entity` has a forge::name annotation, and its value. (Not a
+// pointer compared with nullptr: GCC's sanitizers make that non-constant.)
+consteval bool has_annotated_name(meta::info entity)
+{
+    return !meta::annotations_of_with_type(entity, ^^::forge::name).empty();
+}
+consteval const char* annotated_name(meta::info entity)
+{
+    return meta::extract<::forge::name>(meta::annotations_of_with_type(entity, ^^::forge::name).front()).value;
+}
+
+// Its forge::name, or "logger_t" -> "logger"; a namespace keeps its name.
 consteval const char* service_name(meta::info entity)
 {
+    if (has_annotated_name(entity)) {
+        return annotated_name(entity);
+    }
     std::string_view name = meta::identifier_of(entity);
     if (!meta::is_namespace(entity) && name.ends_with("_t")) {
         name.remove_suffix(2);
     }
     return std::define_static_string(name);
+}
+
+// What member `m` is exported as: its forge::name, or its own.
+consteval const char* member_name(meta::info m)
+{
+    return has_annotated_name(m) ? annotated_name(m) : std::define_static_string(meta::identifier_of(m));
 }
 
 consteval std::vector<const char*> param_names(meta::info fn)
@@ -948,10 +995,9 @@ consteval std::string_view name_clash(meta::info entity, std::span<const meta::i
 {
     for (size_t i = 0; i < members.size(); ++i) {
         for (size_t j = 0; j < i; ++j) {
-            if (meta::identifier_of(members[i]) == meta::identifier_of(members[j])) {
+            if (std::string_view(member_name(members[i])) == member_name(members[j])) {
                 return std::define_static_string(std::string("forge: ") + std::string(meta::display_string_of(entity))
-                                                 + " has two methods named '"
-                                                 + std::string(meta::identifier_of(members[i]))
+                                                 + " has two methods named '" + std::string(member_name(members[i]))
                                                  + "': overloads cannot be exported, rename one or mark it "
                                                    "FORGE_IGNORE");
             }
@@ -1014,7 +1060,7 @@ void add_reflected_member(const forge_registrar* r, int32_t id, std::string_view
     static constexpr auto names = std::define_static_array(param_names(M));
     constexpr uint32_t flags =
         (annotated(M, ^^any_thread_tag) ? any_thread : 0u) | (annotated(M, ^^worker_only_tag) ? worker_only : 0u);
-    static constexpr const char* name = std::define_static_string(meta::identifier_of(M));
+    static constexpr const char* name = member_name(M);
     std::vector<std::string> permissions = annotated_permissions<Entity>(service);
     std::ranges::move(annotated_permissions<M>(service), std::back_inserter(permissions));
     add_method<info>(r, id, service, name, names, flags | inherited, &thunk<&[:M:], info, Self>, permissions);
@@ -1069,6 +1115,44 @@ consteval std::vector<meta::info> annotated_services()
 {
     std::vector<meta::info> out;
     collect_annotated(^^::, out);
+    return out;
+}
+
+consteval void collect_annotated_variables(meta::info scope, meta::info tag, meta::info type,
+                                           std::vector<meta::info>& out)
+{
+    for (meta::info m : meta::members_of(scope, meta::access_context::unchecked())) {
+        if (meta::is_namespace(m) && !meta::is_namespace_alias(m)) {
+            if (searched(m)) {
+                collect_annotated_variables(m, tag, type, out);
+            }
+        } else if (meta::is_variable(m) && annotated(m, tag)) {
+            const meta::info t = meta::remove_cvref(meta::type_of(m));
+            if (type != meta::info{} ? t != type
+                                     : !(meta::has_template_arguments(t) && meta::template_of(t) == ^^::forge::event)) {
+                throw std::meta::exception(std::string(meta::display_string_of(m))
+                                               + (type != meta::info{}
+                                                      ? ": FORGE_PERMISSION is for forge::permission_info variables"
+                                                      : ": FORGE_EVENT is for forge::event<...> variables"),
+                                           m);
+            }
+            out.push_back(m);
+        }
+    }
+}
+
+// Every namespace-scope variable annotated FORGE_EVENT (forge::event<...>),
+// or FORGE_PERMISSION (forge::permission_info), declared before this point.
+consteval std::vector<meta::info> annotated_events()
+{
+    std::vector<meta::info> out;
+    collect_annotated_variables(^^::, ^^event_tag, meta::info{}, out);
+    return out;
+}
+consteval std::vector<meta::info> annotated_permissions()
+{
+    std::vector<meta::info> out;
+    collect_annotated_variables(^^::, ^^permission_tag, ^^permission_info, out);
     return out;
 }
 
@@ -1134,18 +1218,29 @@ void register_services(registrar& r)
 
 // Registers, with `registrar` (a forge::registrar&), every class and namespace
 // annotated FORGE_SERVICE declared before this point, in any namespace (but
-// std and forge). For the host itself:
+// std and forge), after declaring the FORGE_PERMISSION ones, and before the
+// FORGE_EVENT ones (the order their schema lists them in). For the host itself:
 //
 //     registry.add_library("app", [](forge::registrar& r) { FORGE_BIND_ANNOTATED(r); });
 // (GCC 16 -Wshadow sees an expansion statement's variable as shadowing itself.)
 #define FORGE_BIND_ANNOTATED(registrar)                                                                                \
     do {                                                                                                               \
         _Pragma("GCC diagnostic push")                                                                                 \
-            _Pragma("GCC diagnostic ignored \"-Wshadow\"") static constexpr auto forge_annotated_ =                    \
-                std::define_static_array(::forge::detail::annotated_services());                                       \
+            _Pragma("GCC diagnostic ignored \"-Wshadow\"") static constexpr auto forge_permissions_ =                  \
+                std::define_static_array(::forge::detail::annotated_permissions());                                    \
+        static constexpr auto forge_annotated_ = std::define_static_array(::forge::detail::annotated_services());      \
+        static constexpr auto forge_events_ = std::define_static_array(::forge::detail::annotated_events());           \
+        template for (constexpr std::meta::info forge_permission_ : forge_permissions_)                                \
+        {                                                                                                              \
+            (registrar).permission([:forge_permission_:].name, [:forge_permission_:].description);                     \
+        }                                                                                                              \
         template for (constexpr std::meta::info forge_service_ : forge_annotated_)                                     \
         {                                                                                                              \
             ::forge::bind<forge_service_>(registrar);                                                                  \
+        }                                                                                                              \
+        template for (constexpr std::meta::info forge_event_ : forge_events_)                                          \
+        {                                                                                                              \
+            (registrar).event([:forge_event_:]);                                                                       \
         }                                                                                                              \
         _Pragma("GCC diagnostic pop")                                                                                  \
     } while (false)
@@ -1168,6 +1263,8 @@ void register_services(registrar& r)
 #define FORGE_ANY_THREAD
 #define FORGE_WORKER_ONLY
 #define FORGE_IGNORE
+#define FORGE_EVENT
+#define FORGE_PERMISSION
 #define FORGE_LIBRARY() extern "C" FORGE_EXPORT int32_t forge_library_init(const forge_registrar*);
 #define FORGE_BIND_ANNOTATED(registrar) static_cast<void>(registrar)
 

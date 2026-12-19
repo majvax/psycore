@@ -10,7 +10,7 @@ add_executable(forge-tests
     # backends (a fake one, written in the test).
     core/registry_test.cpp
     core/events_test.cpp
-    core/bindgen_test.cpp
+    core/describe_test.cpp
     core/backend_test.cpp
     core/schema_test.cpp
     core/codec_test.cpp
@@ -39,3 +39,31 @@ forge_target_defaults(forge-tests)
 
 add_test(NAME forge-tests COMMAND forge-tests --no-version)
 set_tests_properties(forge-tests PROPERTIES TIMEOUT 120)
+
+# forge-sdk's build script (Rust bindings from schemas): its own tests, when
+# a Rust toolchain is there.
+find_program(FORGE_RUSTC rustc HINTS "$ENV{HOME}/.cargo/bin" "$ENV{USERPROFILE}/.cargo/bin")
+if(FORGE_RUSTC)
+    set(build_rs "${PROJECT_SOURCE_DIR}/sdk/rust/forge-sdk/build.rs")
+    set(build_rs_tests "${CMAKE_CURRENT_BINARY_DIR}/forge-sdk-build-rs-tests${CMAKE_EXECUTABLE_SUFFIX}")
+    add_custom_command(
+        OUTPUT "${build_rs_tests}"
+        COMMAND "${FORGE_RUSTC}" --edition 2024 --test -o "${build_rs_tests}" "${build_rs}"
+        DEPENDS "${build_rs}"
+        COMMENT "Building the tests of forge-sdk's build script"
+        VERBATIM
+    )
+    add_custom_target(forge-sdk-build-tests ALL DEPENDS "${build_rs_tests}")
+    add_test(NAME forge-sdk.build COMMAND "${build_rs_tests}")
+endif()
+
+# Schemas are the same cross-compiled (tests/cross): with a MinGW-w64 GCC 16,
+# when there is one (32-bit Windows objects against the native ones).
+find_program(FORGE_CROSS_CXX NAMES i686-w64-mingw32-g++ x86_64-w64-mingw32-g++)
+if(FORGE_CROSS_CXX AND NOT WIN32)
+    add_test(NAME schema.cross
+             COMMAND "${CMAKE_COMMAND}" "-DFORGE_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
+                     "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/cross" "-DCROSS_CXX=${FORGE_CROSS_CXX}"
+                     "-DGENERATOR=${CMAKE_GENERATOR}" -P "${PROJECT_SOURCE_DIR}/tests/cross/compare.cmake")
+    set_tests_properties(schema.cross PROPERTIES TIMEOUT 600 LABELS slow)
+endif()

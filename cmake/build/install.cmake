@@ -1,5 +1,5 @@
 # Install rules and the CMake package: find_package(forge) gives forge::abi,
-# forge::sdk, forge::forge (runtime), forge::bindgen and the helpers of Forge.cmake.
+# forge::sdk, forge::forge (runtime), forge::sign and the helpers of Forge.cmake.
 
 include(CMakePackageConfigHelpers)
 
@@ -15,9 +15,6 @@ if(TARGET forge)
 endif()
 if(TARGET forge-sign)
     list(APPEND forge_targets forge-sign)
-endif()
-if(TARGET forge-bindgen)
-    list(APPEND forge_targets forge-bindgen)
 endif()
 install(TARGETS ${forge_targets}
     EXPORT forgeTargets

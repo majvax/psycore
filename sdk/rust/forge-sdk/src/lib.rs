@@ -1,8 +1,8 @@
 //! Forge plugin SDK: write sandboxed WASM plugins that use services provided
 //! by a host application (or by native libraries it loads).
 //!
-//! Services and events are generated from the host's declarations
-//! (`forge::write_rust_bindings` in the host, or `forge-bindgen`), so a wrong
+//! Services and events are generated from the schemas of the host's services
+//! (`<name>.forge.json`, listed in `FORGE_SCHEMA`: see docs/bindings.md), so a wrong
 //! call, a wrong event handler or a wrong emit is a Rust compile error, and a
 //! plugin built against other services is refused when it is loaded:
 //!
@@ -51,7 +51,7 @@
 use std::fmt;
 
 /// One module per service, one function per method, generated from the host's
-/// services (see `FORGE_BINDINGS` in this crate's build script).
+/// services' schemas (see `FORGE_SCHEMA` in this crate's build script).
 #[allow(missing_docs)]
 pub mod services {
     include!(concat!(env!("OUT_DIR"), "/services.rs"));

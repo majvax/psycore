@@ -11,10 +11,11 @@
 //   example.sloppy  misbehaves on purpose: the sandbox contains it
 //   herald          a plugin loaded from a string, listening to another plugin
 //
-//   forge-example-lua [plugin_dir]                    run
-//   forge-example-lua --lua-definitions <out.lua>     write the services' definitions (for LuaLS)
+//   forge-example-lua [plugin_dir]
 
 #include <forge/forge.hpp>
+
+#include "game.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,68 +33,7 @@
 
 namespace {
 
-// ---------------------------------------------------------------- the game
-
-struct hero_state {
-    int64_t gold = 0;
-    int64_t hp = 20;
-};
-
-// Where plugins print.
-struct log_service {
-    void print(const forge::args& args)
-    {
-        std::string line;
-        for (const forge::value& v : args) {
-            line += forge::to_string(v);
-        }
-        std::println("  [{}] {}", args.caller(), line);
-    }
-};
-
-// The hero, which plugins read and reward.
-class hero_service {
-public:
-    explicit hero_service(hero_state& hero) : hero_(hero) { }
-
-    [[nodiscard]] int64_t gold() const { return hero_.gold; }
-    [[nodiscard]] int64_t hp() const { return hero_.hp; }
-
-    int64_t give_gold(int64_t amount)
-    {
-        if (amount <= 0 || amount > 1000) {
-            throw std::invalid_argument(std::format("cannot give {} gold (1 to 1000)", amount)); // a Lua error
-        }
-        return hero_.gold += amount;
-    }
-
-private:
-    hero_state& hero_;
-};
-
-// Pure functions: a service of its own, with no object behind it. They are
-// safe from any thread (FORGE_ANY_THREAD), so plugin workers may call them.
-namespace FORGE_SERVICE FORGE_ANY_THREAD items {
-
-std::string name(int32_t level)
-{
-    static constexpr std::array<std::string_view, 4> names{"bent spoon", "rusty dagger", "silver ring", "dragon scale"};
-    return std::string(names.at(static_cast<size_t>(std::clamp(level, 0, 3))));
-}
-
-int32_t value(int32_t level)
-{
-    return level * 15; // level 0: worthless
-}
-
-} // namespace FORGE_SERVICEFORGE_ANY_THREAD items
-
-// The game's events, which it declares, and the plugins', which their
-// manifests declare (forge.toml): handlers get their arguments, checked.
-inline constexpr forge::event<int64_t> tick{"game.tick", {"turn"}};
-inline constexpr forge::event<std::string_view, int32_t> kill{"game.kill", {"monster", "level"}};
-inline constexpr forge::event<std::string_view, int64_t> quest_completed{"quests.completed", {"quest", "reward"}};
-inline constexpr forge::event<std::string_view, int64_t> loot_collected{"loot.collected", {"item", "value"}};
+using namespace game;
 
 // The whole plugin API, bound by C++26 reflection: every public method of a
 // class, every function of a namespace, with their parameters' names.
@@ -101,7 +41,7 @@ void register_game(forge::registrar& r, hero_state& hero)
 {
     forge::bind<log_service>(r, "log");
     forge::bind<hero_service>(r, "hero", hero); // made with this constructor argument
-    FORGE_BIND_ANNOTATED(r); // whatever is annotated FORGE_SERVICE: items
+    forge::bind<^^items>(r); // a namespace: its functions
     r.event(tick);
     r.event(kill);
 }
@@ -128,12 +68,6 @@ int main(int argc, char** argv)
     const std::span<char*> args(argv + 1, static_cast<size_t>(argc - 1));
     hero_state hero;
 
-    if (args.size() == 2 && std::string_view(args[0]) == "--lua-definitions") {
-        forge::Registry registry;
-        registry.add_library("game", [&](forge::registrar& r) { register_game(r, hero); });
-        forge::write_lua_definitions(registry, args[1]);
-        return 0;
-    }
     const std::filesystem::path plugin_dir = !args.empty() ? args[0] : FORGE_EXAMPLE_PLUGIN_DIR;
 
     forge::Config config;

@@ -3,9 +3,13 @@
 // them, in Rust (wasm) and Lua. The host itself only declares an event.
 //
 //   forge-example-libraries [library_dir] [plugin_dir]
-//   forge-example-libraries --rust-bindings <out.rs>     the bindings of the host's own declarations
+//
+// Each library's schema (<name>.forge.json) is written by the build, next to
+// it: what plugins build against, and what whoever ships the library ships.
 
 #include <forge/forge.hpp>
+
+#include "app.hpp"
 
 #include <filesystem>
 #include <print>
@@ -14,8 +18,7 @@
 
 namespace {
 
-// Sent to the plugins, a few times.
-inline constexpr forge::event<int32_t> call{"app.call", {"index"}};
+using libraries::call;
 
 void register_app(forge::registrar& r)
 {
@@ -29,13 +32,6 @@ int main(int argc, char** argv)
     const std::span<char*> args(argv + 1, static_cast<size_t>(argc - 1));
 
     try {
-        if (args.size() == 2 && std::string_view(args[0]) == "--rust-bindings") {
-            forge::Registry registry;
-            registry.add_library("app", register_app);
-            forge::write_rust_bindings(registry, args[1]);
-            return 0;
-        }
-
         forge::Config config;
         // Its plugins are signed by the examples' key, made by the build
         // (docs/signing.md); without signing support, development mode loads them.

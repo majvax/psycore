@@ -1,8 +1,11 @@
-// Bindings for plugin authors, generated from a registry: Rust modules for the
-// forge-sdk crate, and Lua definitions for lua-language-server.
+// Schemas made at compile time from annotated services (forge/describe.hpp),
+// the same as the runtime's of what FORGE_BIND_ANNOTATED registers; and the
+// Lua definitions of a schema, for lua-language-server. (The Rust bindings
+// are forge-sdk's build.rs: its tests are Rust, tests/CMakeLists.txt.)
 
-#include <forge/bindgen.hpp>
+#include <forge/describe.hpp>
 #include <forge/registry.hpp>
+#include <forge/schema.hpp>
 
 #include <doctest/doctest.h>
 
@@ -32,22 +35,6 @@ void register_counter(forge::registrar& r)
 
 } // namespace
 
-TEST_CASE("Rust bindings")
-{
-    forge::Registry registry;
-    registry.add_library("app", register_counter);
-    const std::string rs = forge::rust_bindings(registry);
-
-    CHECK(rs.find("pub mod counter {") != std::string::npos);
-    CHECK(rs.find("#[link(wasm_import_module = \"counter\")]") != std::string::npos);
-    CHECK(rs.find("#[link_name = \"bump(i64)->i64\"]") != std::string::npos);
-    CHECK(rs.find("pub fn bump(by: i64) -> Result<i64>") != std::string::npos);
-    CHECK(rs.find("pub fn name() -> Result<String>") != std::string::npos);
-    CHECK(rs.find("pub fn log(args: impl Args) -> Result<()>") != std::string::npos);
-    // Keywords: raw identifiers, or renamed when they cannot be raw.
-    CHECK(rs.find("pub fn r#type(self_: bool) -> Result<bool>") != std::string::npos);
-}
-
 namespace {
 
 struct lua_words {
@@ -71,7 +58,7 @@ TEST_CASE("Lua definitions")
     forge::Registry registry;
     registry.add_library("app", register_counter);
     registry.add_library("lua", register_lua_words);
-    const std::string lua = forge::lua_definitions(registry);
+    const std::string lua = forge::schema::lua_definitions(forge::schema::of(registry));
 
     CHECK(lua.starts_with("---@meta\n"));
     // Services are fields of forge.service, described on local tables: never globals.
@@ -110,40 +97,10 @@ TEST_CASE("Lua definitions of structured types")
     forge::Registry registry;
     registry.add_library("map",
                          [](forge::registrar& r) { r.service<pins>("pins").method<&pins::near>("near", {"key"}); });
-    const std::string lua = forge::lua_definitions(registry);
+    const std::string lua = forge::schema::lua_definitions(forge::schema::of(registry));
     CHECK(lua.contains("---@class forge.record.pin\n---@field lat number\n---@field label string?\n"));
     CHECK(lua.contains(
         "---@param key string\n---@return (forge.record.pin?)[]\nfunction forge_service_pins.near(key) end"));
-}
-
-TEST_CASE("Rust bindings of structured types")
-{
-    forge::Registry registry;
-    registry.add_library("map",
-                         [](forge::registrar& r) { r.service<pins>("pins").method<&pins::near>("near", {"key"}); });
-    const std::string rust = forge::rust_bindings(registry);
-    CHECK(rust.contains("pub struct Pin {\n    pub lat: f64,\n    pub label: Option<String>,\n}"));
-    CHECK(rust.contains("impl crate::codec::Decode for Pin {"));
-    CHECK(rust.contains("#[link_name = \"near(bytes)->list<option<pin>>\"]\n"
-                        "        fn raw_near(p0_ptr: *const u8, p0_len: usize, out: *mut [u32; 2]) -> u64;"));
-    CHECK(rust.contains("pub fn near(key: &[u8]) -> Result<Vec<Option<super::Pin>>> {\n"
-                        "        let mut __p0 = Vec::new();\n"
-                        "        crate::codec::encode_bytes(key, &mut __p0);\n"));
-
-    // Two records whose Rust names would collide.
-    struct a_b {
-        int32_t x = 0;
-    };
-    struct aB {
-        int32_t x = 0;
-    };
-    struct both {
-        int32_t f(const a_b&, const aB&) const { return 0; }
-    };
-    forge::Registry clash;
-    clash.add_library("c", [](forge::registrar& r) { r.service<both>("both").method<&both::f>("f"); });
-    CHECK_THROWS_WITH(static_cast<void>(forge::rust_bindings(clash)),
-                      "record a_b and record aB would both be the Rust type AB");
 }
 
 namespace {
@@ -166,44 +123,11 @@ void register_events(forge::registrar& r)
 
 } // namespace
 
-TEST_CASE("Rust bindings of events")
-{
-    forge::Registry registry;
-    registry.add_library("app", register_events);
-    const std::string rust = forge::rust_bindings(registry);
-    CHECK(rust.contains("pub struct AppPlayerJoined;\n\n"
-                        "impl crate::Event for AppPlayerJoined {\n"
-                        "    const NAME: &'static str = \"app.player_joined\";\n"
-                        "    type Args = (i64, String, );\n"));
-    CHECK(rust.contains("pub fn emit(id: i64, name: &str) -> crate::Result<()> {"));
-    CHECK(rust.contains("type Args = (Vec<Spot>, Option<bool>, );"));
-    CHECK(rust.contains("pub fn emit(path: &[Spot], end: &Option<bool>) -> crate::Result<()> {"));
-    CHECK(rust.contains("        crate::codec::Encode::encode(&path, &mut __args);\n"));
-    CHECK(rust.contains("pub struct Quit;"));
-    CHECK(rust.contains("type Args = ();"));
-    CHECK(rust.contains("pub fn emit() -> crate::Result<()> {"));
-
-    // An event and a record whose Rust names would collide.
-    struct app_moved {
-        int32_t x = 0;
-    };
-    struct uses {
-        int32_t f(const app_moved&) const { return 0; }
-    };
-    forge::Registry clash;
-    clash.add_library("c", [](forge::registrar& r) {
-        r.service<uses>("uses").method<&uses::f>("f");
-        r.event(moved);
-    });
-    CHECK_THROWS_WITH(static_cast<void>(forge::rust_bindings(clash)),
-                      "record app_moved and event app.moved would both be the Rust type AppMoved");
-}
-
 TEST_CASE("Lua definitions of events")
 {
     forge::Registry registry;
     registry.add_library("app", register_events);
-    const std::string lua = forge::lua_definitions(registry);
+    const std::string lua = forge::schema::lua_definitions(forge::schema::of(registry));
     CHECK(lua.contains("---@alias forge.event_name\n---| \"app.player_joined\"\n---| \"app.moved\"\n---| \"quit\"\n"));
     CHECK(lua.contains("---@overload fun(name: \"app.player_joined\", handler: fun(id: integer, name: string): "
                        "boolean|integer|nil): forge.subscription\n"));
@@ -213,4 +137,107 @@ TEST_CASE("Lua definitions of events")
                        "function forge.events.on(name, handler) end\n"));
     CHECK(lua.contains("---@overload fun(name: \"app.player_joined\", id: integer, name: string)\n"));
     CHECK(lua.contains("---@overload fun(name: \"quit\")\nfunction forge.events.emit(name, ...) end\n"));
+}
+
+// ---------------------------------------------------------------- annotated
+
+namespace annotated {
+
+struct place {
+    std::string name;
+    std::optional<double> height;
+};
+
+FORGE_PERMISSION inline constexpr forge::permission_info radio{"radio", "Talk on the radio"};
+
+// Constructor arguments: described all the same (the host binds it).
+class[[= forge::name("atlas")]] FORGE_SERVICE[[= forge::perm::scoped("read")]] atlas_service {
+public:
+    explicit atlas_service(int base) : base_(base) { }
+    int64_t count() const { return base_; }
+    std::vector<place> near(const place& from, [[maybe_unused]] int32_t limit) const { return {from}; }
+    [[= forge::perm::scoped("write")]][[= forge::perm::global("radio")]] void
+    rename([[maybe_unused]] std::string_view name)
+    {
+    }
+    FORGE_WORKER_ONLY std::optional<place> fetch([[maybe_unused]] std::string_view url) { return {}; }
+    [[= forge::name("size_of")]] int64_t size(const std::vector<std::byte>& b) const
+    {
+        return static_cast<int64_t>(b.size());
+    }
+    FORGE_IGNORE void hidden() { }
+
+private:
+    int base_;
+};
+
+namespace FORGE_SERVICE FORGE_ANY_THREAD units {
+inline double km(double miles)
+{
+    return miles * 1.609;
+}
+} // namespace FORGE_SERVICEFORGE_ANY_THREAD units
+
+struct FORGE_SERVICE clock_t {
+    int64_t now() const { return 42; }
+};
+
+FORGE_EVENT inline constexpr forge::event<std::string_view, place> visited{"atlas.visited", {"who"}, "atlas.observe"};
+FORGE_EVENT inline constexpr forge::event<int64_t> ticked{"clock.ticked", {"tick"}};
+// Not annotated: not the library's.
+inline constexpr forge::event<int64_t> other{"other.thing", {"n"}};
+
+constexpr const char* json = FORGE_ANNOTATED_JSON("geo");
+constexpr const char* lua = FORGE_ANNOTATED_LUA("geo");
+
+// What the host registers, by hand where it must (atlas has constructor
+// arguments): the same, in the same order, as FORGE_BIND_ANNOTATED would.
+void register_geo(forge::registrar& r)
+{
+    r.permission(radio.name, radio.description);
+    forge::bind<atlas_service>(r, "atlas", 7);
+    forge::bind<^^units>(r);
+    forge::bind<clock_t>(r);
+    r.event(visited);
+    r.event(ticked);
+}
+
+} // namespace annotated
+
+TEST_CASE("The compile-time schema is the runtime's")
+{
+    forge::Registry registry;
+    registry.add_library("geo", annotated::register_geo);
+    const forge::schema::document runtime = forge::schema::of(registry);
+    const forge::schema::document compiled = forge::schema::from_json(annotated::json);
+    CHECK(compiled == runtime);
+    CHECK(forge::schema::json_text(runtime) == annotated::json);
+    CHECK(forge::schema::lua_definitions(runtime) == annotated::lua);
+
+    REQUIRE(compiled.services.size() == 3);
+    const auto& atlas = compiled.services[0];
+    CHECK(atlas.name == "atlas");
+    REQUIRE(atlas.methods.size() == 5); // hidden is FORGE_IGNORE
+    CHECK(atlas.methods[1].result == "list<place>");
+    CHECK(atlas.methods[2].permissions == std::vector<std::string>{"radio", "atlas.read", "atlas.write"});
+    CHECK(atlas.methods[3].worker_only);
+    CHECK(atlas.methods[3].result == "option<place>");
+    CHECK(atlas.methods[4].name == "size_of");
+    CHECK(atlas.methods[4].params[0].type == "bytes");
+    CHECK(compiled.services[1].methods[0].any_thread);
+    CHECK(compiled.services[2].name == "clock");
+    REQUIRE(compiled.events.size() == 2);
+    CHECK(compiled.events[0].params[1].name == "arg1");
+    CHECK(compiled.events[0].permissions == std::vector<std::string>{"atlas.observe"});
+    REQUIRE(compiled.permissions.size() == 4);
+    CHECK(compiled.permissions[0].description == "Talk on the radio");
+}
+
+TEST_CASE("Schema JSON escapes in ASCII")
+{
+    forge::schema::document doc;
+    doc.permissions.push_back({"p", "quote \" back \\ tab \t é 😀", "lib"});
+    const std::string json = forge::schema::json_text(doc);
+    CHECK(json.contains(R"("quote \" back \\ tab \t \u00e9 \ud83d\ude00")"));
+    CHECK(forge::schema::from_json(json).permissions[0].description == doc.permissions[0].description);
 }

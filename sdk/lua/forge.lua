@@ -1,7 +1,7 @@
 ---@meta forge
 -- Definitions of what every Forge Lua plugin can use, for lua-language-server
 -- (LuaLS). Add this file, and the definitions generated for your services
--- (forge::write_lua_definitions, forge-bindgen --lua), to Lua.workspace.library.
+-- (<name>.lua, written by forge_add_services), to Lua.workspace.library.
 -- See docs/lua.md.
 
 ---The host: services, events, tasks and logging. Also `require("forge")`.

@@ -1,0 +1,4 @@
+# Cross-compiling for Windows with MinGW-w64 (FORGE_CROSS_CXX: its g++).
+set(CMAKE_SYSTEM_NAME Windows)
+set(CMAKE_CXX_COMPILER "${FORGE_CROSS_CXX}")
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)

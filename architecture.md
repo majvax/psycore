@@ -1015,7 +1015,15 @@ See CHANGELOG.md)
   internal address), the DNS-rebinding test passes or is marked as the known
   gap, and an example plugin calls an allowed API.
 
-**Phase 9: Bindings through CMake**
+**Phase 9: Bindings through CMake** (done 2026-12-19. The schema is made in
+a constant expression and written into an object file as text, which a
+CMake script reads out: nothing is run, so cross-compiling needs no host
+compiler, rather than the throwaway executable 9.2 planned. The walk is a
+macro (`FORGE_ANNOTATED_SCHEMA`) because GCC evaluates `members_of` where
+the consteval function is defined, not where it is called. Events and
+declared permissions are annotated variables (`FORGE_EVENT`,
+`FORGE_PERMISSION`). The Lua emitter is constexpr, in `<forge/describe.hpp>`,
+public. See docs/bindings.md and CHANGELOG.md)
 - The consteval schema walk, `forge_add_services`, `forge_add_plugin`, and
   schema-driven `build.rs` in forge-sdk.
 - Delete `tools/forge-bindgen`, `src/bindgen/rust.cpp`, and

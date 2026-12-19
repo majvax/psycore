@@ -1,4 +1,4 @@
-# The example's plugins, built to wasm32-unknown-unknown by forge_add_rust_plugin().
+# The example's plugins, built to wasm32-unknown-unknown by forge_add_plugin(TYPE wasm).
 [workspace]
 members = ["hello", "notes"]
 resolver = "3"

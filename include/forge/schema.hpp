@@ -5,6 +5,8 @@
 // a service looks like.
 //
 //     const forge::schema::document doc = forge::schema::of(runtime.registry());
+//     // or, at compile time, of the annotated services (forge/describe.hpp):
+//     constexpr const char* json = FORGE_ANNOTATED_JSON("app");
 //     std::string json = forge::schema::to_json(doc);
 //     forge::schema::document back = forge::schema::from_json(json);   // throws schema_error
 //
@@ -18,6 +20,7 @@
 #pragma once
 
 #include <forge/registry.hpp>
+#include <forge/types.hpp>
 
 #include <cstdint>
 #include <stdexcept>
@@ -28,6 +31,9 @@
 namespace forge::schema {
 
 inline constexpr uint32_t current_version = 5;
+
+// The names of the scalars, by FORGE_TYPE_* (void and args included).
+inline constexpr std::string_view scalar_names[] = {"void", "i32", "i64", "f64", "bool", "str", "args", "bytes"};
 
 // A schema could not be read, or does not describe a valid set of services.
 class schema_error : public std::runtime_error {

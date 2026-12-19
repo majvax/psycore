@@ -11,13 +11,19 @@ CPMAddPackage(NAME fmt GITHUB_REPOSITORY fmtlib/fmt GIT_TAG 11.2.0 SYSTEM YES)
 CPMAddPackage(NAME spdlog GITHUB_REPOSITORY gabime/spdlog VERSION 1.15.3
               OPTIONS "SPDLOG_FMT_EXTERNAL_HO ON" SYSTEM YES)
 
-forge_add_library(log SOURCES log/main.cpp LINK spdlog::spdlog_header_only
-                  SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY})
-forge_add_library(store SOURCES store/library.cpp store/kv.cpp store/counter.cpp store/text.cpp
-                  SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY})
+# Each library: its services (HEADERS, here also a source that declares
+# them), its schema written next to it and in the bindings directory.
+forge_add_services(log SHARED HEADERS log/main.cpp SOURCES log/main.cpp LINK spdlog::spdlog_header_only
+                   SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY})
+forge_add_services(store SHARED HEADERS store/counter.hpp store/kv.hpp store/text.hpp
+                   SOURCES store/library.cpp store/kv.cpp store/counter.cpp store/text.cpp
+                   SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY})
+
+# The host's own declarations: an event (app.hpp).
+forge_add_services(libraries_app HEADERS app.hpp LIBRARY app OUTPUT_NAME app)
 
 add_executable(forge-example-libraries main.cpp)
-target_link_libraries(forge-example-libraries PRIVATE forge::forge)
+target_link_libraries(forge-example-libraries PRIVATE libraries_app forge::forge)
 target_compile_definitions(forge-example-libraries PRIVATE FORGE_EXAMPLE_TRUST="${FORGE_EXAMPLE_TRUST}"
     FORGE_EXAMPLE_LIBRARY_DIR="${FORGE_LIBRARY_DIR}"
     FORGE_EXAMPLE_PLUGIN_DIR="${FORGE_PLUGIN_DIR}"
@@ -25,23 +31,14 @@ target_compile_definitions(forge-example-libraries PRIVATE FORGE_EXAMPLE_TRUST="
 add_dependencies(forge-example-libraries log store)
 forge_target_defaults(forge-example-libraries)
 
-# The bindings of the host's own declarations (its event).
-forge_add_rust_bindings(libraries_app_bindings
-    OUTPUT_NAME app
-    COMMAND forge-example-libraries --rust-bindings
-    DEPENDS forge-example-libraries
-)
-
 # Each plugin is a package: <plugin dir>/<its id>/, with its forge.toml.
-forge_add_rust_plugin(libraries_hello MANIFEST plugins/hello/Cargo.toml PACKAGE plugins/hello/forge.toml
-        SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY}
-                      SERVICES log libraries_app_bindings)
-forge_add_rust_plugin(libraries_notes MANIFEST plugins/notes/Cargo.toml PACKAGE plugins/notes/forge.toml
-        SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY}
-                      SERVICES log store libraries_app_bindings)
+forge_add_plugin(libraries_hello TYPE wasm CARGO plugins/hello/Cargo.toml MANIFEST plugins/hello/forge.toml
+                 SERVICES log libraries_app SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY})
+forge_add_plugin(libraries_notes TYPE wasm CARGO plugins/notes/Cargo.toml MANIFEST plugins/notes/forge.toml
+                 SERVICES log store libraries_app SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY})
 if(FORGE_BACKEND_LUA)
-    forge_add_lua_plugin(libraries_tally SOURCE plugins/tally/main.lua PACKAGE plugins/tally/forge.toml
-        SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY})
+    forge_add_plugin(libraries_tally TYPE lua SOURCES plugins/tally/main.lua MANIFEST plugins/tally/forge.toml
+                     SERVICES store SIGN_KEY ${FORGE_EXAMPLE_SIGN_KEY})
 endif()
 
 if(FORGE_BUILD_TESTS)

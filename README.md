@@ -142,31 +142,34 @@ include(FetchContent)
 FetchContent_Declare(forge GIT_REPOSITORY https://github.com/majvax/psycore GIT_TAG main)
 FetchContent_MakeAvailable(forge)
 
+# The services plugins call, declared in headers (FORGE_SERVICE...): their
+# schema, app.forge.json, is written by the compiler, with nothing run.
+forge_add_services(app_services HEADERS src/services.hpp LIBRARY app)
+
 add_executable(app main.cpp)
-target_link_libraries(app PRIVATE forge::forge)
+target_link_libraries(app PRIVATE app_services forge::forge)
 
-# Rust plugins, built against the services the app binds.
-forge_add_rust_bindings(app_bindings COMMAND app --rust-bindings DEPENDS app)
-forge_add_rust_plugin(my_plugin MANIFEST plugins/my_plugin/Cargo.toml PACKAGE plugins/my_plugin/forge.toml
-                      SERVICES app_bindings)
-
-# Lua plugins, and their editor definitions.
-forge_add_lua_definitions(app_definitions COMMAND app --lua-definitions DEPENDS app)
-forge_add_lua_plugin(my_script SOURCE plugins/my_script/main.lua PACKAGE plugins/my_script/forge.toml)
+# Plugins, built against those services.
+forge_add_plugin(my_plugin TYPE wasm CARGO plugins/my_plugin/Cargo.toml MANIFEST plugins/my_plugin/forge.toml
+                 SERVICES app_services)
+forge_add_plugin(my_script TYPE lua SOURCES plugins/my_script/main.lua MANIFEST plugins/my_script/forge.toml
+                 SERVICES app_services)
 ```
 
-Your app writes the bindings of its own services with `forge::write_rust_bindings`
-and `forge::write_lua_definitions` (see [examples/embedded](examples/embedded/main.cpp)).
-Or install Forge (`cmake --install build/release`) and use `find_package(forge 0.1 REQUIRED)`.
+No bindings code in your app: [docs/bindings.md](docs/bindings.md) explains
+how schemas are made and what plugin authors do with them (see
+[examples/embedded](examples/embedded/services.hpp)). Or install Forge (`cmake --install build/release`) and use `find_package(forge 0.1 REQUIRED)`.
 The CMake functions are documented at the top of [cmake/Forge.cmake](cmake/Forge.cmake):
 
 | Function | Does |
 | --- | --- |
-| `forge_add_library(<t> SOURCES ... [LINK ...])` | a shared library of services, plus its Rust bindings and Lua definitions |
-| `forge_add_rust_bindings(<t> COMMAND ...)` | Rust bindings written by your app for the services linked into it |
-| `forge_add_rust_plugin(<t> MANIFEST Cargo.toml [PACKAGE forge.toml] [SERVICES ...])` | a Rust plugin built to `.wasm`, as a package |
-| `forge_add_lua_definitions(<t> COMMAND ...)` | Lua definitions (for lua-language-server) written by your app |
-| `forge_add_lua_plugin(<t> SOURCE file.lua [PACKAGE forge.toml])` | a Lua plugin, copied to the plugin directory as a package |
+| `forge_add_services(<t> HEADERS ... [SOURCES ...] [SHARED] [LINK ...])` | services, linked in or a shared library (`SHARED`), and their schema: `<name>.forge.json` (Rust) and `<name>.lua` (Lua definitions) |
+| `forge_add_plugin(<t> TYPE wasm CARGO Cargo.toml [MANIFEST forge.toml] [SERVICES ...])` | a Rust plugin built to `.wasm`, as a package |
+| `forge_add_plugin(<t> TYPE lua SOURCES file.lua... [MANIFEST forge.toml] [SERVICES ...])` | a Lua plugin, copied to the plugin directory as a package |
+| `forge_add_signing_key(<t> <prefix> PUBLISHER <name>)` | a development key; `SIGN_KEY` on the others signs what they build |
+
+`forge_add_library`, `forge_add_rust_plugin` and `forge_add_lua_plugin` still
+work for one release, with a deprecation warning.
 
 ### Configuration
 
@@ -180,7 +183,6 @@ Build options (CMake cache variables):
 | `FORGE_BACKEND_LUA` | `ON` | Lua plugins; `OFF` removes Lua (`FORGE_LUA` is the old name) |
 | `FORGE_MANIFEST_TOML` | `ON` | read `forge.toml` manifests (toml++, fetched) |
 | `FORGE_MANIFEST_JSON`, `FORGE_MANIFEST_YAML` | `OFF` | read `forge.json`, `forge.yaml` manifests |
-| `FORGE_BUILD_BINDGEN` | = `FORGE_SHARED_LIBRARIES` | the `forge-bindgen` tool |
 | `FORGE_WASMTIME_ROOT` | | use a prebuilt wasmtime C API instead of building it |
 | `FORGE_WASMTIME_VERSION` | `49.0.2` | the wasmtime version built from source |
 | `FORGE_BUILD_EXAMPLES`, `FORGE_BUILD_TESTS`, `FORGE_INSTALL` | top-level only | |
@@ -265,26 +267,27 @@ include/forge/        public headers
   runtime.hpp         the runtime: plugins (load, unload, reload), registry, events
   backend.hpp         the backend interface: add a plugin language of your own
   config.hpp          limits and options
-  bindgen.hpp         Rust bindings and Lua definitions from a registry
+  schema.hpp          the schema of services: what bindings are made from (JSON)
+  describe.hpp        the schema of annotated services, at compile time; Lua definitions
   abi.h               the C ABI between hosts and native libraries
 src/
   kernel/             the runtime, whatever the plugins' language: registry,
                       events, workers, the plugin and backend interfaces
   backends/wasm/      WebAssembly plugins: the wasmtime engine, the guest ABI
   backends/lua/       Lua plugins: the sandbox; vm/ compiles Lua 5.4 as C++
-  bindgen/            rust.cpp, lua.cpp: bindings for plugin authors
+  schema/             reading, writing and checking schemas
 sdk/
-  rust/forge-sdk      the Rust plugin SDK (a crate)
+  rust/forge-sdk      the Rust plugin SDK (a crate; build.rs: bindings from schemas)
   lua/forge.lua       the Lua plugin API, for lua-language-server
-tools/forge-bindgen   bindings from shared libraries
+tools/forge-sign      keys and signatures
 cmake/
-  Forge.cmake, forge/ the helpers for your project (libraries, rust, lua)
+  Forge.cmake, forge/ the helpers for your project (services, plugins, signing)
   build/              forge's own build: wasmtime, Lua sources, warnings, install
 examples/
   embedded            services in the application; Rust and Lua plugins
   libraries           services in shared libraries; Rust and Lua plugins
   lua                 Lua plugins only: no Rust needed
   installer           permissions asked of a user, and remembered
-tests/                sdk/, core/, wasm/ (plugins in WAT), lua/
+tests/                sdk/, core/, wasm/ (plugins in WAT), lua/, modules/, cross/ (schemas cross-compiled)
 docs/                 guest ABI (wasm), Lua plugins, packages, permissions, security
 ```

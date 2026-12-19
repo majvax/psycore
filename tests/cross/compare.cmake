@@ -1,0 +1,32 @@
+# cmake -DFORGE_SOURCE_DIR=<forge> -DWORK=<dir> -DCROSS_CXX=<g++ for another target>
+#       [-DGENERATOR=<generator>] -P compare.cmake
+#
+# Builds tests/cross natively and with CROSS_CXX, and fails unless both give
+# the same schemas: they're made by the compiler, the same on every target.
+foreach(build native cross)
+    set(dir "${WORK}/${build}")
+    set(args -S "${CMAKE_CURRENT_LIST_DIR}" -B "${dir}" "-DFORGE_SOURCE_DIR=${FORGE_SOURCE_DIR}")
+    if(GENERATOR)
+        list(APPEND args -G "${GENERATOR}")
+    endif()
+    if(build STREQUAL "cross")
+        list(APPEND args "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_CURRENT_LIST_DIR}/mingw.cmake" "-DFORGE_CROSS_CXX=${CROSS_CXX}")
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" ${args} RESULT_VARIABLE r OUTPUT_QUIET)
+    if(r)
+        message(FATAL_ERROR "configuring the ${build} build failed")
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" --build "${dir}" RESULT_VARIABLE r)
+    if(r)
+        message(FATAL_ERROR "the ${build} build failed")
+    endif()
+endforeach()
+foreach(file app.forge.json app.lua game.forge.json game.lua store.forge.json store.lua)
+    file(READ "${WORK}/native/forge/bindings/${file}" a)
+    file(READ "${WORK}/cross/forge/bindings/${file}" b)
+    if(NOT a STREQUAL b)
+        message(FATAL_ERROR "${file} differs between the native and the cross-compiled build")
+    endif()
+    string(LENGTH "${a}" n)
+    message(STATUS "${file}: the same (${n} bytes)")
+endforeach()

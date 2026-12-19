@@ -7,6 +7,15 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
 
 ### Breaking
 
+- Bindings come from schemas (docs/bindings.md). forge-bindgen,
+  `<forge/bindgen.hpp>`, `forge::rust_bindings`, `write_rust_bindings`,
+  `write_lua_definitions`, `FORGE_BUILD_BINDGEN`, `forge_add_rust_bindings`
+  and `forge_add_lua_definitions` are gone. `forge_add_services` writes
+  `<name>.forge.json` and `<name>.lua` from the services' headers. forge-sdk
+  reads schemas from `FORGE_SCHEMA` (files or directories of `*.forge.json`);
+  `FORGE_BINDINGS` (generated `.rs` files) is gone. Lua definitions:
+  `forge::schema::lua_definitions(document)`, for a registry
+  `lua_definitions(schema::of(registry))`.
 - Outside development mode, unsigned packages are rejected
   (docs/signing.md), and with `FORGE_SIGNING` (the default) the runtime's
   registry loads only signed libraries. Sign them (`forge-sign`, `SIGN_KEY`),
@@ -110,6 +119,22 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
 
 ### Added
 
+- Schemas at compile time (`<forge/describe.hpp>`): `FORGE_ANNOTATED_JSON`,
+  `FORGE_ANNOTATED_LUA`, `FORGE_SCHEMA_PAYLOAD`. Reflection reads the
+  annotated services, events and permissions in a constant expression. No
+  service is constructed and nothing runs, so cross-compiled builds give the
+  same `.forge.json` (tests/cross). `schema::json_text`, constexpr.
+- `forge_add_services(<t> HEADERS ... [SOURCES ...] [SHARED])`: services
+  linked in (static or interface library) or a shared library, and their
+  schema, copied next to a shared library. `forge_add_plugin(<t> TYPE
+  wasm|lua ...)`: plugins, Lua ones with several sources. The old
+  `forge_add_library`, `forge_add_rust_plugin` and `forge_add_lua_plugin`
+  stay for one release, deprecated.
+- Annotations: `forge::name("x")` names a service or a method; `FORGE_EVENT`
+  and `FORGE_PERMISSION` (`forge::permission_info`) variables are a library's
+  events and declared permissions. `FORGE_BIND_ANNOTATED` declares them too.
+- forge-sdk's build script generates `forge_sdk::services` from schemas,
+  with no dependencies; its tests run with CTest (`forge-sdk.build`).
 - Signatures (`<forge/signing.hpp>`, `FORGE_SIGNING`, on by default):
   Ed25519 keys (Monocypher, compiled into the runtime in its own namespace),
   `forge.sig` over every file of a package (path, size, SHA-512), `<file>.sig`
@@ -129,6 +154,9 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   `modules` preset (CI on Linux).
 - `Registry::add_library` with a C++ init: a `registry_error` carries the
   exception's message.
+- Forge's CMake functions work in a project that `add_subdirectory()`s
+  forge: their default directories used to be variables of forge's own
+  directory only.
 - `forge::worker_only` (`FORGE_METHOD_WORKER_ONLY`, `FORGE_WORKER_ONLY`):
   a method that blocks, callable from plugins' tasks only. A call from a
   main instance is `DENIED`. Time spent in it doesn't count against the

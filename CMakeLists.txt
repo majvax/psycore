@@ -28,17 +28,12 @@ option(FORGE_MANIFEST_JSON "Read plugin manifests written in JSON (forge.json)" 
 option(FORGE_MANIFEST_YAML "Read plugin manifests written in YAML (forge.yaml)" OFF)
 option(FORGE_SIGNING "Signed packages and libraries: Ed25519 with Monocypher, and the forge-sign tool" ON)
 option(FORGE_MODULE_HTTP "The HTTP client module (forge/modules/http.hpp): glaze's networking, asio and OpenSSL" OFF)
-option(FORGE_BUILD_BINDGEN "Build forge-bindgen (Rust bindings and Lua definitions from shared libraries)" ${FORGE_SHARED_LIBRARIES})
 option(FORGE_BUILD_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
 option(FORGE_BUILD_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
 option(FORGE_INSTALL "Generate install rules and a CMake package" ${PROJECT_IS_TOP_LEVEL})
 option(FORGE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors (forge's own targets)" OFF)
 option(FORGE_CLANG_TIDY "Run clang-tidy while compiling forge's own targets" OFF)
 option(FORGE_SANITIZERS "Build forge's own targets with AddressSanitizer and UBSan (GCC/Clang, not MinGW)" OFF)
-
-if(FORGE_BUILD_BINDGEN AND NOT FORGE_SHARED_LIBRARIES)
-    message(FATAL_ERROR "FORGE_BUILD_BINDGEN needs FORGE_SHARED_LIBRARIES (it loads shared libraries)")
-endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(GNUInstallDirs)
@@ -101,10 +96,6 @@ if(FORGE_BUILD_RUNTIME)
         src/kernel/types.cpp
         # The schema: what bindings are generated from (JSON by glaze).
         src/schema/schema.cpp
-        # Bindings for plugin authors.
-        src/bindgen/lua.cpp
-        src/bindgen/rust.cpp
-        src/bindgen/write.cpp
     )
     add_library(forge::forge ALIAS forge)
     include("${PROJECT_SOURCE_DIR}/cmake/build/glaze.cmake")
@@ -186,18 +177,6 @@ if(FORGE_BUILD_RUNTIME AND FORGE_SIGNING)
         target_link_options(forge-sign PRIVATE -static)
     endif()
     forge_target_defaults(forge-sign)
-endif()
-
-if(FORGE_BUILD_RUNTIME AND FORGE_BUILD_BINDGEN)
-    add_executable(forge-bindgen tools/forge-bindgen/main.cpp)
-    add_executable(forge::bindgen ALIAS forge-bindgen)
-    target_link_libraries(forge-bindgen PRIVATE forge::forge)
-    set_target_properties(forge-bindgen PROPERTIES EXPORT_NAME bindgen)
-    if(MINGW)
-        # Self-contained: no libstdc++/libgcc/libwinpthread DLLs to ship or find.
-        target_link_options(forge-bindgen PRIVATE -static)
-    endif()
-    forge_target_defaults(forge-bindgen)
 endif()
 
 
