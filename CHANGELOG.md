@@ -7,6 +7,10 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
 
 ### Breaking
 
+- Backend interface version 5: `backend::sandboxed()` (default `true`). A
+  backend that isn't loads only packages signed by a trusted key, unless
+  `Policy::on_verify` accepts them, and never bare files.
+
 - Bindings come from schemas (docs/bindings.md). forge-bindgen,
   `<forge/bindgen.hpp>`, `forge::rust_bindings`, `write_rust_bindings`,
   `write_lua_definitions`, `FORGE_BUILD_BINDGEN`, `forge_add_rust_bindings`
@@ -119,6 +123,15 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
 
 ### Added
 
+- Native plugins (docs/native.md, `FORGE_BACKEND_NATIVE`): shared libraries
+  loaded by the native backend once the host sets `Config::native_plugins`.
+  The C ABI is `<forge/native.h>`, and `<forge/native.hpp>` is a
+  header-only C++ SDK (`forge::native::plugin`, `FORGE_NATIVE_PLUGIN`) with
+  typed calls, events, tasks and permissions. Calls go through
+  `forge::invoke`. Each load runs a private copy of the verified bytes.
+  `forge_add_plugin(... TYPE native ...)` builds a package, and
+  examples/native has plugins in C++ and C. Not sandboxed: signed packages
+  only, even in development mode.
 - Schemas at compile time (`<forge/describe.hpp>`): `FORGE_ANNOTATED_JSON`,
   `FORGE_ANNOTATED_LUA`, `FORGE_SCHEMA_PAYLOAD`. Reflection reads the
   annotated services, events and permissions in a constant expression. No

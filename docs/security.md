@@ -8,6 +8,7 @@
 | Services registered in-process (`Registry::add_library`) | yes | your code |
 | Shared libraries (`Registry::load_library`) | **yes** | native code runs with the host's privileges; Forge cannot contain it |
 | Plugins (`.wasm`, `.lua`) | **no** | everything below is about containing them |
+| Native plugins (`type = "native"`) | **yes** | not contained: off unless `Config::native_plugins`, and only packages signed by a trusted key (or that `Policy::on_verify` accepts); see [native.md](native.md) |
 | Plugin bytes and compiled-code cache | see below | |
 
 ## What contains a plugin

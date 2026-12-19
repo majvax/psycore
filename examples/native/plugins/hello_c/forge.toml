@@ -1,0 +1,16 @@
+manifest_version = 1
+
+[plugin]
+id = "example.hello_c"
+publisher = "forge-examples"
+version = "0.1.0"
+
+[runtime]
+type = "native"
+entrypoint = "hello.plugin"
+
+[integration]
+services = ["canvas"]
+
+[integration.events]
+subscribe = ["particles.burst"]

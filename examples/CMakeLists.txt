@@ -37,6 +37,12 @@ else()
     message(STATUS "forge: FORGE_MODULE_HTTP or FORGE_BACKEND_LUA is OFF, skipping examples/http")
 endif()
 
+if(FORGE_BACKEND_NATIVE)
+    add_subdirectory(native)
+else()
+    message(STATUS "forge: FORGE_BACKEND_NATIVE is OFF, skipping examples/native")
+endif()
+
 if(FORGE_SHARED_LIBRARIES AND FORGE_BACKEND_WASM)
     add_subdirectory(libraries)
 else()

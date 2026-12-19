@@ -20,8 +20,8 @@
 #       FORGE_LIBRARY_FILE when SHARED).
 #
 # Plugins (forge/plugins.cmake):
-#   forge_add_plugin(<target> TYPE wasm|lua [MANIFEST <forge.toml>]
-#                    [CARGO <Cargo.toml>] [SOURCES <file.lua>...]
+#   forge_add_plugin(<target> TYPE wasm|lua|native [MANIFEST <forge.toml>]
+#                    [CARGO <Cargo.toml>] [SOURCES <file>...]
 #                    [SERVICES <target>...] [OUTPUT_NAME <name>]
 #                    [OUTPUT_DIRECTORY <dir>] [CARGO_ARGS <arg>...]
 #                    [SIGN_KEY <file.key>])
@@ -32,7 +32,10 @@
 #       or .yaml), a package: <dir>/<plugin.id>/ with the manifest, and the
 #       module or the sources (the first as its runtime.entrypoint). Without,
 #       a development-mode file: <dir>/<name>.wasm or .lua. SERVICES are
-#       forge_add_services targets (their schemas are written first).
+#       forge_add_services targets (their schemas are written first). TYPE
+#       native: a shared library from SOURCES (C or C++, forge/native.hpp),
+#       always a package (MANIFEST), named as its runtime.entrypoint; no
+#       SERVICES (it calls them by name). Not sandboxed: docs/native.md.
 #
 # Deprecated, for one release: forge_add_library (forge_add_services SHARED),
 # forge_add_rust_plugin and forge_add_lua_plugin (forge_add_plugin).
@@ -112,4 +115,5 @@ include("${CMAKE_CURRENT_LIST_DIR}/forge/services.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/forge/package.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/forge/rust.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/forge/lua.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/forge/native.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/forge/plugins.cmake")

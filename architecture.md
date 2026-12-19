@@ -732,11 +732,13 @@ deprecation message.
 
 ### 10.1 Native (C/C++ dynamic libraries), `FORGE_BACKEND_NATIVE`
 
-- Trusted, not sandboxed. `sandboxed() == false`, so the host must opt in, and
-  the default policy requires a valid trusted signature.
-- Entry point `forge_plugin_init(const forge_plugin_host*)` (C ABI). It gets
-  the same service imports (function pointers to `kernel::invoke`
-  trampolines), events and tasks. The C++ SDK wraps it.
+- Trusted, not sandboxed. `sandboxed() == false`, so the host must opt in
+  (`Config::native_plugins`), and the default policy requires a valid trusted
+  signature, even in development mode. Bare files never load.
+- Entry point `forge_plugin_init(const forge_plugin_host*, forge_plugin*)`
+  (C ABI, `<forge/native.h>`). It gets the same service imports (function
+  pointers to `forge::invoke` trampolines), events and tasks. The C++ SDK
+  (`<forge/native.hpp>`) wraps it.
 - Permission checks run because calls go through the kernel. Native code can
   still bypass them, which the docs say plainly.
 - Limits (memory, time) are not enforced, also documented. Unload calls
@@ -1036,7 +1038,14 @@ public. See docs/bindings.md and CHANGELOG.md)
   schema. Doing it late means the generator is written once for the final
   annotation set (permissions, events).
 
-**Phase 10: Native backend**
+**Phase 10: Native backend** (done 2026-12-19. The ABI is `<forge/native.h>`,
+with `forge_plugin_init(host, plugin)` filling in the plugin's hooks; the
+host side is `src/backends/native`. The C++ SDK, `<forge/native.hpp>`, is
+header-only. Opt-in is `Config::native_plugins`, and `backend::sandboxed()`
+makes the runtime require a trusted signature, which development mode
+doesn't relax, and refuse bare files. Each load runs a private copy of the
+verified bytes, which also keeps two loads of one library apart. See
+docs/native.md)
 - Native backend and its C/C++ SDK.
 
 After 1.0: the `.forgepkg` archive, a Component Model re-evaluation, a

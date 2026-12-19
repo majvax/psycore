@@ -1,0 +1,17 @@
+manifest_version = 1
+
+[plugin]
+id = "example.particles"
+publisher = "forge-examples"
+version = "0.1.0"
+
+[runtime]
+type = "native"
+entrypoint = "particles.plugin"   # a shared library, whatever the platform calls them
+
+[integration]
+services = ["canvas", "noise"]
+
+[integration.events]
+subscribe = ["app.frame"]
+emit = [{ name = "particles.burst", args = ["count: i64"] }]

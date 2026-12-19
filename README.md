@@ -71,6 +71,11 @@ return plugin
   services, limits and permissions. Lua plugins need no build step; see
   [docs/lua.md](docs/lua.md). Other languages that compile to WebAssembly can
   follow the [guest ABI](docs/guest-abi.md).
+- **Native plugins, for code you trust.** Shared libraries in C++
+  (`forge/native.hpp`) or C (`forge/native.h`), at native speed. Their service
+  calls are checked like every plugin's, but they are not sandboxed: the host
+  turns them on (`Config::native_plugins`), and only packages signed by a key
+  it trusts load. See [docs/native.md](docs/native.md).
 - **Bindings written by reflection.** `forge::bind<T>(r, "name", args...)`
   binds a class, `forge::bind<^^ns>(r)` a namespace, and annotations do the rest:
   `struct FORGE_SERVICE logger_t {...}`, `FORGE_ANY_THREAD`, `FORGE_IGNORE`. The
@@ -116,7 +121,7 @@ return plugin
   Only methods marked any-thread can be called from there, and methods that
   block (`forge::worker_only`) can only be called from there.
 - **Backends of your own.** Each language is a backend (`FORGE_BACKEND_WASM`,
-  `FORGE_BACKEND_LUA`, either can be off). `Runtime::add_backend` adds yours
+  `FORGE_BACKEND_LUA`, `FORGE_BACKEND_NATIVE`, any can be off). `Runtime::add_backend` adds yours
   ([forge/backend.hpp](include/forge/backend.hpp)). Every backend's service calls
   go through one kernel function (`forge::invoke`), so the rules are the same
   in every language.
@@ -181,6 +186,7 @@ Build options (CMake cache variables):
 | `FORGE_SHARED_LIBRARIES` | `ON` | let the runtime load native libraries; `OFF` removes that code |
 | `FORGE_BACKEND_WASM` | `ON` | WebAssembly plugins; `OFF` removes wasmtime (no Rust needed) |
 | `FORGE_BACKEND_LUA` | `ON` | Lua plugins; `OFF` removes Lua (`FORGE_LUA` is the old name) |
+| `FORGE_BACKEND_NATIVE` | `ON` | native plugins (shared libraries), if the host sets `Config::native_plugins`; needs `FORGE_SHARED_LIBRARIES` |
 | `FORGE_MANIFEST_TOML` | `ON` | read `forge.toml` manifests (toml++, fetched) |
 | `FORGE_MANIFEST_JSON`, `FORGE_MANIFEST_YAML` | `OFF` | read `forge.json`, `forge.yaml` manifests |
 | `FORGE_WASMTIME_ROOT` | | use a prebuilt wasmtime C API instead of building it |
@@ -224,8 +230,10 @@ What happens when a plugin misbehaves: the call traps or returns an error, the
 host logs it, and the plugin stays loaded for its next call. It can't
 crash the host, re-enter itself, or reach another plugin's memory.
 
-Native code is a different matter: a shared library runs with the host's
-privileges. Only load libraries you trust, from directories untrusted users can't
+Native code is a different matter: a shared library, or a native plugin,
+runs with the host's privileges. Native plugins load only when the host turns
+them on, and only from packages signed by a key it trusts
+([docs/native.md](docs/native.md)). Only load libraries you trust, from directories untrusted users can't
 write. On Windows, their dependencies are never searched in `PATH` or the current
 directory. Build with `FORGE_SHARED_LIBRARIES=OFF` to rule native libraries out
 completely. The compiled-code cache (`Config::code_cache`, off by default) is
@@ -242,6 +250,7 @@ ctest --preset dev
 build/dev/examples/embedded/forge-example-embedded   # Rust and Lua plugins
 build/dev/examples/lua/forge-example-lua             # Lua plugins only
 build/dev/examples/installer/forge-example-installer # permissions: install, request, grant file
+build/dev/examples/native/forge-example-native       # native plugins in C++ and C, signed
 ```
 
 Other presets: `release`, `ci` (warnings as errors), `kernel-only` (no backend
@@ -270,11 +279,13 @@ include/forge/        public headers
   schema.hpp          the schema of services: what bindings are made from (JSON)
   describe.hpp        the schema of annotated services, at compile time; Lua definitions
   abi.h               the C ABI between hosts and native libraries
+  native.h, native.hpp  native plugins: their C ABI, and the C++ SDK on top
 src/
   kernel/             the runtime, whatever the plugins' language: registry,
                       events, workers, the plugin and backend interfaces
   backends/wasm/      WebAssembly plugins: the wasmtime engine, the guest ABI
   backends/lua/       Lua plugins: the sandbox; vm/ compiles Lua 5.4 as C++
+  backends/native/    native plugins: shared libraries, loaded from a private copy
   schema/             reading, writing and checking schemas
 sdk/
   rust/forge-sdk      the Rust plugin SDK (a crate; build.rs: bindings from schemas)
@@ -288,6 +299,7 @@ examples/
   libraries           services in shared libraries; Rust and Lua plugins
   lua                 Lua plugins only: no Rust needed
   installer           permissions asked of a user, and remembered
-tests/                sdk/, core/, wasm/ (plugins in WAT), lua/, modules/, cross/ (schemas cross-compiled)
-docs/                 guest ABI (wasm), Lua plugins, packages, permissions, security
+  native              native plugins in C++ and C, in signed packages
+tests/                sdk/, core/, wasm/ (plugins in WAT), lua/, native/, modules/, cross/ (schemas cross-compiled)
+docs/                 guest ABI (wasm), Lua plugins, native plugins, packages, permissions, security
 ```
