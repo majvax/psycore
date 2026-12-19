@@ -27,22 +27,34 @@
 #include <string_view>
 #include <vector>
 
-namespace {
+// The app's library: its services and the permissions they need, declared
+// where they are (add_library<^^notes_app> registers them).
+namespace[[= forge::library("app")]] notes_app {
 
-class notes_service {
+// A global permission the app declares, with what it gives, for the user.
+FORGE_PERMISSION inline constexpr forge::permission_info networking{"networking", "Connect to the Internet"};
+
+class[[= forge::name("notes")]] FORGE_SERVICE notes_service {
 public:
     explicit notes_service(std::vector<std::string>& notes) : notes_(notes) { }
 
     // Needs nothing.
-    int64_t count() const { return static_cast<int64_t>(notes_.size()); }
-    // Needs notes.write (declared by using it: the service's own).
-    void write(std::string_view text) { notes_.emplace_back(text); }
+    [[nodiscard]] int64_t count() const { return static_cast<int64_t>(notes_.size()); }
+    // Needs notes.write: the service's own, declared by using it.
+    [[= forge::perm::scoped("write")]] void write(std::string_view text) { notes_.emplace_back(text); }
     // Needs notes.write and networking.
-    int64_t sync() const { return static_cast<int64_t>(notes_.size()); }
+    [[= forge::perm::scoped("write")]][[= forge::perm::global("networking")]] [[nodiscard]] int64_t sync() const
+    {
+        return static_cast<int64_t>(notes_.size());
+    }
 
 private:
     std::vector<std::string>& notes_;
 };
+
+} // namespace notes_app
+
+namespace {
 
 std::string list(std::span<const std::string> names)
 {
@@ -107,13 +119,7 @@ run_result run(const std::filesystem::path& plugin_dir, const std::filesystem::p
     };
 
     forge::Runtime runtime(config);
-    runtime.registry().declare_permission("networking", "Connect to the Internet");
-    runtime.registry().add_library("app", [&](forge::registrar& r) {
-        r.service<notes_service>("notes", notes)
-            .method<&notes_service::count>("count")
-            .method<&notes_service::write>("write", {"text"}, forge::requires_("notes.write"))
-            .method<&notes_service::sync>("sync", {}, forge::requires_("notes.write", "networking"));
-    });
+    runtime.registry().add_library<^^notes_app>(notes); // notes_service(notes), networking declared first
 
     // What is there, before anything runs.
     for (const forge::plugin_info& p : runtime.discover(plugin_dir)) {

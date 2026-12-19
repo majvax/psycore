@@ -23,6 +23,11 @@ By annotation. On a class or a namespace, a permission applies to each of
 its methods; on a method, it adds to those:
 
 ```cpp
+namespace [[= forge::library("app")]] app {
+
+// A global permission, declared with what it gives, for the user.
+FORGE_PERMISSION inline constexpr forge::permission_info networking{"networking", "Connect to the Internet"};
+
 class FORGE_SERVICE [[= forge::perm::scoped("read")]] user_t {
 public:
     user get(int64_t id);                                    // user.read
@@ -30,6 +35,13 @@ public:
     [[= forge::perm::scoped("write")]] [[= forge::perm::global("networking")]]
     std::vector<user> fetch_and_update();                    // user.read, user.write, networking
 };
+
+// An event's permission: plugins without it don't get it.
+FORGE_EVENT inline constexpr forge::event<int64_t> changed{"user.changed", {"id"}, "user.observe"};
+
+} // namespace app
+
+registry.add_library<^^app>();   // networking first, then user, then user.changed
 ```
 
 By hand:
