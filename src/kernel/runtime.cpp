@@ -11,6 +11,9 @@
 #if FORGE_WITH_LUA
 #include "backends/lua/backend.hpp"
 #endif
+#if FORGE_WITH_NATIVE
+#include "backends/native/backend.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -180,6 +183,11 @@ struct Runtime::impl final : plugin_host {
 #endif
 #if FORGE_WITH_LUA
         add(detail::make_lua_backend());
+#endif
+#if FORGE_WITH_NATIVE
+        if (cfg.native_plugins) {
+            add(detail::make_native_backend());
+        }
 #endif
     }
 
@@ -735,6 +743,11 @@ struct Runtime::impl final : plugin_host {
             }
             info.id = "local." + path.stem().string();
             info.type = b->type();
+            if (!b->sandboxed()) {
+                return reject(std::format("{}: {} plugins are not sandboxed, and load only from packages "
+                                          "(signed by a trusted key), never as bare files",
+                                          path.string(), b->type()));
+            }
             if (!cfg.development_mode) {
                 return reject(std::format("{}: plugin files load in development mode only "
                                           "(Config::development_mode); otherwise, plugins are packages",
@@ -772,6 +785,8 @@ struct Runtime::impl final : plugin_host {
                                "'{}' (plugin.publisher)",
                                id, s.key_id, s.publisher, m.plugin.publisher);
         }
+        const backend* b = backend_of_type(m.runtime.type);
+        const bool sandboxed = b == nullptr || b->sandboxed();
         if (cfg.policy.on_verify) {
             if (!cfg.policy.on_verify(m, s)) {
                 return std::format("plugin {} ({}) is refused by the host's policy", id, to_string(s.status));
@@ -781,6 +796,12 @@ struct Runtime::impl final : plugin_host {
                             to_string(s.status));
             }
             return {};
+        }
+        if (!sandboxed && s.status != signature_status::trusted) {
+            // Native code: development mode doesn't relax this.
+            return std::format("plugin {} is {} code, not sandboxed: it loads only if signed by a trusted key "
+                               "(or if Policy::on_verify accepts it), and it is {}{}",
+                               id, m.runtime.type, to_string(s.status), s.problem.empty() ? "" : ": " + s.problem);
         }
         switch (s.status) {
         case signature_status::trusted: return {};

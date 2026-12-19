@@ -70,7 +70,8 @@
             "inherits": "ci",
             "cacheVariables": {
                 "FORGE_BACKEND_WASM": "OFF",
-                "FORGE_BACKEND_LUA": "OFF"
+                "FORGE_BACKEND_LUA": "OFF",
+                "FORGE_BACKEND_NATIVE": "OFF"
             }
         },
         {

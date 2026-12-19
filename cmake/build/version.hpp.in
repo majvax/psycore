@@ -18,6 +18,11 @@
 #cmakedefine01 FORGE_BACKEND_LUA
 #define FORGE_WITH_LUA FORGE_BACKEND_LUA
 
+// 1 if the runtime has the native backend (FORGE_BACKEND_NATIVE), which
+// Config::native_plugins turns on.
+#cmakedefine01 FORGE_BACKEND_NATIVE
+#define FORGE_WITH_NATIVE FORGE_BACKEND_NATIVE
+
 // 1 for each manifest format the runtime reads (FORGE_MANIFEST_TOML/JSON/YAML).
 #cmakedefine01 FORGE_MANIFEST_TOML
 #cmakedefine01 FORGE_MANIFEST_JSON

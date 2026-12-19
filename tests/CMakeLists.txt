@@ -19,6 +19,8 @@ add_executable(forge-tests
     core/signing_test.cpp
     # Plugins end to end: Lua (and WebAssembly below).
     lua/lua_test.cpp
+    # Native plugins: a shared library made with forge/native.hpp.
+    native/native_test.cpp
     # Modules: their rules always; the modules themselves when built.
     modules/http_test.cpp
 )
@@ -34,6 +36,16 @@ if(FORGE_MODULE_HTTP)
     target_include_directories(forge-tests SYSTEM PRIVATE ${forge_asio_includes})
     target_compile_definitions(forge-tests PRIVATE GLZ_ENABLE_SSL)
     set_property(SOURCE modules/http_test.cpp APPEND PROPERTY COMPILE_OPTIONS "${FORGE_ASIO_WARNINGS}")
+endif()
+if(FORGE_BACKEND_NATIVE)
+    # The plugin links nothing of forge: forge::sdk for its headers only.
+    add_library(forge-test-native-probe MODULE native/probe_plugin.cpp)
+    target_link_libraries(forge-test-native-probe PRIVATE forge::sdk)
+    set_target_properties(forge-test-native-probe PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
+    forge_target_defaults(forge-test-native-probe)
+    add_dependencies(forge-tests forge-test-native-probe)
+    target_compile_definitions(forge-tests PRIVATE
+        "FORGE_TEST_NATIVE_PROBE=\"$<TARGET_FILE:forge-test-native-probe>\"")
 endif()
 forge_target_defaults(forge-tests)
 

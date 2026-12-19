@@ -1,8 +1,9 @@
 // Backends: how Forge runs plugins written in a given language. The runtime
 // comes with the backends this build enabled (FORGE_BACKEND_WASM,
-// FORGE_BACKEND_LUA); Runtime::add_backend adds your own.
+// FORGE_BACKEND_LUA, and FORGE_BACKEND_NATIVE if Config::native_plugins);
+// Runtime::add_backend adds your own.
 //
-// A backend loads plugins. A plugin is sandboxed code that calls the
+// A backend loads plugins. A plugin is code (sandboxed, except native) that calls the
 // registry's services, subscribes to declared events, exposes hooks (on_load,
 // on_unload, anything the host calls) and may run tasks on workers. Backends
 // never decide
@@ -29,7 +30,7 @@
 namespace forge {
 
 // Bumped on any incompatible change to the classes below.
-inline constexpr uint32_t backend_api_version = 4;
+inline constexpr uint32_t backend_api_version = 5;
 
 // A plugin could not be loaded, or one of its calls failed.
 class plugin_error : public std::runtime_error {
@@ -185,6 +186,10 @@ public:
     [[nodiscard]] virtual std::string_view type() const = 0;
     // The extension of its plugin files: ".wasm", ".lua".
     [[nodiscard]] virtual std::string_view extension() const = 0;
+    // Whether its plugins are confined to what the runtime gives them. One
+    // that isn't (native code) loads only packages signed by a trusted key,
+    // unless Policy::on_verify accepts others, and never bare files.
+    [[nodiscard]] virtual bool sandboxed() const { return true; }
     // The plugin `spec` describes, from its bytes (size already checked),
     // for `host`. Throws (plugin_error or another exception) if it cannot be
     // loaded.

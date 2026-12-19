@@ -104,6 +104,15 @@ struct Config {
     // file_grant_store(path), or your own. Null: in memory, for this runtime.
     std::shared_ptr<GrantStore> grants;
 
+    // Native plugins (docs/native.md): shared libraries, run in the host's
+    // process with its rights, not sandboxed. Their service calls go through
+    // the kernel's checks, but nothing confines the rest of their code, and
+    // no limit on their memory or time is enforced. On: the runtime comes
+    // with the native backend (if this build has it, FORGE_BACKEND_NATIVE),
+    // which loads only packages signed by a key `trust` has for plugins,
+    // unless Policy::on_verify accepts others; never bare files.
+    bool native_plugins = false;
+
     // Lua plugins (docs/lua.md).
     struct lua_options {
         // Reading a global the plugin never declared raises an error, and
