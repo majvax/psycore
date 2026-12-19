@@ -22,7 +22,9 @@
 #include <string_view>
 #include <thread>
 
-namespace {
+// The host's own library, "app": what the plugin asks the host for, and
+// tells it (add_library<^^weather>).
+namespace[[= forge::library("app")]] weather {
 
 // The host's state: the URL to fetch, and whether the plugin reported.
 struct app_t {
@@ -30,11 +32,11 @@ struct app_t {
     std::atomic<bool> done = false;
 };
 
-// Service `app`: what the plugin asks the host for, and tells it.
-class app_service {
+// Service `app`.
+class[[= forge::name("app")]] FORGE_SERVICE app_service {
 public:
     explicit app_service(app_t& app) : app_(app) { }
-    std::string url() const { return app_.url; }
+    [[nodiscard]] std::string url() const { return app_.url; }
     void report(std::string_view text)
     {
         std::println("weather: {}", text);
@@ -45,7 +47,7 @@ private:
     app_t& app_;
 };
 
-} // namespace
+} // namespace weather
 
 int main(int argc, char** argv)
 {
@@ -53,7 +55,7 @@ int main(int argc, char** argv)
     try {
         // The API, unless a URL was given.
         glz::http_server<> api;
-        app_t app;
+        weather::app_t app;
         if (!args.empty()) {
             app.url = args[0];
         } else {
@@ -87,11 +89,7 @@ int main(int argc, char** argv)
             }
             forge::modules::http::bind(r, http);
         });
-        runtime.registry().add_library("app", [&](forge::registrar& r) {
-            r.service<app_service>("app", app)
-                .method<&app_service::url>("url", {})
-                .method<&app_service::report>("report", {"text"});
-        });
+        runtime.registry().add_library<^^weather>(app); // app_service(app)
         runtime.load_plugins(args.size() > 1 ? args[1] : FORGE_EXAMPLE_PLUGIN_DIR);
         runtime.start();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);

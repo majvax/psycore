@@ -16,16 +16,7 @@
 #include <span>
 #include <string_view>
 
-namespace {
-
 using libraries::call;
-
-void register_app(forge::registrar& r)
-{
-    r.event(call);
-}
-
-} // namespace
 
 int main(int argc, char** argv)
 {
@@ -43,7 +34,7 @@ int main(int argc, char** argv)
         config.log = forge::stderr_sink(forge::log_level::info);
         forge::Runtime runtime(config);
 
-        runtime.registry().add_library("app", register_app);
+        runtime.registry().add_library<^^libraries>(); // its event, app.call
         runtime.registry().load_directory(!args.empty() ? args[0] : FORGE_EXAMPLE_LIBRARY_DIR);
         runtime.load_plugins(args.size() > 1 ? args[1] : FORGE_EXAMPLE_PLUGIN_DIR);
 
