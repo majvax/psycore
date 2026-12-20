@@ -17,3 +17,6 @@ examples/*/plugins/Cargo.lock
 *.swp
 sdk/rust/forge-sdk/Cargo.lock
 sdk/rust/forge-sdk-macros/Cargo.lock
+
+# Dear ImGui saves its window settings here when run from the source tree
+imgui.ini
