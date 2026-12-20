@@ -34,6 +34,8 @@ option(FORGE_MANIFEST_JSON "Read plugin manifests written in JSON (forge.json)" 
 option(FORGE_MANIFEST_YAML "Read plugin manifests written in YAML (forge.yaml)" OFF)
 option(FORGE_SIGNING "Signed packages and libraries: Ed25519 with Monocypher, and the forge-sign tool" ON)
 option(FORGE_MODULE_HTTP "The HTTP client module (forge/modules/http.hpp): glaze's networking, asio and OpenSSL" OFF)
+option(FORGE_MODULE_IMGUI "The ImGui module (forge/modules/imgui.hpp, target forge::module_imgui): plugins draw in \
+the host's Dear ImGui" OFF)
 option(FORGE_BUILD_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
 option(FORGE_BUILD_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
 option(FORGE_INSTALL "Generate install rules and a CMake package" ${PROJECT_IS_TOP_LEVEL})
@@ -173,6 +175,18 @@ if(FORGE_BUILD_RUNTIME)
         POSITION_INDEPENDENT_CODE ON
     )
     forge_target_defaults(forge)
+endif()
+
+# ---------------------------------------------------------------- modules (own targets)
+
+if(FORGE_BUILD_RUNTIME AND FORGE_MODULE_IMGUI)
+    # A target of its own: only the hosts that use it link ImGui.
+    include("${PROJECT_SOURCE_DIR}/cmake/build/imgui.cmake")
+    add_library(forge_module_imgui STATIC src/modules/imgui/imgui.cpp)
+    add_library(forge::module_imgui ALIAS forge_module_imgui)
+    target_link_libraries(forge_module_imgui PUBLIC forge::forge ${FORGE_IMGUI_LINK})
+    set_target_properties(forge_module_imgui PROPERTIES EXPORT_NAME module_imgui POSITION_INDEPENDENT_CODE ON)
+    forge_target_defaults(forge_module_imgui)
 endif()
 
 # ---------------------------------------------------------------- tools

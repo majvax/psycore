@@ -174,6 +174,32 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   credentials are dropped across origins. The URL, host and address rules are
   public functions, built in every configuration. `examples/http`; a
   `modules` preset (CI on Linux).
+- The ImGui module (`FORGE_MODULE_IMGUI`, `<forge/modules/imgui.hpp>`,
+  target `forge::module_imgui`, docs/imgui.md). Plugins draw in the host's
+  Dear ImGui: `context::bind` registers library `imgui` (service `gui`:
+  windows, layout, text, widgets, trees, menus, tabs, tables, popups, and
+  shapes in canvases), and `context::draw_plugins` sends event `gui.frame`
+  to each plugin in turn, inside the host's frame.
+  - The module checks every call against what the plugin has open. Calls
+    ImGui would assert on fail for the plugin instead, and anything left
+    open is closed after the plugin's turn.
+  - A plugin's window ids are scoped to the plugin, and its titles show
+    the plugin's id. Modal dialogs need `gui.modal`; overlays and windows
+    without a title bar need `gui.overlay`.
+  - Windows, scopes, shapes, texts and lists are bounded per frame.
+  - It links the host's ImGui (`FORGE_IMGUI_TARGET`) or fetches Dear ImGui
+    1.93.1 (`forge::imgui`, with no backend).
+  - `examples/imgui`: GLFW and OpenGL 3, a to-do list and an oscilloscope
+    in Lua, with live reload. It also runs headless.
+  - Built in the `modules` preset.
+- `Events::broadcast` (and `broadcast_with`, typed): delivers an event to
+  every subscriber, whatever each returns, with a callback after each one.
+- `FORGE_ANNOTATE(...)`: an annotation (`[[= ...]]`) that editors without
+  reflection (`FORGE_TOOLING_ONLY`) still parse, for public headers.
+- A schema made for library `name` (`forge_add_services ... LIBRARY name`,
+  `FORGE_ANNOTATED_SCHEMA`) is that of the namespace annotated
+  `forge::library("name")`, when there is one, including in
+  `forge::modules`. Otherwise it is every annotated declaration, as before.
 - `Registry::add_library` with a C++ init: a `registry_error` carries the
   exception's message.
 - Forge's CMake functions work in a project that `add_subdirectory()`s

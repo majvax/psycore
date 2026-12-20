@@ -37,6 +37,12 @@ else()
     message(STATUS "forge: FORGE_MODULE_HTTP or FORGE_BACKEND_LUA is OFF, skipping examples/http")
 endif()
 
+if(FORGE_MODULE_IMGUI AND FORGE_BACKEND_LUA)
+    add_subdirectory(imgui)
+else()
+    message(STATUS "forge: FORGE_MODULE_IMGUI or FORGE_BACKEND_LUA is OFF, skipping examples/imgui")
+endif()
+
 if(FORGE_BACKEND_NATIVE)
     add_subdirectory(native)
 else()

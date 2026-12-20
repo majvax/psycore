@@ -16,6 +16,16 @@ endif()
 if(TARGET forge-sign)
     list(APPEND forge_targets forge-sign)
 endif()
+if(TARGET forge_module_imgui)
+    if(FORGE_IMGUI_TARGET)
+        message(STATUS "forge: the ImGui module is not installed: it links ${FORGE_IMGUI_TARGET}, which is not forge's")
+    else()
+        list(APPEND forge_targets forge_module_imgui forge_imgui)
+        install(DIRECTORY "${FORGE_IMGUI_SOURCE_DIR}/" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/forge/imgui"
+                COMPONENT forge_development FILES_MATCHING PATTERN "*.h" PATTERN "examples" EXCLUDE
+                PATTERN "docs" EXCLUDE PATTERN ".github" EXCLUDE)
+    endif()
+endif()
 install(TARGETS ${forge_targets}
     EXPORT forgeTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT forge_development

@@ -50,10 +50,11 @@
         },
         {
             "name": "modules",
-            "displayName": "CI with the modules (HTTP: needs OpenSSL)",
+            "displayName": "CI with the modules (HTTP: needs OpenSSL; ImGui: fetched, GLFW and OpenGL for its example's window)",
             "inherits": "ci",
             "cacheVariables": {
-                "FORGE_MODULE_HTTP": "ON"
+                "FORGE_MODULE_HTTP": "ON",
+                "FORGE_MODULE_IMGUI": "ON"
             }
         },
         {

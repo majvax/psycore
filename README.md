@@ -120,6 +120,11 @@ return plugin
   manifest lists and the host allows, HTTPS only, no private or metadata
   addresses, each redirect checked, with deadlines and size limits; see
   [docs/http.md](docs/http.md).
+- **An ImGui module.** Plugins draw windows, widgets and shapes in the host's
+  Dear ImGui through service `gui` (`FORGE_MODULE_IMGUI`, off by default),
+  each in its turn of the frame. Every call is checked before ImGui sees it,
+  and anything a plugin leaves open is closed. Its windows are its own, and
+  dialogs and overlays need permissions; see [docs/imgui.md](docs/imgui.md).
 - **Secure by default.** See [Security](#security).
 - **Events** in both directions: the host and libraries call plugins back, and
   plugins notify the host and each other, whatever their language.
@@ -306,6 +311,8 @@ examples/
   lua                 Lua plugins only: no Rust needed
   installer           permissions asked of a user, and remembered
   native              native plugins in C++ and C, in signed packages
+  http                the HTTP module: a Lua plugin calls a web API
+  imgui               the ImGui module: Lua plugins draw windows in the host's UI
 tests/                sdk/, core/, wasm/ (plugins in WAT), lua/, native/, modules/, cross/ (schemas cross-compiled)
-docs/                 guest ABI (wasm), Lua plugins, native plugins, packages, permissions, security
+docs/                 guest ABI (wasm), Lua plugins, native plugins, packages, permissions, security, modules (http, imgui)
 ```

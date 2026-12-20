@@ -31,3 +31,5 @@
 #cmakedefine01 FORGE_SIGNING
 // 1 if the HTTP module is built (FORGE_MODULE_HTTP, forge/modules/http.hpp).
 #cmakedefine01 FORGE_MODULE_HTTP
+// 1 if the ImGui module is built (FORGE_MODULE_IMGUI, forge/modules/imgui.hpp).
+#cmakedefine01 FORGE_MODULE_IMGUI

@@ -23,6 +23,7 @@ add_executable(forge-tests
     native/native_test.cpp
     # Modules: their rules always; the modules themselves when built.
     modules/http_test.cpp
+    modules/imgui_test.cpp
 )
 target_link_libraries(forge-tests PRIVATE forge::forge doctest::doctest)
 if(FORGE_BACKEND_WASM)
@@ -36,6 +37,9 @@ if(FORGE_MODULE_HTTP)
     target_include_directories(forge-tests SYSTEM PRIVATE ${forge_asio_includes})
     target_compile_definitions(forge-tests PRIVATE GLZ_ENABLE_SSL)
     set_property(SOURCE modules/http_test.cpp APPEND PROPERTY COMPILE_OPTIONS "${FORGE_ASIO_WARNINGS}")
+endif()
+if(FORGE_MODULE_IMGUI)
+    target_link_libraries(forge-tests PRIVATE forge::module_imgui)
 endif()
 if(FORGE_BACKEND_NATIVE)
     # The plugin links nothing of forge: forge::sdk for its headers only.

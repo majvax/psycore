@@ -1,0 +1,18 @@
+# A to-do list in a window of its own: text fields, checkboxes, buttons.
+manifest_version = 1
+
+[plugin]
+id = "example.todo"
+publisher = "forge-examples"
+version = "0.1.0"
+name = "To do"
+
+[runtime]
+type = "lua"
+entrypoint = "main.lua"
+
+[integration]
+services = ["gui"]
+
+[integration.events]
+subscribe = ["gui.frame"]

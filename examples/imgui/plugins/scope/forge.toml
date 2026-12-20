@@ -1,0 +1,18 @@
+# An oscilloscope: shapes drawn in a canvas, the mouse read over it.
+manifest_version = 1
+
+[plugin]
+id = "example.scope"
+publisher = "forge-examples"
+version = "0.1.0"
+name = "Scope"
+
+[runtime]
+type = "lua"
+entrypoint = "main.lua"
+
+[integration]
+services = ["gui"]
+
+[integration.events]
+subscribe = ["gui.frame"]
