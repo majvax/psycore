@@ -639,6 +639,19 @@ consteval const char* payload(std::string_view kind, std::string_view content)
     return std::define_static_string(out);
 }
 
+// Library `library`'s schema: the namespace annotated forge::library(library)
+// if there is one (Registry::add_library<^^ns>), else every annotated
+// declaration of the translation unit (FORGE_LIBRARY()).
+consteval document annotated_library(std::string_view library)
+{
+    if (const meta::info ns = forge::detail::library_namespace(library); ns != meta::info{}) {
+        return annotated(library, forge::detail::library_permissions(ns), forge::detail::library_services(ns),
+                         forge::detail::library_events(ns));
+    }
+    return annotated(library, forge::detail::annotated_permissions(), forge::detail::annotated_services(),
+                     forge::detail::annotated_events());
+}
+
 } // namespace build
 
 #endif // FORGE_HAS_REFLECTION
@@ -648,9 +661,7 @@ consteval const char* payload(std::string_view kind, std::string_view content)
 #if FORGE_HAS_REFLECTION
 // The schema (a forge::schema::document, in a constant expression) of the
 // annotated permissions, services and events declared before this point.
-#define FORGE_ANNOTATED_SCHEMA(library)                                                                                \
-    ::forge::schema::build::annotated((library), ::forge::detail::annotated_permissions(),                             \
-                                      ::forge::detail::annotated_services(), ::forge::detail::annotated_events())
+#define FORGE_ANNOTATED_SCHEMA(library) ::forge::schema::build::annotated_library(library)
 
 // It as JSON, and its Lua definitions (lua_definitions): const char*
 // constants.

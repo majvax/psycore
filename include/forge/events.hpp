@@ -105,6 +105,11 @@ public:
     // An undeclared event, or values that don't match its declaration, are
     // refused (logged): 0.
     int32_t send(int32_t event, std::span<const forge_value> args);
+    // Delivers now to every subscriber, whatever each returns (none can keep
+    // it from the next), then calls `after` (if given) after each one: a turn
+    // each, such as drawing in a frame. Main thread only: from another thread
+    // it is refused (logged). Refused like send.
+    void broadcast(int32_t event, std::span<const forge_value> args, const std::function<void()>& after = {});
     // Queued (copied) for every subscriber; delivered by pump(). Any thread.
     // Refused like send.
     void post(int32_t event, std::span<const forge_value> args);
@@ -127,6 +132,20 @@ public:
         std::array<std::string, sizeof...(A) + 1> storage;
         const auto values = detail::event_values<A...>(storage, args...);
         return send(intern(e.name()), std::span<const forge_value>(values.data(), sizeof...(A)));
+    }
+    template <class... A, class... B>
+        requires(sizeof...(B) == sizeof...(A) && (std::constructible_from<A, const B&> && ...))
+    void broadcast(const event<A...>& e, const B&... args)
+    {
+        broadcast_with(e, {}, args...);
+    }
+    template <class... A, class... B>
+        requires(sizeof...(B) == sizeof...(A) && (std::constructible_from<A, const B&> && ...))
+    void broadcast_with(const event<A...>& e, const std::function<void()>& after, const B&... args)
+    {
+        std::array<std::string, sizeof...(A) + 1> storage;
+        const auto values = detail::event_values<A...>(storage, args...);
+        broadcast(intern(e.name()), std::span<const forge_value>(values.data(), sizeof...(A)), after);
     }
     template <class... A, class... B>
         requires(sizeof...(B) == sizeof...(A) && (std::constructible_from<A, const B&> && ...))

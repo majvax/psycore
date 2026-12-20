@@ -3,10 +3,12 @@
 
 #include <forge/events.hpp>
 #include <forge/registry.hpp>
+#include <forge/value.hpp>
 
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <format>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -154,6 +156,29 @@ TEST_CASE("events: host handlers get typed arguments, structured ones decoded")
 
     sub.reset();
     CHECK_FALSE(f.events.wanted(path));
+}
+
+TEST_CASE("events: a broadcast reaches every subscriber, whatever they return")
+{
+    fixture f;
+    std::vector<std::string> order;
+    auto first = f.events.subscribe(tick, [&](int64_t) {
+        order.emplace_back("first");
+        return true; // handled: a send stops here
+    });
+    auto second = f.events.subscribe(tick, [&](int64_t dt) { order.push_back("second " + std::to_string(dt)); });
+    CHECK(f.events.send(tick, int64_t{3}) == 1);
+    CHECK(order == std::vector<std::string>{"first"});
+    order.clear();
+    int turns = 0;
+    f.events.broadcast_with(tick, [&] { order.push_back(std::format("after {}", ++turns)); }, int64_t{4});
+    CHECK(order == std::vector<std::string>{"first", "after 1", "second 4", "after 2"});
+    // Refused like send: values that don't match.
+    order.clear();
+    const forge_value wrong = forge::to_abi(std::string_view("x"));
+    f.events.broadcast(f.events.find("t.tick"), std::span(&wrong, 1));
+    CHECK(order.empty());
+    CHECK(f.logged("t.tick"));
 }
 
 TEST_CASE("events: undeclared events and wrong values are refused, and logged once")

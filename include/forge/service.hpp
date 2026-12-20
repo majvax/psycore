@@ -861,6 +861,10 @@ struct permission_info {
     std::string_view description;
 };
 
+// Forge's own modules (forge/modules/*.hpp): libraries the host may bind.
+namespace modules {
+}
+
 #if FORGE_HAS_REFLECTION
 // Annotation naming a service (on its class or namespace) or a method other
 // than its C++ name: `class [[= forge::name("scores")]] FORGE_SERVICE scores_service`.
@@ -880,6 +884,9 @@ struct library {
 
 #if FORGE_HAS_REFLECTION
 
+// Any annotation, for headers editors without reflection read too:
+// FORGE_ANNOTATE(forge::name("scores")) is [[= forge::name("scores")]].
+#define FORGE_ANNOTATE(...) [[= __VA_ARGS__]]
 #define FORGE_SERVICE [[= ::forge::service_annotation]]
 #define FORGE_ANY_THREAD [[= ::forge::any_thread_annotation]]
 #define FORGE_WORKER_ONLY [[= ::forge::worker_only_annotation]]
@@ -1174,6 +1181,34 @@ consteval std::vector<meta::info> annotated_permissions()
     return out;
 }
 
+// The namespace annotated forge::library(name), in the global namespace or
+// in forge::modules (Forge's own modules are libraries too), or {} if none.
+consteval meta::info find_library_namespace(meta::info scope, std::string_view name)
+{
+    for (meta::info m : meta::members_of(scope, meta::access_context::unchecked())) {
+        if (!meta::is_namespace(m) || meta::is_namespace_alias(m)) {
+            continue;
+        }
+        if (!meta::annotations_of_with_type(m, ^^::forge::library).empty()
+            && std::string_view(library_name(m)) == name) {
+            return m;
+        }
+        if (searched(m)) {
+            if (const meta::info found = find_library_namespace(m, name); found != meta::info{}) {
+                return found;
+            }
+        }
+    }
+    return {};
+}
+consteval meta::info library_namespace(std::string_view name)
+{
+    if (const meta::info found = find_library_namespace(^^::, name); found != meta::info{}) {
+        return found;
+    }
+    return find_library_namespace(^^::forge::modules, name);
+}
+
 // The same, in library `ns` only (and itself, if it is a FORGE_SERVICE).
 consteval std::vector<meta::info> library_services(meta::info ns)
 {
@@ -1373,6 +1408,7 @@ void register_services(registrar& r)
 
 // Editors and analyzers whose compiler has no reflection yet (clangd, see
 // .clangd): the file still parses, only the registration is left out.
+#define FORGE_ANNOTATE(...)
 #define FORGE_SERVICE
 #define FORGE_ANY_THREAD
 #define FORGE_WORKER_ONLY

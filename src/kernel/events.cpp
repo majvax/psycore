@@ -356,6 +356,35 @@ int32_t Events::send(int32_t event, std::span<const forge_value> args)
     return 0;
 }
 
+void Events::broadcast(int32_t event, std::span<const forge_value> args, const std::function<void()>& after)
+{
+    if (!impl_->on_main()) {
+        impl_->refused(event, "broadcast from a thread other than the main one");
+        return;
+    }
+    if (!wanted(event) || static_cast<size_t>(event) >= impl_->subscribers.size()) {
+        return;
+    }
+    if (std::string why = impl_->check(event, args); !why.empty()) {
+        impl_->refused(event, why);
+        return;
+    }
+    // A copy: a subscriber may subscribe or unsubscribe while handling it.
+    const auto list = impl_->subscribers[static_cast<size_t>(event)];
+    const Event* decl = declaration(event);
+    for (detail::subscriber* sub : list) {
+        const auto& now = impl_->subscribers[static_cast<size_t>(event)];
+        if (sub->busy() || std::ranges::find(now, sub) == now.end()
+            || (decl != nullptr && !sub->holds(decl->permission_ids))) {
+            continue;
+        }
+        sub->deliver(event, args);
+        if (after) {
+            after();
+        }
+    }
+}
+
 std::string Events::check(int32_t event, std::span<const forge_value> args) const
 {
     return impl_->check(event, args);
