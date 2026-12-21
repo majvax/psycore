@@ -171,9 +171,15 @@ TEST_CASE("signing: a package signed by a trusted key, and every way it stops be
     }
     SUBCASE("a link")
     {
-        std::filesystem::create_symlink("/etc/hostname", pkg / "link");
-        invalid("not a regular file");
-        CHECK_THROWS_AS(forge::sign_package(pkg, key), forge::signing_error);
+        // Windows makes links only with Developer Mode or as administrator.
+        std::error_code ec;
+        std::filesystem::create_symlink("/etc/hostname", pkg / "link", ec);
+        if (ec) {
+            MESSAGE("skipped: cannot make a link here (", ec.message(), ")");
+        } else {
+            invalid("not a regular file");
+            CHECK_THROWS_AS(forge::sign_package(pkg, key), forge::signing_error);
+        }
     }
     SUBCASE("a mangled signature file")
     {
