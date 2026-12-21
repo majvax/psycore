@@ -336,9 +336,11 @@ TEST_CASE("native: packages need a trusted signature, even in development mode")
         }
     }
     {
-        // Never as a bare file.
+        // Never as a bare file (named as this platform's libraries are, outside the package).
+        const auto bare = d.path / ("probe" + std::string(forge::Registry::shared_library_extension()));
+        std::filesystem::copy_file(pkg / "probe.so", bare);
         native_fixture f(c);
-        CHECK_THROWS_WITH_AS(f.runtime.load_plugin(pkg / "probe.so"), doctest::Contains("never as bare files"),
+        CHECK_THROWS_WITH_AS(f.runtime.load_plugin(bare), doctest::Contains("never as bare files"),
                              forge::plugin_error);
     }
     {
