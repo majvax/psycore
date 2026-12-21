@@ -455,6 +455,87 @@ pub fn emit_encoded(name: &str, args: &[u8]) -> Result<()> {
     unsafe { __private::check(__private::sys::emit(name.as_ptr(), name.len(), args.as_ptr(), args.len())) }
 }
 
+// ------------------------------------------------------------------ logging
+
+/// The host's log (its `Config::log` sink): each line is tagged with the
+/// plugin's id. Works from the plugin and from its tasks.
+///
+/// ```ignore
+/// forge_sdk::info!("loaded {} buffers", buffers.len());
+/// forge_sdk::log::warn("no config, using defaults");
+/// ```
+pub mod log {
+    pub use crate::{debug, error, info, trace, warn};
+
+    /// How much a line matters; the host's sink decides which it keeps.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum Level {
+        /// The finest detail.
+        Trace = 0,
+        /// For debugging.
+        Debug = 1,
+        /// What happens.
+        Info = 2,
+        /// Something is off, but the plugin goes on.
+        Warn = 3,
+        /// Something failed.
+        Error = 4,
+    }
+
+    /// Writes `message` at `level`.
+    pub fn write(level: Level, message: &str) {
+        // SAFETY: the host reads `message` during the call only.
+        unsafe { crate::__private::sys::log(level as i32, message.as_ptr(), message.len()) }
+    }
+
+    /// Writes `message` at [`Level::Trace`].
+    pub fn trace(message: &str) {
+        write(Level::Trace, message)
+    }
+    /// Writes `message` at [`Level::Debug`].
+    pub fn debug(message: &str) {
+        write(Level::Debug, message)
+    }
+    /// Writes `message` at [`Level::Info`].
+    pub fn info(message: &str) {
+        write(Level::Info, message)
+    }
+    /// Writes `message` at [`Level::Warn`].
+    pub fn warn(message: &str) {
+        write(Level::Warn, message)
+    }
+    /// Writes `message` at [`Level::Error`].
+    pub fn error(message: &str) {
+        write(Level::Error, message)
+    }
+}
+
+/// Logs a line at the trace level, formatted like [`format!`].
+#[macro_export]
+macro_rules! trace {
+    ($($arg:tt)+) => { $crate::log::write($crate::log::Level::Trace, &::std::format!($($arg)+)) };
+}
+/// Logs a line at the debug level, formatted like [`format!`].
+#[macro_export]
+macro_rules! debug {
+    ($($arg:tt)+) => { $crate::log::write($crate::log::Level::Debug, &::std::format!($($arg)+)) };
+}
+/// Logs a line at the info level, formatted like [`format!`].
+#[macro_export]
+macro_rules! info {
+    ($($arg:tt)+) => { $crate::log::write($crate::log::Level::Info, &::std::format!($($arg)+)) };
+}
+/// Logs a line at the warn level, formatted like [`format!`].
+#[macro_export]
+macro_rules! warn {
+    ($($arg:tt)+) => { $crate::log::write($crate::log::Level::Warn, &::std::format!($($arg)+)) };
+}
+/// Logs a line at the error level, formatted like [`format!`].
+#[macro_export]
+macro_rules! error {
+    ($($arg:tt)+) => { $crate::log::write($crate::log::Level::Error, &::std::format!($($arg)+)) };
+}
+
 // ------------------------------------------------------------------ plugins
 
 /// Implement this and export it with [`export_plugin!`].
@@ -824,6 +905,7 @@ pub mod __private {
         #[link(wasm_import_module = "forge")]
         unsafe extern "C" {
             pub fn error(msg: *const u8, len: usize);
+            pub fn log(level: i32, msg: *const u8, len: usize);
             pub fn result(data: *const u8, len: usize);
             pub fn subscribe(name: *const u8, len: usize, handler: i32) -> i32;
             pub fn unsubscribe(subscription: i32);

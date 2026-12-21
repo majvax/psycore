@@ -585,11 +585,12 @@ int32_t native_plugin::c_emit(void* ctx, const char* event, size_t len, const fo
         const std::string_view name = view(event, len);
         Events& events = c.plugin->host_.events();
         const int32_t id = events.find(name);
-        if (events.declaration(id) == nullptr) {
+        const Event* decl = events.declaration(id);
+        if (decl == nullptr) {
             code = FORGE_ERROR_NOT_FOUND;
             throw plugin_error(std::format("emit: unknown event '{}'", name));
         }
-        if (std::string why = check_emit(*c.plugin, name); !why.empty()) {
+        if (std::string why = check_emit(*c.plugin, *decl); !why.empty()) {
             code = FORGE_ERROR_DENIED;
             throw plugin_error(std::format("emit: {}", why));
         }

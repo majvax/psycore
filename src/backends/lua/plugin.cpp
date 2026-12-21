@@ -1176,7 +1176,7 @@ int events_emit(lua_State* L)
     if (decl == nullptr) {
         return raise_error(L, FORGE_ERROR_NOT_FOUND, std::format("forge.events.emit: unknown event '{}'", name));
     }
-    if (std::string why = check_emit(*s.plugin, name); !why.empty()) {
+    if (std::string why = check_emit(*s.plugin, *decl); !why.empty()) {
         return raise_error(L, FORGE_ERROR_DENIED, std::format("forge.events.emit: {}", why));
     }
     const std::string where = std::format("forge.events.emit '{}'", name);

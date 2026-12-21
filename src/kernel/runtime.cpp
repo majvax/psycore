@@ -371,16 +371,22 @@ struct Runtime::impl final : plugin_host {
     };
 
     // Declares the events `m` declares, for plugin `id`. Throws plugin_error
-    // (nothing declared then) if one is the host's or another plugin's, or
-    // has a type the host doesn't know.
+    // (nothing declared then) if one is another plugin's, the host's (unless
+    // the host lets plugins emit it, and the manifest gives it no other
+    // arguments), or has a type the host doesn't know.
     void declare_events(const std::string& id, const manifest& m)
     {
         std::vector<plugin_event*> declared;
         try {
             for (const manifest_event& e : m.integration.emit) {
                 if (const Event* host = registry_.find_event(e.name); host != nullptr) {
-                    throw plugin_error(std::format("plugin {} declares event {}, which is the host's (library {})", id,
-                                                   e.name, host->library));
+                    if (!host->plugins_emit) {
+                        throw plugin_error(std::format("plugin {} declares event {}, which is the host's (library "
+                                                       "{}), and plugins may not emit it",
+                                                       id, e.name, host->library));
+                    }
+                    check_host_event_args(id, e, *host);
+                    continue; // the host's declaration: nothing to declare
                 }
                 for (const plugin_event& other : plugin_events) {
                     if (other.live && other.event.name == e.name && other.owner != id) {
@@ -402,7 +408,7 @@ struct Runtime::impl final : plugin_host {
                 }
                 plugin_event& pe = plugin_events.emplace_back();
                 pe.types = std::move(types);
-                pe.event = Event{e.name, std::move(sig), id, pe.types.get(), {}, {}};
+                pe.event = Event{e.name, std::move(sig), id, pe.types.get(), {}, {}, true};
                 pe.owner = id;
                 if (!events_.declare(pe.event)) {
                     pe.live = false;
@@ -416,6 +422,25 @@ struct Runtime::impl final : plugin_host {
                 pe->live = false;
             }
             throw;
+        }
+    }
+
+    // A host's event a manifest lists to emit: with no arguments (the host's
+    // are used), or the same as the host's.
+    void check_host_event_args(const std::string& id, const manifest_event& e, const Event& host) const
+    {
+        if (e.args.empty()) {
+            return;
+        }
+        type_table types(registry_.types());
+        bool same = e.args.size() == host.signature.params.size();
+        for (size_t i = 0; same && i < e.args.size(); ++i) {
+            same = schema::parse_type(types, e.args[i].type) == host.signature.params[i];
+        }
+        if (!same) {
+            throw plugin_error(std::format("plugin {}: event {} is the host's: list it without arguments, or with "
+                                           "its own ({})",
+                                           id, e.name, host.signature.params.size()));
         }
     }
 

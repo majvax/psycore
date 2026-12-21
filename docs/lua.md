@@ -90,7 +90,15 @@ delivered at the host's next `Runtime::pump`.
 A plugin's own events are declared in its manifest
 (`integration.events.emit`), and a plugin with a manifest emits only those,
 and subscribes only to the events it lists (`integration.events.subscribe`):
-anything else raises `denied`.
+anything else raises `denied`. The host lets plugins emit some of its own
+events too, declared with `forge::plugins_emit`. A plugin emits one if it
+lists it in `integration.events.emit` without arguments (the host's are
+used), and holds the event's permissions:
+
+```toml
+[integration.events]
+emit = [{ name = "settings.show" }]
+```
 
 ## Services
 

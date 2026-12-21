@@ -48,6 +48,7 @@ type 1 `i32`, 2 `i64`, 3 `f64` (bits), 4 `bool`, 5 `str` (`ptr | len << 32`).
 | --- | --- | --- |
 | `error` | `(ptr, len)` | why the current hook, handler or task failed |
 | `result` | `(ptr, len)` | a task's result |
+| `log` | `(level i32, ptr, len)` | a line for the host's log, tagged with the plugin's id: `level` 0 trace, 1 debug, 2 info, 3 warn, 4 error (out of range: the nearest). From workers too. In Rust: `forge_sdk::log` and `forge_sdk::info!`... |
 | `subscribe` | `(name ptr, len, handler i32) -> i32` | from now on, event `name` goes to `forge_dispatch(handler, ...)`. The subscription's id, -1 if no such event is declared, or -2 if the plugin's manifest doesn't list it (`integration.events.subscribe`) |
 | `unsubscribe` | `(subscription i32)` | |
 | `emit` | `(name ptr, len, args ptr, len) -> i64` | posts event `name` to its subscribers (plugins and host), delivered at the host's next pump. A status, like a method's: `NOT_FOUND` for an undeclared event, `DENIED` for one the plugin's manifest doesn't declare, `INVALID_ARGUMENT` for arguments that don't fit its declaration |
@@ -73,8 +74,10 @@ Every event is declared, with a name (dotted identifiers:
 (the schema and the generated bindings list them), or by a plugin's manifest
 (`integration.events.emit`; in Rust, `forge_sdk::event!` writes its type). A
 plugin only subscribes to and emits declared events, with arguments of their
-types; one with a manifest emits only its own events, and subscribes only to
-those its manifest lists.
+types. One with a manifest subscribes only to those its manifest lists, and
+emits only those its manifest lists in `integration.events.emit`: its own,
+and the host's declared with `forge::plugins_emit` (listed without
+arguments, or with the host's), if it holds their permissions.
 
 An event's arguments, emitted or delivered, are encoded one after the other
 like a record's fields ([encoding.md](encoding.md)): `app.player_joined(player

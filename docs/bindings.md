@@ -78,7 +78,17 @@ its services (at any depth, and the namespace itself if it is a
 `FORGE_SERVICE`), then its events. A class is made from all the arguments
 if it can be, else from the first one it can be made from (as an lvalue: a
 `scores_service(app_state&)` refers to the host's), else by default; none of
-those fails to compile. With other arguments per service, bind them one by
+those fails to compile. An argument that is the class itself is bound as it
+is, never copied: the host and plugins call the same object, which stays the
+host's (it must outlive the runtime). `FORGE_BIND_ANNOTATED(r, objects...)`
+does the same for every annotated declaration of the translation unit:
+
+```cpp
+editor_t editor;                       // the application's own objects
+settings_t settings;
+runtime.registry().add_library("kiln", [&](forge::registrar& r) { FORGE_BIND_ANNOTATED(r, editor, settings); });
+// One by one: r.bind(editor) (named after the class) or r.bind("editor", editor).
+``` With other arguments per service, bind them one by
 one (`forge::bind<scores_service>(r, "scores", app)`), under the name the
 schema gives them. The schema is checked against the runtime's in
 `tests/core/describe_test.cpp`: `schema::of(registry)` after the host's own

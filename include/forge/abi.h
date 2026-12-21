@@ -119,12 +119,21 @@ enum {
     FORGE_METHOD_WORKER_ONLY = 2u,
 };
 
+/* Event flags (forge_registrar::add_event). */
+enum {
+    /* Plugins may emit it, though it is the host's (or a library's): those
+     * whose manifest lists it in integration.events.emit, and that hold its
+     * permissions. Without it, only the host and libraries send it. Hosts
+     * before this flag refuse the event. */
+    FORGE_EVENT_PLUGINS_EMIT = 1u,
+};
+
 typedef struct forge_signature {
     const uint32_t* params; /* a type reference per parameter */
     const char* const* param_names; /* for generated bindings; may be null */
     uint32_t param_count;
     uint32_t result; /* a type reference, or FORGE_TYPE_VOID */
-    uint32_t flags; /* FORGE_METHOD_* */
+    uint32_t flags; /* FORGE_METHOD_* for a method, FORGE_EVENT_* for an event */
     /* The permissions a plugin needs (all of them) to call the method, or to
      * get the event: full names ("user.write", "networking"), each declared
      * (forge_registrar::declare_permission) or one of the service's own

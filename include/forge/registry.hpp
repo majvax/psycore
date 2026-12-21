@@ -76,6 +76,9 @@ struct Event {
     // The permissions a plugin needs to get it (all of them), as Method's.
     std::vector<std::string> permissions;
     std::vector<uint32_t> permission_ids;
+    // Whether plugins may emit it: a plugin's own event, or one of the
+    // host's declared with forge::plugins_emit (FORGE_EVENT_PLUGINS_EMIT).
+    bool plugins_emit = false;
 };
 
 // A permission plugins may be granted: "networking" (declared by the host or

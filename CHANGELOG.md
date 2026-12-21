@@ -192,6 +192,24 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
   - `examples/imgui`: GLFW and OpenGL 3, a to-do list and an oscilloscope
     in Lua, with live reload. It also runs headless.
   - Built in the `modules` preset.
+- Services on objects the host owns: `registrar::bind(object)` and
+  `bind(name, object)` register them with every public method (by
+  reflection), without taking them, so the host and plugins call the same
+  object. In `add_library<^^ns>(args...)` and `forge::bind_library`, an
+  argument that is a service's own class is bound that way, before trying to
+  make one from the arguments. `FORGE_BIND_ANNOTATED(r, objects...)` takes
+  the objects too, so a header's annotated services and events register in
+  one call (#1).
+- Plugins emit the host's events it lets them: `forge::event{..., permission,
+  forge::plugins_emit}` (ABI: `FORGE_EVENT_PLUGINS_EMIT`, in the signature's
+  flags; older hosts refuse such an event). A plugin lists it in
+  `integration.events.emit` without arguments (or with the host's), and needs
+  the event's permissions to emit it. `check_emit(plugin, const Event&)` for
+  backends checks them; `Event::plugins_emit` (#1).
+- Logging from WebAssembly plugins: import `forge.log(level, ptr, len)`, to
+  the host's log sink, tagged with the plugin's id, from workers too. Rust:
+  `forge_sdk::log::{write, trace, debug, info, warn, error}` and macros
+  `forge_sdk::info!`... formatted like `format!` (#1).
 - `Events::broadcast` (and `broadcast_with`, typed): delivers an event to
   every subscriber, whatever each returns, with a callback after each one.
 - `FORGE_ANNOTATE(...)`: an annotation (`[[= ...]]`) that editors without

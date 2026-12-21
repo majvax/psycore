@@ -614,6 +614,17 @@ public:
         return service_ref<T>(r_, id, name);
     }
 
+    // Registers `object`, which stays the caller's, as service `name` (or
+    // named after its class: "editor_t" -> "editor"), with every public
+    // method of T, as forge::bind<T> does. The host calls into this object,
+    // never a copy, and never destroys it: it must outlive the library (for
+    // the host's own, the runtime). For objects the application makes and
+    // uses itself.
+    template <class T>
+    service_ref<T> bind(T& object);
+    template <class T>
+    service_ref<T> bind(std::string_view name, T& object);
+
     // Declares event `e` (its name and the types of its arguments): plugins
     // and the host can subscribe to it, and it can be sent. Throws if it is
     // invalid, or was declared with other types.
@@ -700,6 +711,14 @@ std::array<forge_value, sizeof...(A) + 1> event_values(std::array<std::string, s
 // a library, or the host application itself); Events::send(e, ...) to a
 // given runtime. Without a host (a bindings generator loading a library),
 // nothing is delivered.
+// Who sends an event: the host and libraries only (host), or plugins too
+// (plugins: forge::plugins_emit).
+enum class event_emit : uint8_t {
+    host,
+    plugins,
+};
+inline constexpr event_emit plugins_emit = event_emit::plugins;
+
 template <class... A>
 class event {
 public:
@@ -717,17 +736,22 @@ public:
     // `names` name the arguments in generated bindings (argN if empty).
     // `permission`: what a plugin must be granted to get it ("" for none);
     // declared, or one of a service of the same library's ("user.observe"
-    // for event user.changed).
-    constexpr explicit event(std::string_view name, names_type names = {}, std::string_view permission = {})
+    // for event user.changed). `emit`: forge::plugins_emit lets plugins send
+    // it too (those listing it in integration.events.emit, and holding
+    // `permission`); by default only the host and libraries do.
+    constexpr explicit event(std::string_view name, names_type names = {}, std::string_view permission = {},
+                             event_emit emit = event_emit::host)
         : name_(name)
         , names_(names)
         , permission_(permission)
+        , emit_(emit)
     {
     }
 
     [[nodiscard]] constexpr std::string_view name() const { return name_; }
     [[nodiscard]] constexpr const names_type& names() const { return names_; }
     [[nodiscard]] constexpr std::string_view permission() const { return permission_; }
+    [[nodiscard]] constexpr event_emit emit() const { return emit_; }
 
     // Whether anyone subscribed to it: skip building costly arguments.
     [[nodiscard]] bool wanted() const
@@ -771,6 +795,7 @@ private:
     std::string_view name_;
     names_type names_;
     std::string_view permission_;
+    event_emit emit_;
 };
 
 template <class... A>
@@ -798,12 +823,12 @@ void registrar::event(const forge::event<A...>& e)
                               ptrs.data(),
                               static_cast<uint32_t>(sizeof...(A)),
                               FORGE_TYPE_VOID,
-                              0,
+                              e.emit() == event_emit::plugins ? uint32_t{FORGE_EVENT_PLUGINS_EMIT} : 0u,
                               &perm,
                               permission.empty() ? 0u : 1u};
     if (r_->add_event(r_->host, name.c_str(), &sig) != 0) {
         throw std::runtime_error(
-            std::format("cannot declare event {} (invalid, or declared with other types or permissions)", name));
+            std::format("cannot declare event {} (invalid, or declared with other types, permissions or emitters)", name));
     }
 }
 
@@ -1242,7 +1267,39 @@ consteval size_t constructor_argument()
     return found;
 }
 
+// The index of the first of A... that is a T (not const): the service's own
+// object, bound as it is. sizeof...(A) if none.
+template <class T, class... A>
+consteval size_t object_argument()
+{
+    size_t i = 0;
+    size_t found = sizeof...(A);
+    ((found == sizeof...(A) && std::is_same_v<A, T> ? found = i : 0, ++i), ...);
+    return found;
+}
+
 } // namespace detail
+
+template <class T>
+service_ref<T> registrar::bind(std::string_view name, T& object)
+{
+    static_assert(std::is_class_v<T> && !std::is_const_v<T>, "registrar::bind(object): a non-const object of a class");
+    const std::string service_name(name);
+    // No deleter: the object is the caller's.
+    const int32_t id = r_->add_service(r_->host, service_name.c_str(), &object, [](void*) { });
+    if (id < 0) {
+        throw std::runtime_error(std::format("cannot register service {} (name taken or invalid)", name));
+    }
+    service_ref<T> svc(r_, id, name);
+    detail::add_reflected<^^T, T>(r_, id, svc.name());
+    return svc;
+}
+
+template <class T>
+service_ref<T> registrar::bind(T& object)
+{
+    return bind(detail::service_name(^^T), object);
+}
 
 // Registers service `name`, made of every public method of T (those declared
 // in T and those it inherits publicly, except FORGE_IGNORE ones), on a T made
@@ -1288,7 +1345,8 @@ void bind(registrar& r, std::string_view name = detail::service_name(Entity))
 
 namespace detail {
 
-// Binds annotated service `Entity` of a library: a class made from all of
+// Binds annotated service `Entity` of a library: the first of `args` that is
+// a T itself (bound as it is, still the caller's), else a T made from all of
 // `args` if it can be, else from the first it can be made from, else by
 // default.
 template <std::meta::info Entity, class... A>
@@ -1299,15 +1357,18 @@ void bind_library_service(registrar& r, A&... args)
     } else {
         using T = typename[:Entity:];
         constexpr std::string_view name = service_name(Entity);
+        constexpr size_t own = object_argument<T, A...>();
         constexpr size_t one = constructor_argument<T, A...>();
-        if constexpr (sizeof...(A) > 1 && std::is_constructible_v<T, A&...>) {
+        if constexpr (own < sizeof...(A)) {
+            r.bind(name, std::get<own>(std::tie(args...))); // the caller's object itself
+        } else if constexpr (sizeof...(A) > 1 && std::is_constructible_v<T, A&...>) {
             bind<T>(r, name, args...);
         } else if constexpr (one < sizeof...(A)) {
             bind<T>(r, name, std::get<one>(std::tie(args...)));
         } else {
             static_assert(std::is_default_constructible_v<T>,
-                          "forge::add_library<^^ns>: a service of the library can't be made from the arguments "
-                          "given, nor by default");
+                          "forge: an annotated service is not among the arguments given, can't be made from them, "
+                          "nor by default");
             bind<T>(r, name);
         }
     }
@@ -1317,10 +1378,11 @@ void bind_library_service(registrar& r, A&... args)
 
 // Registers library `Library` (^^ns, a namespace): its FORGE_PERMISSIONs,
 // then its FORGE_SERVICE classes and namespaces, at any depth (and ns itself
-// if it is one), then its FORGE_EVENTs. A class is made from all of `args`
-// if it can be, else from the first one it can be (as an lvalue: a T(state&)
-// refers to yours), else by default. Registry::add_library<^^ns>(args...)
-// calls it.
+// if it is one), then its FORGE_EVENTs. A class T is, in this order: the
+// first of `args` that is a T (that object itself, which stays yours: see
+// registrar::bind), a T made from all of `args`, a T made from the first one
+// it can be (as an lvalue: a T(state&) refers to yours), or a default T.
+// Registry::add_library<^^ns>(args...) calls it.
 template <std::meta::info Library, class... A>
 void bind_library(registrar& r, A&... args)
 {
@@ -1368,11 +1430,14 @@ void register_services(registrar& r)
 // Registers, with `registrar` (a forge::registrar&), every class and namespace
 // annotated FORGE_SERVICE declared before this point, in any namespace (but
 // std and forge), after declaring the FORGE_PERMISSION ones, and before the
-// FORGE_EVENT ones (the order their schema lists them in). For the host itself:
+// FORGE_EVENT ones (the order their schema lists them in). Each class is
+// bound as forge::bind_library does, from the objects given after the
+// registrar: one that is the service's class is bound itself, and stays
+// yours. For the host itself, on objects it owns:
 //
-//     registry.add_library("app", [](forge::registrar& r) { FORGE_BIND_ANNOTATED(r); });
+//     registry.add_library("app", [&](forge::registrar& r) { FORGE_BIND_ANNOTATED(r, editor, settings); });
 // (GCC 16 -Wshadow sees an expansion statement's variable as shadowing itself.)
-#define FORGE_BIND_ANNOTATED(registrar)                                                                                \
+#define FORGE_BIND_ANNOTATED(registrar, ...)                                                                           \
     do {                                                                                                               \
         _Pragma("GCC diagnostic push")                                                                                 \
             _Pragma("GCC diagnostic ignored \"-Wshadow\"") static constexpr auto forge_permissions_ =                  \
@@ -1385,7 +1450,7 @@ void register_services(registrar& r)
         }                                                                                                              \
         template for (constexpr std::meta::info forge_service_ : forge_annotated_)                                     \
         {                                                                                                              \
-            ::forge::bind<forge_service_>(registrar);                                                                  \
+            ::forge::detail::bind_library_service<forge_service_>(registrar __VA_OPT__(, ) __VA_ARGS__);               \
         }                                                                                                              \
         template for (constexpr std::meta::info forge_event_ : forge_events_)                                          \
         {                                                                                                              \
@@ -1416,7 +1481,7 @@ void register_services(registrar& r)
 #define FORGE_EVENT
 #define FORGE_PERMISSION
 #define FORGE_LIBRARY() extern "C" FORGE_EXPORT int32_t forge_library_init(const forge_registrar*);
-#define FORGE_BIND_ANNOTATED(registrar) static_cast<void>(registrar)
+#define FORGE_BIND_ANNOTATED(registrar, ...) static_cast<void>(registrar)
 
 namespace forge {
 // Declared only, so that calls still type-check (^^ns cannot be parsed).

@@ -1383,6 +1383,130 @@ TEST_CASE("permissions: a service reads the arguments the caller's manifest give
     CHECK(runtime.call("com.example.visitor", "check") == 0);
 }
 
+namespace {
+
+// Events of the host's that plugins may emit (forge::plugins_emit): one for
+// any plugin listing it, one needing a permission too.
+inline constexpr forge::event<std::string_view> settings_show{"settings.show", {"section"}, {}, forge::plugins_emit};
+inline constexpr forge::event<int64_t> settings_reset{"settings.reset", {"n"}, "settings.write", forge::plugins_emit};
+
+forge::manifest emitter(std::string id, std::vector<forge::manifest_event> emit, std::vector<std::string> required = {})
+{
+    forge::manifest m = vault_fixture::manifest(std::move(id), std::move(required));
+    m.integration.services = {};
+    m.integration.emit = std::move(emit);
+    return m;
+}
+
+constexpr std::string_view emitter_plugin = R"lua(
+    return {
+        show = function() forge.events.emit("settings.show", "vim") return 0 end,
+        reset = function() forge.events.emit("settings.reset", 3) return 0 end,
+        ping = function() forge.events.emit("t.ping", 1, "x") return 0 end,
+    }
+)lua";
+
+} // namespace
+
+TEST_CASE("events: plugins emit the host's events it lets them, holding their permissions")
+{
+    forge::Runtime runtime(vault_fixture::silent(lua_fixture::quiet()));
+    runtime.registry().declare_permission("settings.write", "Change the settings");
+    runtime.registry().add_library("settings", [](forge::registrar& r) {
+        r.event(settings_show);
+        r.event(settings_reset);
+        r.event(ping); // the host's only
+    });
+    std::vector<std::string> heard;
+    auto show = runtime.events().subscribe(settings_show, [&](std::string_view s) { heard.emplace_back(s); });
+    auto reset = runtime.events().subscribe(settings_reset, [&](int64_t n) { heard.push_back(std::to_string(n)); });
+
+    // Listed without arguments (the host's), or with the host's own.
+    runtime.load_plugin(emitter("com.example.packages", {{"settings.show", {}}, {"settings.reset", {}}}),
+                        emitter_plugin);
+    runtime.load_plugin(emitter("com.example.admin", {{"settings.show", {{"section", "str"}}}, {"settings.reset", {}}},
+                                {"settings.write"}),
+                        emitter_plugin);
+    runtime.load_plugin(emitter("com.example.quiet", {}), emitter_plugin);
+    runtime.start();
+
+    CHECK(runtime.call("com.example.packages", "show") == 0);
+    CHECK(runtime.call("com.example.admin", "show") == 0);
+    CHECK(runtime.call("com.example.admin", "reset") == 0);
+    runtime.pump();
+    CHECK(heard == std::vector<std::string>{"vim", "vim", "3"});
+
+    const auto failure = [&](std::string_view plugin, std::string_view hook) {
+        try {
+            static_cast<void>(runtime.call(plugin, hook));
+        } catch (const forge::plugin_error& e) {
+            return std::string(e.what());
+        }
+        return std::string();
+    };
+    CHECK(failure("com.example.packages", "reset")
+              .contains("event settings.reset needs permission settings.write, which plugin com.example.packages "
+                        "doesn't hold"));
+    CHECK(failure("com.example.quiet", "show").contains("does not declare event settings.show"));
+
+    // Other arguments than the host's, or one it doesn't let plugins emit: refused at load.
+    CHECK_THROWS_WITH_AS(runtime.load_plugin(emitter("com.example.wrong", {{"settings.show", {{"n", "i64"}}}}),
+                                             emitter_plugin),
+                         doctest::Contains("list it without arguments"), forge::plugin_error);
+    CHECK_THROWS_WITH_AS(runtime.load_plugin(emitter("com.example.spoof", {{"t.ping", {}}}), emitter_plugin),
+                         doctest::Contains("plugins may not emit it"), forge::plugin_error);
+}
+
+namespace [[= forge::library("ledger")]] ledger {
+
+// The application's own object: plugins call into it, and so does the host.
+class FORGE_SERVICE tally_t {
+public:
+    explicit tally_t(int* destroyed) : destroyed_(destroyed) { }
+    tally_t(const tally_t&) = default;
+    tally_t& operator=(const tally_t&) = delete;
+    ~tally_t() { ++*destroyed_; }
+
+    void add(int64_t n) { total_ += n; }
+    [[nodiscard]] int64_t total() const { return total_; }
+
+private:
+    int* destroyed_;
+    int64_t total_ = 0;
+};
+
+} // namespace ledger
+
+TEST_CASE("services: an object the host owns is bound as it is, never copied nor destroyed")
+{
+    int destroyed = 0;
+    {
+        ledger::tally_t mine(&destroyed);
+        ledger::tally_t annotated(&destroyed);
+        {
+            forge::Runtime runtime(vault_fixture::silent(lua_fixture::quiet()));
+            runtime.registry().add_library("app", [&](forge::registrar& r) { r.bind("mine", mine); });
+            // add_library<^^ns>(object): a T among the arguments is the service itself, though T is copyable.
+            runtime.registry().add_library<^^ledger>(annotated);
+            runtime.load_plugin("lua", "counter", R"lua(
+                return { count = function()
+                    forge.service.mine.add(2)
+                    forge.service.tally.add(5)
+                    return forge.service.mine.total() + forge.service.tally.total()
+                end }
+            )lua");
+            runtime.start();
+            CHECK(runtime.call("counter", "count") == 7);
+            mine.add(10); // the host's calls and the plugin's reach the same object
+            CHECK(runtime.call("counter", "count") == 24);
+        }
+        CHECK(destroyed == 0); // the runtime is gone, the objects are not
+        CHECK(mine.total() == 14);
+        CHECK(annotated.total() == 10);
+    }
+    CHECK(destroyed == 2);
+}
+
 #else
 
 TEST_CASE("lua: unavailable in this build")

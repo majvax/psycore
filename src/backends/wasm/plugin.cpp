@@ -5,6 +5,7 @@
 
 #include "kernel/log_util.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <climits>
@@ -370,6 +371,14 @@ void wasm_plugin::define_imports(Linker& linker, bool worker)
     expect(linker.func_wrap("forge", "error", [=](Caller caller, int32_t ptr, int32_t len) {
         return trapping([&] { guest_of(caller.context()).error = text(caller, ptr, len); });
     }));
+    // A line for the host's log, tagged with the plugin's name: `level` 0
+    // trace, 1 debug, 2 info, 3 warn, 4 error (more: error). Workers too.
+    expect(linker.func_wrap("forge", "log", [=, this](Caller caller, int32_t level, int32_t ptr, int32_t len) {
+        return trapping([&] {
+            const auto l = static_cast<log_level>(std::clamp(level, 0, 4));
+            log(host_.log(), l, "Plugin {}: {}", name(), text(caller, ptr, len));
+        });
+    }));
     expect(linker.func_wrap("forge", "result", [=](Caller caller, int32_t ptr, int32_t len) {
         return trapping([&] { guest_of(caller.context()).result = text(caller, ptr, len); });
     }));
@@ -411,7 +420,7 @@ void wasm_plugin::define_imports(Linker& linker, bool worker)
                     status = error_status(mem, FORGE_ERROR_NOT_FOUND, std::format("unknown event '{}'", event));
                     return;
                 }
-                if (std::string why = check_emit(*this, event); !why.empty()) {
+                if (std::string why = check_emit(*this, *decl); !why.empty()) {
                     status = error_status(mem, FORGE_ERROR_DENIED, why);
                     return;
                 }

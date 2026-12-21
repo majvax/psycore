@@ -12,6 +12,7 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -426,6 +427,36 @@ TEST_CASE("a plugin is never re-entered")
         (i64.ne (call $reenter (i32.const 0)) (i64.const 0)))
       (func (export "forge_ping") (result i32) (i32.const 5))))wat"));
     CHECK(f.runtime.call("re", "go") == 1);
+}
+
+TEST_CASE("forge.log goes to the host's log, tagged with the plugin")
+{
+    std::vector<std::pair<forge::log_level, std::string>> lines;
+    forge::Config config;
+    config.log = [&](forge::log_level l, std::string_view m) {
+        if (m.contains("Plugin logger")) {
+            lines.emplace_back(l, m);
+        }
+    };
+    fixture f(config);
+    f.runtime.load_plugin("wasm", "logger", plugin(R"wat(
+      (data (i32.const 0) "hello")
+      (data (i32.const 8) "careful")
+      (func (export "forge_say") (result i32)
+        (call $log (i32.const 2) (i32.const 0) (i32.const 5))
+        (call $log (i32.const 3) (i32.const 8) (i32.const 7))
+        (call $log (i32.const 99) (i32.const 0) (i32.const 5)) ;; past error: error
+        (i32.const 0))
+    )wat",
+                                                   R"wat(
+      (import "forge" "log" (func $log (param i32 i32 i32)))
+    )wat"));
+    f.runtime.start();
+    CHECK(f.runtime.call("logger", "say") == 0);
+    REQUIRE(lines.size() == 3);
+    CHECK(lines[0] == std::pair{forge::log_level::info, std::string("Plugin logger: hello")});
+    CHECK(lines[1] == std::pair{forge::log_level::warn, std::string("Plugin logger: careful")});
+    CHECK(lines[2].first == forge::log_level::error);
 }
 
 TEST_CASE("tasks run in their own instance, with only any-thread services")

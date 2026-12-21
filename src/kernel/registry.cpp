@@ -459,7 +459,7 @@ int32_t Registry::add_event(void* host, const char* name, const forge_signature*
         return reject("invalid name (segments of [A-Za-z_][A-Za-z0-9_]* joined by dots)");
     }
     if (sig->param_count > 64 || (sig->param_count > 0 && sig->params == nullptr) || sig->result != FORGE_TYPE_VOID
-        || sig->flags != 0) {
+        || (sig->flags & ~uint32_t{FORGE_EVENT_PLUGINS_EMIT}) != 0) {
         return reject("invalid parameters");
     }
     Signature signature;
@@ -486,15 +486,18 @@ int32_t Registry::add_event(void* host, const char* name, const forge_signature*
     if (std::string why = self.use_permissions(*sig, owner, permissions, permission_ids); !why.empty()) {
         return reject(why);
     }
+    const bool by_plugins = (sig->flags & FORGE_EVENT_PLUGINS_EMIT) != 0;
     if (const Event* other = self.find_event(name)) {
         // The same event from another library: fine if it carries the same values.
-        if (other->signature.params != signature.params || other->permissions != permissions) {
-            return reject(std::format("declared by library {} with other types or permissions", other->library));
+        if (other->signature.params != signature.params || other->permissions != permissions
+            || other->plugins_emit != by_plugins) {
+            return reject(
+                std::format("declared by library {} with other types, permissions or emitters", other->library));
         }
         return 0;
     }
     self.events_list_.push_back({name, std::move(signature), self.current_library_, &self.types_,
-                                 std::move(permissions), std::move(permission_ids)});
+                                 std::move(permissions), std::move(permission_ids), by_plugins});
     if (self.declare_to_ != nullptr && !self.declare_to_->declare(self.events_list_.back())) {
         self.events_list_.pop_back();
         return reject("refused by the runtime's events");

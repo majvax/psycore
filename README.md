@@ -83,7 +83,9 @@ return plugin
   registers a namespace as a library: its `FORGE_SERVICE` classes and
   namespaces, events and permissions, the classes made from `args`. Or one at
   a time: `forge::bind<T>(r, "name", args...)` binds a class,
-  `forge::bind<^^ns>(r)` a namespace, and annotations do the rest:
+  `forge::bind<^^ns>(r)` a namespace, `r.bind(object)` an object the host
+  keeps (an argument of `add_library` that is a service's class is bound
+  that way too), and annotations do the rest:
   `struct FORGE_SERVICE logger_t {...}`, `FORGE_ANY_THREAD`, `FORGE_IGNORE`. The
   registrar also takes methods one by one, when you want other names.
 - **Services where you want them.** In your own application, or in

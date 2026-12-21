@@ -29,6 +29,24 @@ std::string check_emit(const plugin& p, std::string_view event)
     return std::format("plugin {} does not declare event {} (integration.events.emit)", p.name(), event);
 }
 
+std::string check_emit(const plugin& p, const Event& event)
+{
+    if (p.manifest() == nullptr) {
+        return {}; // trusted: no manifest to go by
+    }
+    if (std::string why = check_emit(p, event.name); !why.empty()) {
+        return why;
+    }
+    if (!event.plugins_emit) {
+        return std::format("event {} is the host's (library {}): plugins may not emit it", event.name, event.library);
+    }
+    if (const int32_t i = p.lacking(event.permission_ids); i >= 0) {
+        return std::format("event {} needs permission {}, which plugin {} doesn't hold", event.name,
+                           event.permissions[static_cast<size_t>(i)], p.name());
+    }
+    return {};
+}
+
 std::string check_subscribe(const plugin& p, const Event& event)
 {
     const manifest* m = p.manifest();
