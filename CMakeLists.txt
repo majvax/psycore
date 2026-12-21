@@ -119,6 +119,10 @@ if(FORGE_BUILD_RUNTIME)
         target_include_directories(forge SYSTEM PRIVATE "$<BUILD_INTERFACE:${FORGE_MONOCYPHER_INCLUDE_DIR}>")
         set_property(SOURCE src/kernel/signing.cpp TARGET_DIRECTORY forge APPEND PROPERTY
                      COMPILE_DEFINITIONS "MONOCYPHER_CPP_NAMESPACE=forge_monocypher")
+        if(WIN32)
+            # BCryptGenRandom (signing.cpp).
+            target_link_libraries(forge PRIVATE bcrypt)
+        endif()
     endif()
     if(FORGE_MODULE_HTTP)
         include("${PROJECT_SOURCE_DIR}/cmake/build/http.cmake")

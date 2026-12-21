@@ -26,9 +26,11 @@
 #include "optional/monocypher-ed25519.h"
 
 #if defined(_WIN32)
-#include <bcrypt.h>
+// windows.h first: bcrypt.h needs its types (bcrypt is linked in CMake).
+// clang-format off
 #include <windows.h>
-#pragma comment(lib, "bcrypt")
+#include <bcrypt.h>
+// clang-format on
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 #include <stdlib.h>
 #else

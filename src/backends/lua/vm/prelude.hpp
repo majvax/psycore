@@ -18,7 +18,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-
 #include <ctype.h>
 #include <errno.h>
 #include <float.h>

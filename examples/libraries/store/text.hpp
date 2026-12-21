@@ -14,4 +14,4 @@ std::string upper(std::string_view s);
 std::string repeat(std::string_view s, int32_t times); // fails if times < 0
 int64_t words(std::string_view s);
 
-} // namespace FORGE_SERVICE FORGE_ANY_THREAD text
+} // namespace FORGE_SERVICEFORGE_ANY_THREAD text

@@ -6,19 +6,17 @@
 // call against it before ImGui sees it: a call ImGui would assert on fails
 // for the plugin instead. After a plugin's turn, what it left open is closed
 // in order, and ImGui's own recovery checks nothing is left over.
-#include <forge/modules/imgui.hpp>
-
 #include <forge/error.hpp>
+#include <forge/modules/imgui.hpp>
 #include <forge/registry.hpp>
-
-#include <imgui.h>
-#include <imgui_internal.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <imgui.h>
+#include <imgui_internal.h>
 #include <limits>
 #include <optional>
 #include <ranges>
@@ -207,8 +205,8 @@ public:
     std::string text(std::string_view s, std::string_view what) const
     {
         if (s.size() > opts.max_text_bytes) {
-            fail(errc::invalid_argument, std::format("{}: a text of {} bytes (at most {})", what, s.size(),
-                                                     opts.max_text_bytes));
+            fail(errc::invalid_argument,
+                 std::format("{}: a text of {} bytes (at most {})", what, s.size(), opts.max_text_bytes));
         }
         return std::string(s);
     }
@@ -250,8 +248,8 @@ public:
     {
         const auto [it, added] = tables_.try_emplace(id, columns);
         if (!added && it->second != columns) {
-            fail(errc::invalid_argument, std::format("{}: this table had {} columns earlier this frame", what,
-                                                     it->second));
+            fail(errc::invalid_argument,
+                 std::format("{}: this table had {} columns earlier this frame", what, it->second));
         }
     }
 
@@ -376,8 +374,7 @@ constexpr flag table_flags[] = {
     {"sizing_fixed", ImGuiTableFlags_SizingFixedFit, false},
 };
 
-int parse_flags(std::span<const flag> known, const std::vector<std::string>& given, bool overlay,
-                std::string_view what)
+int parse_flags(std::span<const flag> known, const std::vector<std::string>& given, bool overlay, std::string_view what)
 {
     int out = 0;
     for (const std::string& name : given) {
@@ -519,7 +516,8 @@ bool gui_service::begin_child(std::string_view id, double width, double height, 
     const std::string label = s_.text(id, what);
     const ImVec2 size{detail::number(width, what, "width"), detail::number(height, what, "height")};
     s_.reserve(what);
-    const bool visible = ImGui::BeginChild(label.c_str(), size, border ? ImGuiChildFlags_Borders : ImGuiChildFlags_None);
+    const bool visible =
+        ImGui::BeginChild(label.c_str(), size, border ? ImGuiChildFlags_Borders : ImGuiChildFlags_None);
     s_.push({.k = kind::child, .owner = std::string(c)});
     return visible;
 }
@@ -586,8 +584,8 @@ void gui_service::dummy(double width, double height)
 {
     constexpr std::string_view what = "gui.dummy";
     s_.widget(what, false);
-    ImGui::Dummy({std::max(0.0F, detail::number(width, what, "width")),
-                  std::max(0.0F, detail::number(height, what, "height"))});
+    ImGui::Dummy(
+        {std::max(0.0F, detail::number(width, what, "width")), std::max(0.0F, detail::number(height, what, "height"))});
 }
 
 void gui_service::begin_group()
@@ -803,8 +801,7 @@ std::string gui_service::input_text(std::string_view label, std::string_view val
     return detail::edit_text(s_, l, value, &h, nullptr, what);
 }
 
-std::string gui_service::input_multiline(std::string_view label, std::string_view value, double width,
-                                         double height)
+std::string gui_service::input_multiline(std::string_view label, std::string_view value, double width, double height)
 {
     constexpr std::string_view what = "gui.input_multiline";
     s_.widget(what);
@@ -1095,8 +1092,9 @@ bool gui_service::begin_modal(std::string_view title)
     if (!ImGui::BeginPopupModal(name.c_str(), &open, ImGuiWindowFlags_AlwaysAutoResize)) {
         return false;
     }
-    if (!open || (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)
-                  && ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
+    if (!open
+        || (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)
+            && ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
         ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
         return false;
@@ -1163,7 +1161,9 @@ gui_vec2 gui_service::begin_overlay()
     const std::string_view c = s_.caller(what);
     s_.reserve(what);
     ImGuiViewport* viewport = ImGui::GetMainViewport();
-    s_.push({.k = kind::overlay, .owner = std::string(c), .draw = ImGui::GetForegroundDrawList(viewport),
+    s_.push({.k = kind::overlay,
+             .owner = std::string(c),
+             .draw = ImGui::GetForegroundDrawList(viewport),
              .origin = viewport->Pos});
     return {.x = static_cast<double>(viewport->Size.x), .y = static_cast<double>(viewport->Size.y)};
 }
@@ -1182,7 +1182,8 @@ void gui_service::draw_line(double x1, double y1, double x2, double y2, int64_t 
                     th > 0 ? th : 1.0F);
 }
 
-void gui_service::draw_rect(double x1, double y1, double x2, double y2, int64_t color, double rounding, double thickness)
+void gui_service::draw_rect(double x1, double y1, double x2, double y2, int64_t color, double rounding,
+                            double thickness)
 {
     constexpr std::string_view what = "gui.draw_rect";
     const detail::scope& t = detail::shape_target(s_, 1, what);
@@ -1214,7 +1215,7 @@ void gui_service::draw_circle(double x, double y, double radius, int64_t color, 
 }
 
 void gui_service::draw_triangle(double x1, double y1, double x2, double y2, double x3, double y3, int64_t color,
-                            double thickness)
+                                double thickness)
 {
     constexpr std::string_view what = "gui.draw_triangle";
     const detail::scope& t = detail::shape_target(s_, 1, what);

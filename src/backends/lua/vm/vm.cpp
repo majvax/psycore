@@ -29,7 +29,8 @@ namespace forge::lua {
 #define LUAI_DDEC(def) /* empty */
 #define LUAI_DDEF static
 
-// The core, in onelua.c's order.
+// The core, in onelua.c's order (not sorted).
+// clang-format off
 #include <lzio.c>
 #include <lctype.c>
 #include <lopcodes.c>
@@ -50,6 +51,7 @@ namespace forge::lua {
 #include <ldo.c>
 #include <lvm.c>
 #include <lapi.c>
+// clang-format on
 
 // The auxiliary library, and the safe standard libraries.
 #include <lauxlib.c>
