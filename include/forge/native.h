@@ -136,8 +136,8 @@ typedef struct forge_plugin {
     int32_t (*on_event)(void* instance, int32_t subscription, const forge_value* args, size_t count);
     /* Runs task `task` on a worker thread, through that worker's `host`:
      * concurrently with the main instance and with other workers. */
-    void (*run_task)(void* instance, const forge_plugin_host* host, const char* task, size_t task_len,
-                     const char* args, size_t args_len, forge_task_out* out);
+    void (*run_task)(void* instance, const forge_plugin_host* host, const char* task, size_t task_len, const char* args,
+                     size_t args_len, forge_task_out* out);
     /* How task `task` (an id spawn returned) ended. */
     void (*complete)(void* instance, int64_t task, const forge_task_result* result);
     /* The answer to permission request `request`. */

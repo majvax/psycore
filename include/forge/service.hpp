@@ -827,8 +827,8 @@ void registrar::event(const forge::event<A...>& e)
                               &perm,
                               permission.empty() ? 0u : 1u};
     if (r_->add_event(r_->host, name.c_str(), &sig) != 0) {
-        throw std::runtime_error(
-            std::format("cannot declare event {} (invalid, or declared with other types, permissions or emitters)", name));
+        throw std::runtime_error(std::format(
+            "cannot declare event {} (invalid, or declared with other types, permissions or emitters)", name));
     }
 }
 

@@ -1450,14 +1450,14 @@ TEST_CASE("events: plugins emit the host's events it lets them, holding their pe
     CHECK(failure("com.example.quiet", "show").contains("does not declare event settings.show"));
 
     // Other arguments than the host's, or one it doesn't let plugins emit: refused at load.
-    CHECK_THROWS_WITH_AS(runtime.load_plugin(emitter("com.example.wrong", {{"settings.show", {{"n", "i64"}}}}),
-                                             emitter_plugin),
-                         doctest::Contains("list it without arguments"), forge::plugin_error);
+    CHECK_THROWS_WITH_AS(
+        runtime.load_plugin(emitter("com.example.wrong", {{"settings.show", {{"n", "i64"}}}}), emitter_plugin),
+        doctest::Contains("list it without arguments"), forge::plugin_error);
     CHECK_THROWS_WITH_AS(runtime.load_plugin(emitter("com.example.spoof", {{"t.ping", {}}}), emitter_plugin),
                          doctest::Contains("plugins may not emit it"), forge::plugin_error);
 }
 
-namespace [[= forge::library("ledger")]] ledger {
+namespace[[= forge::library("ledger")]] ledger {
 
 // The application's own object: plugins call into it, and so does the host.
 class FORGE_SERVICE tally_t {

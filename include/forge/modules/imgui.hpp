@@ -306,6 +306,8 @@ private:
     std::unique_ptr<detail::state> state_;
 };
 
+// clang-format off: its namespace-comment fixer misreads FORGE_ANNOTATE(...).
 } // namespace imgui
+// clang-format on
 
 } // namespace forge::modules

@@ -10,10 +10,11 @@
 
 namespace forge::lua {
 // NOLINTBEGIN
+// clang-format off: lua.h first, as Lua's own sources do
 #include <lua.h>
-
 #include <lauxlib.h>
 #include <lualib.h>
+// clang-format on
 // NOLINTEND
 
 // Charges the current call's budget for a step of the pattern matcher; raises

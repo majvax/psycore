@@ -9,11 +9,11 @@
 #include <forge/runtime.hpp>
 
 #include <doctest/doctest.h>
-#include <imgui.h>
-#include <imgui_internal.h>
 
 #include <algorithm>
 #include <functional>
+#include <imgui.h>
+#include <imgui_internal.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -82,9 +82,7 @@ struct world {
     gui::context ui;
     forge::Runtime runtime;
 
-    explicit world(const std::vector<plugin_source>& plugins, const gui::options& o = {})
-        : ui(o)
-        , runtime(config())
+    explicit world(const std::vector<plugin_source>& plugins, const gui::options& o = {}) : ui(o), runtime(config())
     {
         ui.bind(runtime.registry());
         runtime.registry().add_library("probe", [&](forge::registrar& r) {
@@ -127,7 +125,8 @@ std::string on_frame(std::string_view body)
         end
         forge.events.on("gui.frame", function(dt)
             frames = frames + 1
-            )lua") + std::string(body) + R"lua(
+            )lua")
+           + std::string(body) + R"lua(
         end)
         return {}
     )lua";

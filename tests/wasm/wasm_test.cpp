@@ -439,7 +439,8 @@ TEST_CASE("forge.log goes to the host's log, tagged with the plugin")
         }
     };
     fixture f(config);
-    f.runtime.load_plugin("wasm", "logger", plugin(R"wat(
+    f.runtime.load_plugin("wasm", "logger",
+                          plugin(R"wat(
       (data (i32.const 0) "hello")
       (data (i32.const 8) "careful")
       (func (export "forge_say") (result i32)
@@ -448,7 +449,7 @@ TEST_CASE("forge.log goes to the host's log, tagged with the plugin")
         (call $log (i32.const 99) (i32.const 0) (i32.const 5)) ;; past error: error
         (i32.const 0))
     )wat",
-                                                   R"wat(
+                                 R"wat(
       (import "forge" "log" (func $log (param i32 i32 i32)))
     )wat"));
     f.runtime.start();
