@@ -904,7 +904,8 @@ Each phase ends green on CI (all presets, sanitizers), with docs and examples
 updated. Pre-1.0, so each phase may break the API. Breaks are listed in
 CHANGELOG.md.
 
-**Phase 0: Groundwork**
+**Phase 0: Groundwork** (done. The decision records are in docs/adr/, one
+per row of §15)
 - Commit the current `forge-library` restructuring.
 - Add `CHANGELOG.md` and short ADR files (`docs/adr/`) for the decisions in
   §15.
@@ -1004,7 +1005,7 @@ through glaze's `stream_request_v2`, the only public call that takes any
 method and can be cut off at a deadline. Plain http connects to the checked
 address with the name in `Host`, which closes the rebinding gap there; https
 keeps it, documented in docs/http.md and tested where it can be. The
-upstream glaze issue is not opened yet: that is for the maintainers to do.
+upstream glaze issue was dropped: the gap stays documented (docs/adr/0012).
 See CHANGELOG.md)
 - `FORGE_MODULE_HTTP`: the `net.http` service over `glz::http_client`
   (asio, OpenSSL), async through tasks.
@@ -1054,6 +1055,8 @@ storage module, possibly a UI module (ImGui), and possibly Python on wasm.
 ---
 
 ## 15. Decisions (2026-12-17)
+
+Each is explained, with its context and costs, in [docs/adr/](docs/adr/README.md).
 
 | Topic | Decision |
 | --- | --- |
