@@ -94,6 +94,20 @@ struct package_manifest {
     std::string sha512; // of its bytes, if this build hashes (FORGE_SIGNING)
 };
 
+// The manifest `bytes` of the package at `package`.
+package_manifest parse_package_manifest(std::span<const uint8_t> bytes, manifest_format format,
+                                        const std::filesystem::path& package)
+{
+    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    const std::string source = (package.filename() / manifest_file_name(format)).generic_string();
+    try {
+        return {read_manifest(text, format, source), std::string(manifest_file_name(format)),
+                signing_supported() ? sha512_hex(bytes) : std::string()};
+    } catch (const manifest_error& e) {
+        throw plugin_error(e.what());
+    }
+}
+
 // The manifest of package `dir`: exactly one of forge.toml, forge.json, forge.yaml.
 package_manifest read_package_manifest(const std::filesystem::path& dir)
 {
@@ -119,14 +133,42 @@ package_manifest read_package_manifest(const std::filesystem::path& dir)
         throw plugin_error(std::format("{} is not a regular file", path.string()));
     }
     const auto bytes = read_file(path, max_manifest_bytes);
-    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    const std::string source = (dir.filename() / manifest_file_name(*found)).generic_string();
-    try {
-        return {read_manifest(text, *found, source), std::string(manifest_file_name(*found)),
-                signing_supported() ? sha512_hex(bytes) : std::string()};
-    } catch (const manifest_error& e) {
-        throw plugin_error(e.what());
+    return parse_package_manifest(bytes, *found, dir);
+}
+
+// The file `path` of an archive's `files` (null if none).
+const package_file* find_file(const std::vector<package_file>& files, std::string_view path)
+{
+    const auto it = std::ranges::find(files, path, &package_file::path);
+    return it == files.end() ? nullptr : &*it;
+}
+
+// The manifest of the package whose files these are, from the archive `path`.
+package_manifest read_package_manifest(const std::vector<package_file>& files, const std::filesystem::path& path)
+{
+    const package_file* found = nullptr;
+    manifest_format found_format{};
+    for (auto format : {manifest_format::toml, manifest_format::json, manifest_format::yaml}) {
+        const package_file* f = find_file(files, manifest_file_name(format));
+        if (f == nullptr) {
+            continue;
+        }
+        if (found != nullptr) {
+            throw plugin_error(std::format("package {} has both {} and {}: a package has one manifest", path.string(),
+                                           found->path, f->path));
+        }
+        found = f;
+        found_format = format;
     }
+    if (found == nullptr) {
+        throw plugin_error(
+            std::format("{} is not a package: it has no forge.toml (or forge.json, forge.yaml)", path.string()));
+    }
+    if (found->bytes.size() > max_manifest_bytes) {
+        throw plugin_error(std::format("{}: {} is {} bytes, more than the limit ({})", path.string(), found->path,
+                                       found->bytes.size(), max_manifest_bytes));
+    }
+    return parse_package_manifest(found->bytes, found_format, path);
 }
 
 // Why `m` is not for this Forge or host API ("" if it is).
@@ -345,6 +387,12 @@ struct Runtime::impl final : plugin_host {
     {
         auto it = std::ranges::find_if(backends, [&](const auto& b) { return b->extension() == extension; });
         return it == backends.end() ? nullptr : it->get();
+    }
+
+    // Whether `path` is named as a package archive.
+    [[nodiscard]] bool is_archive(const std::filesystem::path& path) const
+    {
+        return !cfg.archive_extension.empty() && path.extension() == cfg.archive_extension;
     }
 
     [[nodiscard]] std::string extensions() const
@@ -724,7 +772,7 @@ struct Runtime::impl final : plugin_host {
     }
 
     // What `path` is, without running anything: a package (a directory
-    // with a manifest) or, in development mode, a plugin file; resolved if
+    // with a manifest, or an archive of one) or, in development mode, a plugin file; resolved if
     // it can be loaded, rejected (and why) if not.
     [[nodiscard]] plugin_info inspect(const std::filesystem::path& path)
     {
@@ -758,6 +806,35 @@ struct Runtime::impl final : plugin_host {
             info.manifest = std::make_shared<const manifest>(std::move(pm.m));
             if (std::string why = refused_signature(info.id, *info.manifest, info.signature); !why.empty()) {
                 return reject(std::move(why));
+            }
+        } else if (is_archive(path)) {
+            // Read once: the manifest, the signature and the code are all of
+            // these bytes, whatever happens to the file.
+            try {
+                std::vector<package_file> files =
+                    read_archive(read_file(path, cfg.limits.max_archive_bytes), cfg.limits.max_archive_bytes);
+                package_manifest pm = read_package_manifest(files, path);
+                info.id = pm.m.plugin.id;
+                info.type = pm.m.runtime.type;
+                info.signature = verify_package(files, cfg.trust);
+                info.manifest = std::make_shared<const manifest>(std::move(pm.m));
+                const std::string main_path =
+                    std::filesystem::path(info.manifest->runtime.entrypoint).lexically_normal().generic_string();
+                const auto main_file = std::ranges::find(files, main_path, &package_file::path);
+                if (main_file != files.end()) {
+                    info.code = std::make_shared<const std::vector<uint8_t>>(std::move(main_file->bytes));
+                }
+            } catch (const archive_error& e) {
+                return reject(std::format("{}: {}", path.string(), e.what()));
+            } catch (const std::exception& e) {
+                return reject(e.what());
+            }
+            if (std::string why = refused_signature(info.id, *info.manifest, info.signature); !why.empty()) {
+                return reject(std::move(why));
+            }
+            if (!info.code) {
+                return reject(std::format("plugin {}: its entrypoint {} is not a file in its package", info.id,
+                                          info.manifest->runtime.entrypoint));
             }
         } else {
             const backend* b = backend_of_extension(path.extension().string());
@@ -897,6 +974,10 @@ struct Runtime::impl final : plugin_host {
             load(*b, info.id, nullptr, bytes, info.path, true);
             return;
         }
+        if (info.code) {
+            load(*b, info.id, info.manifest, *info.code, info.path, true, info.signature);
+            return;
+        }
         // The entrypoint: a regular file, inside the package (no symbolic
         // link out of it).
         const std::filesystem::path& dir = info.path;
@@ -952,6 +1033,8 @@ struct Runtime::impl final : plugin_host {
                 if (has_manifest(item.path())) {
                     packages.push_back(item.path());
                 }
+            } else if (item.is_regular_file(e) && is_archive(item.path())) {
+                packages.push_back(item.path());
             } else if (item.is_regular_file(e) && backend_of_extension(item.path().extension().string()) != nullptr) {
                 files.push_back(item.path());
             }
@@ -1319,7 +1402,8 @@ size_t Runtime::load_plugins(const std::filesystem::path& dir, const std::functi
     size_t development_files = 0;
     for (const plugin_info& info : found) {
         std::error_code ec;
-        if (!info.manifest && !impl_->cfg.development_mode && !std::filesystem::is_directory(info.path, ec)) {
+        if (!info.manifest && !impl_->cfg.development_mode && !impl_->is_archive(info.path)
+            && !std::filesystem::is_directory(info.path, ec)) {
             ++development_files;
             continue;
         }

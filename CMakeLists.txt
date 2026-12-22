@@ -32,6 +32,7 @@ endif()
 option(FORGE_MANIFEST_TOML "Read plugin manifests written in TOML (forge.toml, with toml++)" ON)
 option(FORGE_MANIFEST_JSON "Read plugin manifests written in JSON (forge.json)" OFF)
 option(FORGE_MANIFEST_YAML "Read plugin manifests written in YAML (forge.yaml)" OFF)
+option(FORGE_ARCHIVES "Packages as one file (zip archives, with miniz)" ON)
 option(FORGE_SIGNING "Signed packages and libraries: Ed25519 with Monocypher, and the forge-sign tool" ON)
 option(FORGE_MODULE_HTTP "The HTTP client module (forge/modules/http.hpp): glaze's networking, asio and OpenSSL" OFF)
 option(FORGE_MODULE_IMGUI "The ImGui module (forge/modules/imgui.hpp, target forge::module_imgui): plugins draw in \
@@ -92,6 +93,7 @@ set_target_properties(forge_sdk PROPERTIES EXPORT_NAME sdk)
 if(FORGE_BUILD_RUNTIME)
     add_library(forge STATIC
         # The kernel: the runtime, whatever the plugins' language.
+        src/kernel/archive.cpp
         src/kernel/events.cpp
         src/kernel/grants.cpp
         src/kernel/log.cpp
@@ -112,6 +114,12 @@ if(FORGE_BUILD_RUNTIME)
     if(FORGE_MANIFEST_TOML)
         include("${PROJECT_SOURCE_DIR}/cmake/build/tomlplusplus.cmake")
         target_link_libraries(forge PRIVATE "$<BUILD_INTERFACE:tomlplusplus::tomlplusplus>")
+    endif()
+    if(FORGE_ARCHIVES)
+        include("${PROJECT_SOURCE_DIR}/cmake/build/miniz.cmake")
+        target_include_directories(forge SYSTEM PRIVATE "$<BUILD_INTERFACE:${FORGE_MINIZ_INCLUDE_DIR}>")
+        set_property(SOURCE src/kernel/archive.cpp TARGET_DIRECTORY forge APPEND PROPERTY
+                     COMPILE_DEFINITIONS ${FORGE_MINIZ_DEFINITIONS})
     endif()
     if(FORGE_SIGNING)
         include("${PROJECT_SOURCE_DIR}/cmake/build/monocypher.cmake")

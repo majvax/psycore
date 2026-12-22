@@ -17,6 +17,7 @@ add_executable(forge-tests
     core/manifest_test.cpp
     core/structured_test.cpp
     core/signing_test.cpp
+    core/archive_test.cpp
     # Plugins end to end: Lua (and WebAssembly below).
     lua/lua_test.cpp
     # Native plugins: a shared library made with forge/native.hpp.

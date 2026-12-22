@@ -9,7 +9,7 @@ it, and a new record explains the new decision.
 | --- | --- | --- |
 | [0001](0001-manifest-formats.md) | Manifests in TOML, JSON or YAML, one per package | Accepted |
 | [0002](0002-glaze-serializer.md) | glaze is the kernel's serializer | Accepted |
-| [0003](0003-package-directory.md) | A package is a directory; archives after 1.0 | Accepted |
+| [0003](0003-package-directory.md) | A package is a directory; archives after 1.0 | Superseded in part: 0015 |
 | [0004](0004-development-mode.md) | Bare plugin files load only in development mode | Accepted |
 | [0005](0005-grant-persistence.md) | Grants are kept by plugin id and signing key | Accepted |
 | [0006](0006-permission-names.md) | Permissions are spelled by their full names | Accepted |
@@ -21,3 +21,4 @@ it, and a new record explains the new decision.
 | [0012](0012-http-on-glaze.md) | The HTTP module runs on glaze's client; DNS rebinding is a documented gap | Accepted |
 | [0013](0013-opt-in-modules.md) | Modules are opt-in, HTTP first, no UI | Superseded in part: the ImGui module |
 | [0014](0014-forge-encoding.md) | Composite values use the Forge encoding, not BEVE | Accepted |
+| [0015](0015-package-archives.md) | A package may be one file, loaded from memory | Accepted |

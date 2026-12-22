@@ -1,6 +1,6 @@
 # 0003. A package is a directory; archives after 1.0
 
-- Status: Accepted
+- Status: Superseded in part by [0015](0015-package-archives.md): archives
 - Date: 2026-12-17
 
 ## Context

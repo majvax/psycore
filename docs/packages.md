@@ -17,6 +17,35 @@ runtime.call("com.example.crm", "report");          // plugins are known by thei
 const forge::manifest* m = runtime.plugin_manifest("com.example.crm");
 ```
 
+## One file
+
+A package can also be one file, an archive: a zip of its directory.
+
+```sh
+forge-sign sign com.example.crm --key studio.key
+forge-sign pack com.example.crm com.example.crm.forgepkg
+```
+
+```cpp
+runtime.load_plugin("com.example.crm.forgepkg");
+runtime.load_plugins("plugins");   // directories and archives
+```
+
+It is checked as its directory is, with the same signature. It is read once,
+verified and loaded from memory, and never unpacked to disk. So assets in it
+are not files your application can open by path.
+
+`Config::archive_extension` is the extension archives have (`.forgepkg`).
+Set your own, or `""` to load none. `Limits::max_archive_bytes` (128 MiB)
+bounds the file, and what it unpacks to.
+
+An archive is parsed before its signature can be checked, so reading is
+strict. Refused: more than 4096 files, a path twice, a path out of the
+package, links, directory entries, encryption, compressions other than
+deflate. `forge-sign pack` (or `forge::pack_package`) writes one that
+passes; many zip tools add directory entries. `FORGE_ARCHIVES=OFF` builds
+Forge without archives.
+
 ## The manifest
 
 ```toml

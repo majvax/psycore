@@ -3,9 +3,12 @@
 //   forge-sign keygen --publisher <name> <prefix>    writes <prefix>.key (secret) and <prefix>.pub
 //   forge-sign sign <package dir> --key <file.key>   writes <package dir>/forge.sig
 //   forge-sign sign-file <file> --key <file.key>     writes <file>.sig (a shared library)
+//   forge-sign pack <package dir> <file>             writes the package, signed, as one file
 //   forge-sign verify <package dir | file> [--trust <file.pub>]... [--libraries]
 //
 // verify exits with 0 for a signature by a trusted key, 1 otherwise.
+#include <forge/archive.hpp>
+#include <forge/config.hpp>
 #include <forge/signing.hpp>
 #include <forge/version.hpp>
 
@@ -24,6 +27,7 @@ constexpr std::string_view usage = R"(usage:
   forge-sign keygen --publisher <name> <prefix>    writes <prefix>.key (secret) and <prefix>.pub
   forge-sign sign <package dir> --key <file.key>   writes <package dir>/forge.sig
   forge-sign sign-file <file> --key <file.key>     writes <file>.sig (a shared library)
+  forge-sign pack <package dir> <file>             writes the package, signed, as one file
   forge-sign verify <package dir | file> [--trust <file.pub>]... [--libraries]
 )";
 
@@ -86,6 +90,28 @@ void write_new(const std::filesystem::path& path, std::string_view text, bool se
     }
 }
 
+// Whether `path` is an archive, by its first bytes (a zip's).
+bool is_archive(const std::filesystem::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    std::string start(4, '\0');
+    return in.read(start.data(), 4) && start == "PK\x03\x04";
+}
+
+forge::signature_info verify(const std::filesystem::path& target, const forge::TrustStore& trust, bool libraries)
+{
+    std::error_code ec;
+    if (std::filesystem::is_directory(target, ec)) {
+        return forge::verify_package(target, trust);
+    }
+    if (!libraries && is_archive(target)) {
+        std::ifstream in(target, std::ios::binary);
+        const std::vector<uint8_t> bytes(std::istreambuf_iterator<char>(in), {});
+        return forge::verify_package(forge::read_archive(bytes, forge::Limits{}.max_archive_bytes), trust);
+    }
+    return forge::verify_file(target, trust, libraries ? forge::trust_scope::libraries : forge::trust_scope::all);
+}
+
 int run(const options& o)
 {
     const auto one = [&](std::string_view what) {
@@ -120,18 +146,29 @@ int run(const options& o)
         std::println("signed {} with key {} ({})", target.string(), key.id, key.publisher);
         return 0;
     }
+    if (o.command == "pack") {
+        if (o.positional.size() != 2) {
+            throw forge::signing_error("pack: give a package directory and the file to write");
+        }
+        const std::filesystem::path dir = o.positional[0];
+        // Signed, and as it was signed; by whom is for verify to say.
+        const forge::signature_info s = forge::verify_package(dir, {});
+        if (s.status == forge::signature_status::none || s.status == forge::signature_status::invalid) {
+            throw forge::signing_error(std::format("{} is {}{}{}: sign it first", dir.string(),
+                                                   forge::to_string(s.status), s.problem.empty() ? "" : ": ",
+                                                   s.problem));
+        }
+        forge::pack_package(dir, o.positional[1]);
+        std::println("packed {} in {} (key {})", dir.string(), o.positional[1], s.key_id);
+        return 0;
+    }
     if (o.command == "verify") {
         const std::filesystem::path target = one("package directory or file");
         forge::TrustStore trust;
         for (const std::string& t : o.trust) {
             trust.add(forge::load_public_key(t), forge::trust_scope::all);
         }
-        std::error_code ec;
-        const forge::signature_info s =
-            std::filesystem::is_directory(target, ec)
-                ? forge::verify_package(target, trust)
-                : forge::verify_file(target, trust,
-                                     o.libraries ? forge::trust_scope::libraries : forge::trust_scope::all);
+        const forge::signature_info s = verify(target, trust, o.libraries);
         std::println("{}: {}{}{}{}", target.string(), forge::to_string(s.status),
                      s.key_id.empty() ? ""
                                       : " (key " + s.key_id + (s.publisher.empty() ? "" : ", " + s.publisher) + ")",

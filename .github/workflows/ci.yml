@@ -36,7 +36,7 @@ jobs:
           path: |
             .cpm-cache
             ~/.cargo/registry
-          key: cpm-${{ runner.os }}-gcc-${{ hashFiles('cmake/build/wasmtime.cmake', 'cmake/build/lua.cmake', 'tests/CMakeLists.txt', 'examples/**/CMakeLists.txt') }}
+          key: cpm-${{ runner.os }}-gcc-${{ hashFiles('cmake/build/wasmtime.cmake', 'cmake/build/lua.cmake', 'cmake/build/miniz.cmake', 'tests/CMakeLists.txt', 'examples/**/CMakeLists.txt') }}
       - name: Configure, build, test
         run: cmake --workflow --preset ${{ matrix.preset }}
 
@@ -77,7 +77,7 @@ jobs:
           path: |
             .cpm-cache
             ~/.cargo/registry
-          key: cpm-${{ runner.os }}-gcc-${{ hashFiles('cmake/build/wasmtime.cmake', 'cmake/build/lua.cmake', 'tests/CMakeLists.txt', 'examples/**/CMakeLists.txt') }}
+          key: cpm-${{ runner.os }}-gcc-${{ hashFiles('cmake/build/wasmtime.cmake', 'cmake/build/lua.cmake', 'cmake/build/miniz.cmake', 'tests/CMakeLists.txt', 'examples/**/CMakeLists.txt') }}
       - name: Configure, build, test
         run: cmake --workflow --preset ${{ matrix.preset }}
 

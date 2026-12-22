@@ -11,6 +11,8 @@
 // verified: verify_* say signature_status::none, the rest throws.
 #pragma once
 
+#include <forge/archive.hpp>
+
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -136,6 +138,9 @@ void sign_file(const std::filesystem::path& file, const secret_key& key);
 
 // Checks package `dir` against its forge.sig and `trust` (keys for plugins).
 [[nodiscard]] signature_info verify_package(const std::filesystem::path& dir, const TrustStore& trust);
+// The same for a package in memory (an archive's files, forge/archive.hpp).
+// The format doesn't change: a package signed as a directory stays signed.
+[[nodiscard]] signature_info verify_package(std::span<const package_file> package, const TrustStore& trust);
 // Checks `file` against <file>.sig and `trust` (keys for `scope`).
 [[nodiscard]] signature_info verify_file(const std::filesystem::path& file, const TrustStore& trust,
                                          trust_scope scope = trust_scope::libraries);
