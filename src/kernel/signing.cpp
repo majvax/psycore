@@ -146,28 +146,6 @@ constexpr std::string_view hex_digits = "0123456789abcdef";
     return line.substr(name.size() + 1);
 }
 
-// A path in a package: relative, '/'-separated, no empty, "." or ".." part,
-// no control character or backslash.
-[[maybe_unused]] bool valid_package_path(std::string_view path)
-{
-    if (path.empty() || path.size() > 1024 || path.front() == '/'
-        || std::ranges::any_of(path, [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == '\\'; })) {
-        return false;
-    }
-    while (!path.empty()) {
-        const size_t end = path.find('/');
-        const std::string_view part = path.substr(0, end);
-        if (part.empty() || part == "." || part == "..") {
-            return false;
-        }
-        path.remove_prefix(end == std::string_view::npos ? path.size() : end + 1);
-        if (end != std::string_view::npos && path.empty()) {
-            return false; // a trailing '/'
-        }
-    }
-    return true;
-}
-
 } // namespace
 
 std::string_view to_string(signature_status status)
@@ -398,9 +376,12 @@ parsed_signature parse_signature(std::string_view text)
     return out;
 }
 
-// Verifies the signature file at `sig` for `files` (what is there now).
-signature_info verify(const std::filesystem::path& sig, const std::vector<signed_file>& files, const TrustStore& trust,
-                      trust_scope scope)
+// Most bytes of a signature file.
+constexpr size_t max_signature_bytes = size_t{4} << 20U;
+
+// Verifies the signature file `text` for `files` (what is there now).
+signature_info verify_text(std::string_view text, const std::vector<signed_file>& files, const TrustStore& trust,
+                           trust_scope scope)
 {
     signature_info info;
     const auto invalid = [&](std::string why) {
@@ -409,10 +390,8 @@ signature_info verify(const std::filesystem::path& sig, const std::vector<signed
         info.files.clear();
         return info;
     };
-    std::string text;
     parsed_signature p;
     try {
-        text = read_text(sig, size_t{4} << 20U);
         p = parse_signature(text);
     } catch (const signing_error& e) {
         return invalid(e.what());
@@ -450,6 +429,19 @@ signature_info verify(const std::filesystem::path& sig, const std::vector<signed
     info.publisher = key->publisher;
     info.files = std::move(p.files);
     return info;
+}
+
+// The same for the signature file at `sig`.
+signature_info verify(const std::filesystem::path& sig, const std::vector<signed_file>& files, const TrustStore& trust,
+                      trust_scope scope)
+{
+    std::string text;
+    try {
+        text = read_text(sig, max_signature_bytes);
+    } catch (const signing_error& e) {
+        return {signature_status::invalid, {}, {}, e.what(), {}};
+    }
+    return verify_text(text, files, trust, scope);
 }
 
 } // namespace
@@ -587,6 +579,26 @@ signature_info verify_package(const std::filesystem::path& dir, const TrustStore
     return verify(sig, files, trust, trust_scope::plugins);
 }
 
+signature_info verify_package(std::span<const package_file> package, const TrustStore& trust)
+{
+    const auto sig = std::ranges::find(package, signature_file_name, &package_file::path);
+    if (sig == package.end()) {
+        return {};
+    }
+    if (sig->bytes.size() > max_signature_bytes) {
+        return {signature_status::invalid, {}, {}, std::format("{} is too large", signature_file_name), {}};
+    }
+    std::vector<signed_file> files;
+    files.reserve(package.size());
+    for (const package_file& f : package) {
+        if (f.path != signature_file_name) {
+            files.push_back({f.path, f.bytes.size(), sha512_hex(f.bytes)});
+        }
+    }
+    const std::string_view text(reinterpret_cast<const char*>(sig->bytes.data()), sig->bytes.size());
+    return verify_text(text, files, trust, trust_scope::plugins);
+}
+
 signature_info verify_file(const std::filesystem::path& file, const TrustStore& trust, trust_scope scope)
 {
     const std::filesystem::path sig = file.string() + ".sig";
@@ -668,6 +680,10 @@ void sign_file(const std::filesystem::path&, const secret_key&)
     unsupported();
 }
 signature_info verify_package(const std::filesystem::path&, const TrustStore&)
+{
+    return {signature_status::none, {}, {}, "this build doesn't verify signatures (FORGE_SIGNING=OFF)", {}};
+}
+signature_info verify_package(std::span<const package_file>, const TrustStore&)
 {
     return {signature_status::none, {}, {}, "this build doesn't verify signatures (FORGE_SIGNING=OFF)", {}};
 }

@@ -146,7 +146,8 @@ forge-sign verify plugins/com.studio.crm --trust keys/studio.pub
 forge-sign verify libraries/store.so --trust keys/vendor.pub --libraries
 ```
 
-`verify` exits with 0 only for a trusted signature.
+`verify` also takes a package archive ([packages.md](packages.md#one-file)).
+It exits with 0 only for a trusted signature.
 
 ## Revocation
 

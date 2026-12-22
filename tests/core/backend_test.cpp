@@ -2,12 +2,14 @@
 // language plugs into. Also the kernel's call path (forge::invoke) and the
 // plugin lifecycle (unload, reload), whatever the language.
 
+#include <forge/archive.hpp>
 #include <forge/runtime.hpp>
 #include <forge/signing.hpp>
 #include <forge/version.hpp>
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -928,6 +930,120 @@ TEST_CASE("signing: the code that runs is the code that was verified")
                          forge::plugin_error);
     CHECK_FALSE(f.runtime.has_plugin("com.studio.race"));
 }
+
+#if FORGE_ARCHIVES
+TEST_CASE("archives: a signed package loads from one file, checked as its directory is")
+{
+    signing_fixture s;
+    const auto refused = [](forge::Runtime& rt, const std::filesystem::path& p, std::string_view why) {
+        CAPTURE(why);
+        CHECK_THROWS_WITH_AS(rt.load_plugin(p), doctest::Contains(std::string(why).c_str()), forge::plugin_error);
+    };
+    const auto archive = s.dir.path / "a.forgepkg";
+    const auto write = [&](const std::vector<forge::package_file>& files) {
+        const std::vector<uint8_t> bytes = forge::write_archive(files);
+        std::ofstream(archive, std::ios::binary | std::ios::trunc)
+            .write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    };
+    const auto read = [&] {
+        std::ifstream in(archive, std::ios::binary);
+        return forge::read_archive(std::vector<uint8_t>(std::istreambuf_iterator<char>(in), {}), 1U << 20U);
+    };
+    forge::pack_package(s.signed_package("a"), archive);
+
+    SUBCASE("loads, shows its signer, keeps its grants under it, and reloads")
+    {
+        fixture f(s.config());
+        f.runtime.load_plugin(archive);
+        const auto info = f.runtime.info("com.studio.a");
+        REQUIRE(info);
+        CHECK(info->path == archive);
+        CHECK(info->signature.status == forge::signature_status::trusted);
+        CHECK(info->signature.key_id == s.key.id);
+        f.runtime.reload_plugin("com.studio.a");
+        CHECK(f.runtime.has_plugin("com.studio.a"));
+    }
+    SUBCASE("what was verified is what runs: the file is not read again")
+    {
+        fixture f(s.config());
+        const auto found = f.runtime.discover(archive);
+        REQUIRE(found.size() == 1);
+        REQUIRE(found[0].state == forge::plugin_state::resolved);
+        std::ofstream(archive, std::ios::binary | std::ios::trunc) << "gone";
+        f.runtime.load(found[0]);
+        CHECK(f.runtime.has_plugin("com.studio.a"));
+    }
+    SUBCASE("a changed, extra or missing file")
+    {
+        fixture f(s.config(true));
+        auto files = read();
+        std::ranges::find(files, std::string_view("main.fake"), &forge::package_file::path)->bytes = {'v', '2'};
+        write(files);
+        refused(f.runtime, archive, "main.fake was changed");
+        forge::pack_package(s.dir.path / "a", archive);
+        files = read();
+        files.push_back({"extra", {}});
+        write(files);
+        refused(f.runtime, archive, "extra is not signed");
+        files = read();
+        std::erase_if(files, [](const auto& file) { return file.path == "extra" || file.path == "main.fake"; });
+        write(files);
+        refused(f.runtime, archive, "main.fake is signed but missing");
+    }
+    SUBCASE("unsigned: in development mode only; an unknown key: never")
+    {
+        auto files = read();
+        std::erase_if(files, [](const auto& file) { return file.path == forge::signature_file_name; });
+        const auto packed = read();
+        write(files);
+        fixture strict(s.config());
+        refused(strict.runtime, archive, "is not signed");
+        fixture dev(s.config(true));
+        dev.runtime.load_plugin(archive);
+        write(packed);
+        forge::Config c = s.config(true);
+        c.trust = {};
+        fixture stranger(c);
+        refused(stranger.runtime, archive, "not trusted");
+    }
+    SUBCASE("load_plugins: directories and archives; a damaged one is reported, not taken for a plugin file")
+    {
+        const auto dir = s.dir.path / "plugins";
+        std::filesystem::create_directories(dir);
+        std::filesystem::rename(archive, dir / "a.forgepkg");
+        std::filesystem::rename(s.signed_package("b"), dir / "b");
+        std::ofstream(dir / "c.forgepkg", std::ios::binary) << "damaged";
+        std::vector<std::string> errors;
+        forge::Config c = s.config();
+        c.log = [&](forge::log_level level, std::string_view text) {
+            if (level == forge::log_level::error) {
+                errors.emplace_back(text);
+            }
+        };
+        fixture f(c);
+        CHECK(f.runtime.load_plugins(dir) == 2);
+        REQUIRE(errors.size() == 1);
+        CHECK(errors[0].contains("not a package archive"));
+    }
+    SUBCASE("the host names the extension, or loads none; and limits the size")
+    {
+        const auto own = s.dir.path / "a.kiln";
+        std::filesystem::copy_file(archive, own);
+        forge::Config c = s.config();
+        c.archive_extension = ".kiln";
+        fixture f(c);
+        f.runtime.load_plugin(own);
+        refused(f.runtime, archive, "is not a plugin");
+        c.archive_extension = "";
+        fixture none(c);
+        refused(none.runtime, own, "is not a plugin");
+        c.archive_extension = ".kiln";
+        c.limits.max_archive_bytes = 100;
+        fixture small(c);
+        refused(small.runtime, own, "more than the limit");
+    }
+}
+#endif
 
 TEST_CASE("signing: grants are kept under the signer's key")
 {

@@ -123,6 +123,10 @@ first. The plan these changes follow is in [architecture.md](architecture.md).
 
 ### Added
 
+- Packages as one file (docs/packages.md, "One file"): a zip of the package
+  directory, verified and loaded from memory. `Config::archive_extension`
+  (`.forgepkg`), `Limits::max_archive_bytes`, `<forge/archive.hpp>`,
+  `forge-sign pack`; `FORGE_ARCHIVES` (on by default, with miniz).
 - Libraries by annotation: `registry.add_library<^^ns>(args...)` registers
   every `FORGE_SERVICE`, `FORGE_EVENT` and `FORGE_PERMISSION` of namespace
   `ns`, under its `forge::library("name")` or the namespace's name; class

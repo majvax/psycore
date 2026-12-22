@@ -72,6 +72,9 @@ struct plugin_info {
     // Its package's signature (docs/signing.md); status none without one.
     // Grants are kept under its key id when the key is trusted.
     signature_info signature;
+    // Loaded from an archive: its entrypoint, as it was verified (the file is
+    // not read again). Null for a directory or a plugin file, and from info().
+    std::shared_ptr<const std::vector<uint8_t>> code;
 };
 
 class Runtime {
@@ -102,6 +105,9 @@ public:
     // extensions shown to the host (on_extension), its limits lowered, and it
     // may import only the services it lists. Seals the registry.
     //
+    // Or a package as one file (Config::archive_extension, forge/archive.hpp):
+    // the same, read once and never unpacked to disk.
+    //
     // In development mode (Config::development_mode), `path` may be a plugin
     // file instead (.wasm: a WebAssembly module; .lua: a Lua script, see
     // docs/lua.md), loaded by the backend of its extension as
@@ -123,7 +129,7 @@ public:
     void load_plugin(const manifest& m, std::string_view source);
 
     // What `path` holds, without running anything: every package in it (its
-    // subdirectories with a manifest) then, in development mode, its plugin
+    // subdirectories with a manifest, and archives) then, in development mode, its plugin
     // files, in name order; or `path` itself if it is a package or a file.
     // Each is resolved (load() will load it) or rejected, with the reason.
     // Asks Config::policy.on_incompatible about those made for another
@@ -133,7 +139,7 @@ public:
     // Throws plugin_error, also when it is not resolved.
     void load(const plugin_info& info);
 
-    // Loads every package in `dir` (its subdirectories) in name order, then,
+    // Loads every package in `dir` (subdirectories and archives) in name order, then,
     // in development mode, its plugin files (those with a backend's
     // extension), for which `filter(id)` is true (all if null). A plugin that
     // fails is logged and skipped. Returns how many were loaded.

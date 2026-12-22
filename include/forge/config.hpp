@@ -40,6 +40,8 @@ struct Limits {
     std::optional<std::chrono::milliseconds> call_timeout = std::chrono::seconds(5);
     // Largest .wasm file accepted.
     size_t max_module_bytes = size_t{64} << 20;
+    // Largest package archive accepted, and most bytes it may unpack to.
+    size_t max_archive_bytes = size_t{128} << 20;
     // Most values a plugin may pass to a variadic method or emit in an event.
     uint32_t max_variadic_args = 1024;
     // Longest string (or encoded structured value) a plugin may hand to the
@@ -69,6 +71,10 @@ struct Config {
     // version ("2.1.0") that packages' [compatibility] api ranges are checked
     // against. Empty: a package that states a range is incompatible.
     std::string api_version;
+
+    // The extension of packages that are one file (forge/archive.hpp,
+    // docs/packages.md), yours if you like (".myapp"). Empty: none load.
+    std::string archive_extension = ".forgepkg";
 
     // Loading bare plugin files (a .wasm, a .lua) without a package around
     // them, as local.<file stem>: for development and modding. They have no
